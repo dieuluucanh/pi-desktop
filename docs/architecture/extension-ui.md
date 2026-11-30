@@ -35,7 +35,7 @@ of the SDK's `ExtensionUIContext` appears here.
 | `addAutocompleteProvider`                                         | the composer’s completion stack (`completion.suggest` / `apply`)                                        | the host runs `factory(current)`; the renderer sends its `/`, `@`, `#` result as `current` (or `null` on a shell line)                                                                                                                                                                                                                                                                                        |
 | `onTerminalInput`                                                 | first shot at keys in the TUI surface                                                                   | runs before the surface’s own handling                                                                                                                                                                                                                                                                                                                                                                        |
 | `custom(factory, opts)`                                           | the TUI surface (`tui.state` frames, whole stack)                                                       | `overlay`/`overlayOptions`/`onHandle` supported; a base component and its overlays are all reported (bottom-to-top, `layers`); returns `undefined` when nothing is shown                                                                                                                                                                                                                                      |
-| `setFooter` / `setHeader`                                         | `setFooter` replaces the built-in session footer; `setHeader` renders a TUI frame in the session column | the factory’s component is rendered per frame; a custom footer owns the statuses **and receives the live git branch and available-provider count** through its `FooterDataProvider`; because the replacement is wholesale, the generic contribution status/progress rows are **not** injected into it                                                                                                         |
+| `setFooter` / `setHeader`                                         | `setFooter` replaces the built-in session footer; `setHeader` renders a TUI frame in the session column | the component renders per frame; a custom footer owns statuses and gets the live branch/provider count via `FooterDataProvider`; wholesale replacement keeps generic contribution rows **not** injected; both shapes share `SessionView`’s fixed 40px scroll region (geometry in `footer-layout.ts`)                                                                                                          |
 | `setEditorComponent` / `getEditorComponent`                       | recorded on the UI port; **never mounted**                                                              | the native composer is always the editor; see “A custom editor is recorded, not mounted”                                                                                                                                                                                                                                                                                                                      |
 | `theme` / `getAllThemes` / `getTheme` / `setTheme`                | host theme + `oi.theme`                                                                                 | `setTheme` installs the theme in the host process and persists Pi’s `theme` setting                                                                                                                                                                                                                                                                                                                           |
 
@@ -210,6 +210,19 @@ while a footer is subscribed) and the count of providers with available models.
 `src/host/footer-facts.ts` owns the watcher; the SDK adapter only exposes it. The
 built-in session footer is unaffected and still shows the project-inspection
 branch.
+
+**Current state (2026-11-30).** `SessionView` owns one fixed **40 px** scroll
+region around both the built-in rail and any publisher's `TuiSlotFrame` footer;
+`src/renderer/src/session/footer-layout.ts` is the single source of truth for its
+class, height and `session-footer-region` test id. `SessionFooter` owns only the
+built-in content and `TuiSlotFrame` is content-only. Built-in statuses
+wrap/truncate with the app's thin native scrollbar; a custom frame keeps its
+`whitespace-pre` lines and reaches long ones by horizontal wheel/trackpad
+scrolling instead of wrapping them. That variant hides its native scrollbars and
+uses an inset-shadow separator (`border-t-0`) so it keeps the same 40 px
+viewport. The working bar, composer, TODO widget strips and related-session bar
+stay outside the region and unchanged; the transcript absorbs the reclaimed
+height. This is the rule for any custom footer, not a publisher-specific case.
 
 ### The native composer is still the editor (Tab precedence)
 
@@ -461,6 +474,15 @@ built-in footer is replaced wholesale, so the generic `status`/`progress` rows
 are deliberately **not** injected into the publisher's custom footer: a
 publisher that replaces the footer owns its own presentation. Statuses are still
 handed to the factory through its `FooterDataProvider`.
+
+**Current state (2026-11-30).** The `min-h-10 max-h-24` rail quoted above was the
+2026-11-25 relaxation and is now superseded by the single fixed 40 px scroll
+region: `SessionView` wraps both the built-in rail and a custom frame in it, and
+`footer-layout.ts` owns its class, height and test id. Built-in status/progress
+rows still wrap inside the rail; the custom frame's `whitespace-pre` lines stay
+unbroken and are reached by horizontal scrolling, with native bars hidden to
+preserve the viewport. See the current-state note under “A custom footer gets
+real facts” for the full ownership boundary.
 
 **Focus returns to the real owner.** A bar action runs in the host and then
 bumps `surfaceFocusToken` whenever a dialog, dock or floating overlay owns the

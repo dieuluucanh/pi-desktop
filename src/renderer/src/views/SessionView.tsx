@@ -7,8 +7,14 @@ import { WorkingBar } from "../session/WorkingBar";
 import { useAttachmentDraft } from "../attachments/use-attachment-draft";
 import { StartingBanner } from "../session/StartingBanner";
 import { SessionFooter } from "../session/SessionFooter";
+import {
+  hasSessionFooterContent,
+  SESSION_FOOTER_REGION_CLASS,
+  SESSION_FOOTER_REGION_TEST_ID,
+} from "../session/footer-layout";
 import { Transcript } from "../session/Transcript";
 import { Button } from "../ui/button";
+import { cn } from "../ui/cn";
 import { MultilineText } from "../ui/multiline-text";
 import { WelcomeView } from "./WelcomeView";
 import { useAppStore } from "../state/app-store";
@@ -561,6 +567,47 @@ export function SessionView({ tabId }: { tabId: string }) {
     ? { inline: [], stacked: belowWidgets }
     : splitSingleLineFrames(belowWidgets);
 
+  // The region owns the footer's fixed geometry, so the two branch bodies stay
+  // content-only. The built-in rail's guard is shared here to keep idle sessions
+  // free of an empty 40px strip.
+  const footerWidgets =
+    belowSplit.inline.length > 0 ? <TuiWidgetInline frames={belowSplit.inline} /> : null;
+  const footerContributionRows = [...contributionBar.statusRows, ...contributionBar.progressRows];
+  const footerFacts = {
+    cwd: active.cwd,
+    branch: gitBranch,
+    model: modelLabel,
+    modelId,
+    thinking: thinkingLevel,
+    context: contextUsage,
+    cost,
+    usage:
+      activeState && typeof (activeState.tokens as { input?: unknown })?.input === "number"
+        ? {
+            input: Number((activeState.tokens as { input?: unknown }).input ?? 0),
+            output: Number((activeState.tokens as { output?: unknown }).output ?? 0),
+            cacheRead: Number((activeState.tokens as { cacheRead?: unknown }).cacheRead ?? 0),
+            cacheWrite: Number((activeState.tokens as { cacheWrite?: unknown }).cacheWrite ?? 0),
+          }
+        : null,
+    auto: {
+      compaction: (activeState as { autoCompaction?: unknown })?.autoCompaction === true,
+      retry: (activeState as { autoRetry?: unknown })?.autoRetry === true,
+    },
+    provider:
+      typeof (activeState?.model as { provider?: unknown })?.provider === "string"
+        ? ((activeState?.model as { provider?: string }).provider ?? null)
+        : null,
+  };
+  const hasFooter =
+    Boolean(tuiSurface?.footer) ||
+    hasSessionFooterContent(
+      footerFacts,
+      extensionUi?.statuses,
+      footerContributionRows,
+      footerWidgets,
+    );
+
   return (
     <div
       data-testid="session-view"
@@ -963,57 +1010,41 @@ export function SessionView({ tabId }: { tabId: string }) {
               built-in Pi-shaped rows instead of stacking above them
               (minimal-session-ui step 7). It renders outside the editor branch,
               so it survives a `custom` UI. */}
-          {tuiSurface?.footer ? (
-            <TuiSlotFrame
-              frame={tuiSurface.footer}
-              className="shrink-0 border-t border-line py-1"
-            />
-          ) : (
-            <SessionFooter
-              className="shrink-0 px-3 pb-1"
-              homeDir={homeDir}
-              widgets={
-                belowSplit.inline.length > 0 ? <TuiWidgetInline frames={belowSplit.inline} /> : null
-              }
-              facts={{
-                cwd: active.cwd,
-                branch: gitBranch,
-                model: modelLabel,
-                modelId,
-                thinking: thinkingLevel,
-                context: contextUsage,
-                cost,
-                usage:
-                  activeState &&
-                  typeof (activeState.tokens as { input?: unknown })?.input === "number"
-                    ? {
-                        input: Number((activeState.tokens as { input?: unknown }).input ?? 0),
-                        output: Number((activeState.tokens as { output?: unknown }).output ?? 0),
-                        cacheRead: Number(
-                          (activeState.tokens as { cacheRead?: unknown }).cacheRead ?? 0,
-                        ),
-                        cacheWrite: Number(
-                          (activeState.tokens as { cacheWrite?: unknown }).cacheWrite ?? 0,
-                        ),
-                      }
-                    : null,
-                auto: {
-                  compaction:
-                    (activeState as { autoCompaction?: unknown })?.autoCompaction === true,
-                  retry: (activeState as { autoRetry?: unknown })?.autoRetry === true,
-                },
-                provider:
-                  typeof (activeState?.model as { provider?: unknown })?.provider === "string"
-                    ? ((activeState?.model as { provider?: string }).provider ?? null)
-                    : null,
-              }}
-              statuses={extensionUi?.statuses}
-              // Status/progress rows moved out of the native bar (plan step 6):
-              // the footer is the telemetry rail. A custom `setFooter()`
-              // replacement keeps its own presentation (see SessionFooter).
-              contributionRows={[...contributionBar.statusRows, ...contributionBar.progressRows]}
-            />
-          )}
+          {/* The custom frame's lines stay `whitespace-pre`, so the wrapper's
+              `overflow-x-auto` keeps long lines reachable instead of clipping
+              them; the built-in rail still wraps/truncates its columns. */}
+          {hasFooter ? (
+            <div
+              data-testid={SESSION_FOOTER_REGION_TEST_ID}
+              className={cn(
+                SESSION_FOOTER_REGION_CLASS,
+                // A custom frame's preformatted long lines add a horizontal
+                // scrollbar and its separator used to be a 1px border. Both
+                // consume height inside a border-box 40px region. Hide the bars
+                // (wheel/trackpad scrolling still works) and draw the separator
+                // as an inset shadow so the custom shape keeps the same 40px
+                // content viewport as the built-in rail.
+                tuiSurface?.footer
+                  ? "border-t-0 [box-shadow:inset_0_1px_0_var(--color-line)] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+                  : null,
+              )}
+            >
+              {tuiSurface?.footer ? (
+                <TuiSlotFrame frame={tuiSurface.footer} />
+              ) : (
+                <SessionFooter
+                  homeDir={homeDir}
+                  widgets={footerWidgets}
+                  facts={footerFacts}
+                  statuses={extensionUi?.statuses}
+                  // Status/progress rows moved out of the native bar (plan step 6):
+                  // the footer is the telemetry rail. A custom `setFooter()`
+                  // replacement keeps its own presentation (see SessionFooter).
+                  contributionRows={footerContributionRows}
+                />
+              )}
+            </div>
+          ) : null}
           {tuiSurface
             ? floatLayers.map((layer) => (
                 <TuiSurface

@@ -3,6 +3,10 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { useAppStore } from "../../src/renderer/src/state/app-store";
+import {
+  SESSION_FOOTER_REGION_CLASS,
+  SESSION_FOOTER_REGION_TEST_ID,
+} from "../../src/renderer/src/session/footer-layout";
 import { SessionView } from "../../src/renderer/src/views/SessionView";
 import { ShortcutDispatcher } from "../../src/renderer/src/shortcuts/ShortcutDispatcher";
 import { DEFAULT_PREFS } from "../../src/shared/prefs";
@@ -352,6 +356,21 @@ describe("extension footer and widget placement (minimal-session-ui step 7)", ()
 
     render(<SessionView tabId={TAB} />);
     expect(screen.getByText("EXT FOOTER")).toBeInTheDocument();
+    // A custom publisher's frame lives inside the same bounded region as the
+    // built-in rail; the region (not the frame) owns the geometry. Its separator
+    // is an inset shadow, so a native top border and the horizontal scrollbar
+    // cannot consume any of the fixed 40px viewport.
+    const region = screen.getByTestId(SESSION_FOOTER_REGION_TEST_ID);
+    expect(region.className).toContain(SESSION_FOOTER_REGION_CLASS);
+    expect(region.className).toContain("border-t-0");
+    expect(region.className).toContain("[box-shadow:inset_0_1px_0_var(--color-line)]");
+    const regionClasses = region.className.split(/\s+/);
+    expect(regionClasses).not.toContain("border-t");
+    expect(regionClasses).not.toContain("border-line");
+    expect(region).toContainElement(screen.getByText("EXT FOOTER"));
+    const slot = region.querySelector("[data-tui-slot]");
+    expect(slot?.className).toBe("");
+    expect(slot?.className).not.toContain("border-t border-line");
     // The built-in rows are gone, not duplicated.
     expect(screen.queryByTestId("session-footer")).toBeNull();
     // A custom footer owns the statuses (Pi hands it the FooterDataProvider).
@@ -366,6 +385,10 @@ describe("extension footer and widget placement (minimal-session-ui step 7)", ()
     render(<SessionView tabId={TAB} />);
     expect(screen.getByTestId("session-footer")).toBeInTheDocument();
     expect(screen.getByTestId("extension-status-probe")).toHaveTextContent("on");
+    // The built-in branch gets the same region, without the custom-frame border.
+    const region = screen.getByTestId(SESSION_FOOTER_REGION_TEST_ID);
+    expect(region.className).toBe(SESSION_FOOTER_REGION_CLASS);
+    expect(region).toContainElement(screen.getByTestId("session-footer"));
   });
 
   it("keeps extension widgets in Pi's above/below editor positions", () => {
@@ -375,7 +398,17 @@ describe("extension footer and widget placement (minimal-session-ui step 7)", ()
           ...EMPTY_TUI_SURFACE,
           active: true,
           widgetsAbove: [frame(1, "ABOVE WIDGET")],
-          widgetsBelow: [frame(2, "BELOW WIDGET")],
+          // Multi-line frames keep the below-editor strip; one-line frames are
+          // promoted into the footer rail (covered by the next test).
+          widgetsBelow: [
+            {
+              seq: 2,
+              width: 20,
+              height: 2,
+              lines: ["BELOW WIDGET", "second line"],
+              cursor: null,
+            },
+          ],
         },
       },
     });
@@ -383,6 +416,18 @@ describe("extension footer and widget placement (minimal-session-ui step 7)", ()
     render(<SessionView tabId={TAB} />);
     expect(screen.getByText("ABOVE WIDGET")).toBeInTheDocument();
     expect(screen.getByText("BELOW WIDGET")).toBeInTheDocument();
+    // Widget strips stay in the editor stack, never inside the footer region.
+    const region = screen.getByTestId(SESSION_FOOTER_REGION_TEST_ID);
+    const above = screen
+      .getByText("ABOVE WIDGET")
+      .closest("[data-tui-widgets='aboveEditor']") as HTMLElement;
+    const below = screen
+      .getByText("BELOW WIDGET")
+      .closest("[data-tui-widgets='belowEditor']") as HTMLElement;
+    expect(above).not.toBeNull();
+    expect(below).not.toBeNull();
+    expect(region.contains(above)).toBe(false);
+    expect(region.contains(below)).toBe(false);
   });
 
   it("puts a one-line below-editor widget in the footer and keeps multi-line ones in the strip", () => {
@@ -410,10 +455,73 @@ describe("extension footer and widget placement (minimal-session-ui step 7)", ()
     const inline = screen.getByTestId("inline-widget-1");
     expect(footer.contains(inline)).toBe(true);
     expect(inline).toHaveTextContent("ONE-LINE PI-LENS");
+    // The inline frame is a footer column, and the footer is inside the region.
+    const region = screen.getByTestId(SESSION_FOOTER_REGION_TEST_ID);
+    expect(region).toContainElement(footer);
+    expect(region).toContainElement(inline);
 
     const multi = screen.getByText("MULTI-LINE 1");
     expect(footer.contains(multi)).toBe(false);
-    expect(multi.closest("[data-tui-widgets='belowEditor']")).not.toBeNull();
+    const strip = multi.closest("[data-tui-widgets='belowEditor']") as HTMLElement;
+    expect(strip).not.toBeNull();
+    expect(region.contains(strip)).toBe(false);
+  });
+
+  it("keeps the working bar, composer and widget strips outside the footer region", () => {
+    useAppStore.setState({
+      extensionUi: {
+        [TAB]: {
+          ...EMPTY_EXTENSION_UI,
+          working: {
+            message: "Reviewing plan…",
+            visible: null,
+            frames: null,
+            intervalMs: null,
+          },
+        },
+      },
+      tuiSurfaces: {
+        [TAB]: {
+          ...EMPTY_TUI_SURFACE,
+          active: true,
+          widgetsAbove: [frame(1, "ABOVE STRIP")],
+          widgetsBelow: [
+            { seq: 2, width: 20, height: 2, lines: ["BELOW STRIP", "second"], cursor: null },
+          ],
+        },
+      },
+    });
+
+    render(<SessionView tabId={TAB} />);
+
+    const region = screen.getByTestId(SESSION_FOOTER_REGION_TEST_ID);
+    expect(region).toContainElement(screen.getByTestId("session-footer"));
+    const outside = [
+      screen.getByTestId("working-bar"),
+      screen.getByTestId("composer-drop"),
+      screen.getByText("ABOVE STRIP").closest("[data-tui-widgets='aboveEditor']"),
+      screen.getByText("BELOW STRIP").closest("[data-tui-widgets='belowEditor']"),
+    ];
+    for (const node of outside) {
+      expect(node).not.toBeNull();
+      expect(region.contains(node as HTMLElement)).toBe(false);
+    }
+  });
+
+  it("does not render a region when the footer has nothing to show", () => {
+    // The tab record normally carries a cwd/model; clear both so the shared
+    // empty helper sees no facts, statuses, rows or widgets at all.
+    useAppStore.setState({
+      tabs: [{ ...useAppStore.getState().tabs[0]!, cwd: "", model: null }],
+      tuiSurfaces: {},
+      extensionUi: {},
+      contributions: {},
+    });
+
+    render(<SessionView tabId={TAB} />);
+
+    expect(screen.queryByTestId(SESSION_FOOTER_REGION_TEST_ID)).toBeNull();
+    expect(screen.queryByTestId("session-footer")).toBeNull();
   });
 });
 

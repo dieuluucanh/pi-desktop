@@ -194,6 +194,20 @@ behaviour described there was the state at that date. What changed since:
   `mode-choice` entries: the label still cycles on click/Tab, and a chevron
   opens an upward list where the current mode is checked and disabled.
 
+**Current state (2026-11-30).** The `min-h-10 max-h-24` rail in the telemetry
+bullet was the 2026-11-25 relaxation and is now superseded: `SessionView` owns
+one fixed **40 px** scroll region around both the built-in `SessionFooter` and a
+custom `ctx.ui.setFooter()` frame, and `src/renderer/src/session/footer-layout.ts`
+is the single source of truth for its class, height and `session-footer-region`
+test id. `TuiSlotFrame` is content-only. Built-in status/progress columns still
+wrap/truncate with the app's thin native scrollbar; custom frame lines remain
+`whitespace-pre` and are reached by horizontal wheel/trackpad scrolling rather
+than wrapped, with native scrollbars hidden and the separator drawn as an inset
+shadow (`border-t-0`) so both shapes keep the 40 px viewport. The working bar,
+composer, TODO widget strips and related-session bar stay outside the region and
+unchanged; the transcript absorbs the reclaimed height. This is generic Desktop
+behaviour for any publisher that replaces the footer, not a mode-specific rule.
+
 The Desktop half stays generic — `HOST_CONTRIBUTION_VERSION` remains 1 and the
 new `group`/`mode-choice` shapes are additive, with `mode-choice` in its own
 slot so no slot-based reader can promote a menu entry into the composer's mode.

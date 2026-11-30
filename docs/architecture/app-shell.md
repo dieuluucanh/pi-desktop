@@ -25,12 +25,14 @@ working bar      one thin extension row directly above the composer (the old
                  publisher controls, a linked-tab button, the three-dot action
                  menu and the input-lock marker; it is absent when a tab has
                  nothing to show
-session footer   one responsive status rail under the composer: pwd (branch) ·
-                 tokens/cost/context · model • thinking · extension statuses
-                 (ctx.ui.setStatus) · contribution status/progress rows ·
-                 single-line extension widgets; it wraps inside a bounded rail,
-                 and an extension ctx.ui.setFooter() replaces the whole footer
-                 (so the contribution rows are not injected into it)
+session footer   one fixed 40px scroll viewport under the composer, owned by
+                 SessionView: pwd (branch) · tokens/cost/context · model •
+                 thinking · extension statuses (ctx.ui.setStatus) ·
+                 contribution status/progress rows · single-line extension
+                 widgets. Built-in columns wrap/truncate in the rail; a custom
+                 ctx.ui.setFooter() frame replaces the whole footer, keeps its
+                 whitespace-pre lines and scrolls horizontally to reach them
+                 (contribution rows are not injected into it)
 overlays         command palette (Ctrl+K), toast host
 ```
 
@@ -159,6 +161,20 @@ it survives when an extension shows a non-overlay `ctx.ui.custom()` UI and
 `<TuiSurface>` replaces the composer. An extension's
 `ctx.ui.setEditorComponent()` is recorded but never mounted: the native composer
 is always the editor (2026-10-26 plan).
+
+**Current state (2026-11-30).** `SessionView` owns one fixed **40 px** scroll
+region for both the built-in rail and a custom `ctx.ui.setFooter()` frame.
+`src/renderer/src/session/footer-layout.ts` is the single source of truth for the
+region's height, test id (`session-footer-region`) and class; `SessionFooter`
+owns only the built-in content and `TuiSlotFrame` is content-only. The working
+bar, composer, TODO widget strips and related-session bar stay outside the
+region and are unchanged; the transcript absorbs the reclaimed height. Built-in
+columns wrap/truncate and keep the app's thin native scrollbar. Custom frame
+lines remain `whitespace-pre` instead of wrapping, so the region scrolls
+horizontally to reach them; that variant hides its native scrollbars and draws
+its separator as an inset shadow (`border-t-0`), so wheel/trackpad scrolling
+still works without consuming the 40 px viewport. The replacement rule applies
+to any publisher that sets a custom footer, not to one named extension.
 
 **Right-click is the platform's editing menu.** Electron ships no default
 context menu, so the app builds one from `src/main/context-menu.ts` and attaches
@@ -1019,6 +1035,14 @@ installers themselves are verified on a clean machine (step 27).
 - Sidebar session rows reuse the tab lifecycle menu and support double-click
   inline rename (Enter/blur commits, Escape cancels).
 
+**Current state (2026-11-30).** The 40 px viewport remains, but “two-line” is a
+historical description of the built-in rail: `SessionView` wraps both the
+built-in rail and a custom `ctx.ui.setFooter()` frame in one scrolling region,
+with height, test id and class owned by `footer-layout.ts`. Built-in content
+wraps/truncates; custom `whitespace-pre` lines stay unbroken and are reached by
+horizontal scrolling, with native bars hidden to preserve the viewport (see
+“Two surfaces, one job each”).
+
 ## Modal layers and body locks (2026-11-03)
 
 Radix keeps the modal `pointer-events: none` lock in **module-level** state, so
@@ -1233,3 +1257,12 @@ is in unreleased W 0.17.2 work and is not in the pinned 0.15.0 bundle. Tests: `t
 `tests/shared/extension-contributions-view.test.ts` and
 `docs/architecture/extension-ui.md` (“One working bar, grouped actions and the
 mode menu”).
+
+**Current state (2026-11-30).** The `min-h-10 max-h-24` rail described above was
+the 2026-11-25 relaxation; it is now superseded by the single fixed 40 px scroll
+region `SessionView` applies to both footer branches.
+`src/renderer/src/session/footer-layout.ts` owns its class, height and test id.
+The working bar, composer, TODO widget strips and related-session bar keep
+their positions outside that region, and the transcript takes back the
+reclaimed height. See “Two surfaces, one job each” for the custom-frame scroll
+trade-off.

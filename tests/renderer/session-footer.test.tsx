@@ -1,6 +1,11 @@
 import { render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 
+import {
+  hasSessionFooterContent,
+  SESSION_FOOTER_REGION_CLASS,
+  SESSION_FOOTER_REGION_TEST_ID,
+} from "../../src/renderer/src/session/footer-layout";
 import { SessionFooter } from "../../src/renderer/src/session/SessionFooter";
 import type { ContributionView } from "../../src/shared/extension-contributions-view";
 
@@ -16,6 +21,10 @@ import type { ContributionView } from "../../src/shared/extension-contributions-
 
 const CONTEXT = { percent: 42, tokens: 12_345, contextWindow: 200_000 };
 const USAGE = { input: 12_340, output: 4_560, cacheRead: 1000, cacheWrite: 0 };
+
+/** The rail is content-only; all height/scrolling lives in `SessionView`'s region. */
+const FOOTER_CONTENT_CLASS =
+  "flex min-w-0 flex-wrap items-start gap-x-3 gap-y-0.5 text-[11px] text-ink-faint";
 
 /** A contribution row as the model hands it to the footer (plan step 4). */
 function row(id: string, text: string, extra: Partial<ContributionView> = {}): ContributionView {
@@ -210,14 +219,29 @@ describe("SessionFooter", () => {
     );
 
     const footer = screen.getByTestId("session-footer");
+    expect(footer.className).toBe(FOOTER_CONTENT_CLASS);
     expect(footer.className).toContain("flex-wrap");
     expect(footer.className).not.toContain("flex-col");
-    // A bounded, multi-line viewport: mode-dependent statuses grow the rail up
-    // to the cap and scroll after that instead of truncating (plan step 4).
-    expect(footer.className).toContain("min-h-10");
-    expect(footer.className).toContain("max-h-24");
-    expect(footer.className).toContain("overflow-y-auto");
-    expect(footer.className).toContain("overflow-x-hidden");
+    // The old `min-h-10 max-h-24 overflow-*` rail is now content-only: the
+    // bounded region is the wrapper in SessionView, not this row.
+    for (const geometry of [
+      "mt-1",
+      "h-10",
+      "max-h-10",
+      "min-h-10",
+      "max-h-24",
+      "overflow-y-auto",
+      "overflow-x-hidden",
+      "overflow-x-auto",
+      "px-3",
+      "pb-1",
+      "py-1",
+      "pr-1",
+      "border-t",
+      "shrink-0",
+    ]) {
+      expect(footer.className).not.toContain(geometry);
+    }
     // pwd, stats/context, statuses and model are direct columns of the rail.
     expect(screen.getByTestId("session-footer-pwd").parentElement).toBe(footer);
     expect(screen.getByTestId("session-footer-statuses").parentElement).toBe(footer);
@@ -226,17 +250,24 @@ describe("SessionFooter", () => {
     expect(screen.getByTestId("extension-status-pi-lens-lsp").className).not.toContain("truncate");
   });
 
-  it("keeps every overflowing status in the scrollable rail", () => {
+  it("keeps every status in the content rail, even past the old scroll cap", () => {
     const statuses = Object.fromEntries(
       Array.from({ length: 8 }, (_, index) => [`status-${index}`, `value ${index}`]),
     );
     render(<SessionFooter facts={{}} statuses={statuses} />);
     const footer = screen.getByTestId("session-footer");
-    expect(footer.className).toContain("min-h-10");
-    expect(footer.className).toContain("max-h-24");
-    expect(footer.className).toContain("overflow-y-auto");
+    expect(footer.className).toBe(FOOTER_CONTENT_CLASS);
+    // Scrolling belongs to the region; the rail must still hand it all eight
+    // statuses, unwrapped by truncation and as columns of the same row.
+    const statusRow = screen.getByTestId("session-footer-statuses");
+    expect(statusRow.parentElement).toBe(footer);
+    expect(statusRow.className).not.toContain("truncate");
     for (let index = 0; index < 8; index += 1) {
-      expect(screen.getByTestId(`extension-status-status-${index}`)).toBeInTheDocument();
+      const status = screen.getByTestId(`extension-status-status-${index}`);
+      expect(status).toBeInTheDocument();
+      expect(status).toHaveTextContent(`value ${index}`);
+      expect(status.parentElement).toBe(statusRow);
+      expect(status.className).not.toContain("truncate");
     }
   });
 
@@ -367,5 +398,44 @@ describe("SessionFooter", () => {
   it("renders nothing when there is nothing to say", () => {
     const { container } = render(<SessionFooter facts={{}} contributionRows={[]} />);
     expect(container).toBeEmptyDOMElement();
+  });
+});
+
+describe("session footer layout", () => {
+  it("owns the stable hook and the fixed bounded region class literal", () => {
+    expect(SESSION_FOOTER_REGION_TEST_ID).toBe("session-footer-region");
+    expect(SESSION_FOOTER_REGION_CLASS).toBe(
+      "mt-1 h-10 max-h-10 min-h-0 shrink-0 overflow-y-auto overflow-x-auto px-3 pb-1",
+    );
+  });
+
+  it("keeps an idle rail empty so the 40px region is not rendered", () => {
+    const emptyUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+    expect(hasSessionFooterContent({})).toBe(false);
+    expect(
+      hasSessionFooterContent(
+        { cost: 0, usage: emptyUsage, context: null, modelId: null, thinking: null },
+        {},
+        [],
+        null,
+      ),
+    ).toBe(false);
+    expect(hasSessionFooterContent({}, {}, [], false)).toBe(false);
+  });
+
+  it("counts each fact column the rail would render", () => {
+    expect(hasSessionFooterContent({ cwd: "/work/app" })).toBe(true);
+    expect(hasSessionFooterContent({ cost: 0.01 })).toBe(true);
+    expect(hasSessionFooterContent({ context: CONTEXT })).toBe(true);
+    expect(hasSessionFooterContent({ modelId: "claude-sonnet-4" })).toBe(true);
+    // A thinking level alone still produces the model column (`thinking high`).
+    expect(hasSessionFooterContent({ thinking: "high" })).toBe(true);
+  });
+
+  it("counts statuses, contribution rows and widgets like the rail's guard", () => {
+    expect(hasSessionFooterContent({}, { workflow: "" })).toBe(true);
+    expect(hasSessionFooterContent({}, { z: "last", a: "first" })).toBe(true);
+    expect(hasSessionFooterContent({}, {}, [row("todos", "3/7")])).toBe(true);
+    expect(hasSessionFooterContent({}, {}, [], <span data-testid="inline-widget" />)).toBe(true);
   });
 });
