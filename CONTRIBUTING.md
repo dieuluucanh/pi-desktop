@@ -27,6 +27,62 @@ app compares the running host's build id with the bundle on disk and recycles an
 idle stale host before the next request, so editing `src/host/**` takes effect
 without a manual restart. `npm run build:host` remains the one-shot build.
 
+### Safe self-development
+
+Use the installed stable app to edit this checkout, and launch the test app from
+an external terminal. Choose one mode (no environment setup needed):
+
+```bash
+npm run dev                # safest default: private Desktop data and Pi profile
+npm run dev:shared-agent   # alternative for UI testing: private Desktop data, shared ~/.pi/agent
+```
+
+Both commands use the same initial host build, watcher supervisor and PID-tree
+cleanup. The supervisor prints the selected mode and data paths before starting
+either watcher. Private data persists under these roots:
+
+- Windows: `%LOCALAPPDATA%/PiDesktop-Dev`.
+- macOS: `~/Library/Application Support/PiDesktop-Dev`.
+- Linux: `$XDG_DATA_HOME/PiDesktop-Dev`, falling back to
+  `~/.local/share/PiDesktop-Dev`.
+
+**Isolated mode (`npm run dev`)** uses `user-data/` for Desktop state/logs and
+`agent/` for test sessions, settings, credentials and extensions. Authenticate and
+configure this private Pi profile through the app on first use. This remains the
+mode for migrations, settings/session persistence, package management and
+destructive tests.
+
+**Shared-agent mode (`npm run dev:shared-agent`)** uses private Desktop data in
+`user-data-shared-agent/`, but points Pi directly at your canonical `~/.pi/agent`.
+It reuses the settings, authentication and extensions there; it does not copy
+files. Inherited `PI_CODING_AGENT_DIR` and session-directory overrides are ignored
+so a launch from another dev terminal cannot accidentally select its profile.
+The launcher does not create or edit the shared profile; the running app can.
+
+**The shared Pi profile is writable, not a sandbox.** Global model/provider
+settings, credentials, package/extension operations and sessions affect normal
+Pi too. The launcher prints a warning. Do not open the same session in both apps,
+edit/update stable extension files while testing their dev copy, or use this mode
+for profile migrations or destructive tests. Use isolated mode instead.
+
+Desktop app state is separate for the two modes so switching modes does not
+restore another profile's tabs. Production Desktop layout/recents are not copied;
+select a project in the dev app to show its project-scoped right rail. Sharing the
+Pi profile does not copy Desktop layout.
+
+Both modes clear inherited Desktop runtime/subagent overrides; the parent
+environment is unchanged. `PI_DESKTOP_RENDERER_PORT` remains configurable (default
+`5273`, strict binding). The installed app does not use this renderer dev server.
+
+Stop the dev supervisor with Ctrl+C in its launcher terminal. Never kill all
+`electron.exe` or `node.exe` processes; identify the dev PID/tree if manual cleanup
+is necessary. Do not bypass the supervisor with `npm run dev:electron`, install a
+test build over the stable app, or run competing builds/watchers in this checkout.
+Both modes use the same default port; run one dev instance at a time and stop it
+before switching modes. Automated E2E launches keep their own private directories. Data
+isolation is not a sandbox: use disposable projects for destructive tests and
+avoid shared Office/native integrations unless deliberately testing them.
+
 ## Project settings
 
 `.pi/settings.json` is **not committed** here. Pi and Pi Desktop load it as

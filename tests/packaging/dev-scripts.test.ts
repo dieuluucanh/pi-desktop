@@ -34,6 +34,11 @@ describe("development build scripts", () => {
     expect(packageJson.scripts["dev:host"]).toMatch(/vite\s+build\s+--watch\b/);
   });
 
+  it("keeps isolation the default and routes shared-agent mode through the same build and supervisor", () => {
+    expect(packageJson.scripts.dev).toBe("npm run build:host && node scripts/dev.mjs");
+    expect(packageJson.scripts["dev:shared-agent"]).toBe("npm run dev -- --shared-agent");
+  });
+
   it("starts both watches through the one dev runner", () => {
     expect(packageJson.scripts.dev).toContain("scripts/dev.mjs");
     expect(devRunner).toContain('"dev:host"');

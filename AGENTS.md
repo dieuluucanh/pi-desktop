@@ -76,6 +76,36 @@ tests/           vitest: node project (tests/**) + jsdom renderer project (tests
     tab is never `isHostBackedTab`. Packaging must keep `npmRebuild: false` and
     let `afterPack` prune the prebuilds to the target platform/arch.
 
+## Desktop development safety
+
+- Launch interactive test instances through **`npm run dev`** (fully isolated by
+  default). Use **`npm run dev:shared-agent`** only when requested for UI testing
+  with the normal `~/.pi/agent` settings/authentication/extensions. Do not bypass
+  the supervisor with `dev:electron`, `electron-vite`, or a direct Electron launch.
+  Automated E2E tests retain their own private test directories.
+- Desktop `userData` is always private under the OS-local `PiDesktop-Dev` root
+  (Windows: `%LOCALAPPDATA%/PiDesktop-Dev`). Isolated mode uses `user-data/` and
+  `agent/`; shared-agent mode uses `user-data-shared-agent/` and the canonical
+  `~/.pi/agent`, not an inherited `PI_CODING_AGENT_DIR`. Separate mode-specific
+  Desktop state prevents restoring another profile's tabs. Neither mode copies
+  production Desktop layout. Dev data persists between runs.
+- Shared-agent mode is **writable, not a sandbox**: global settings, credentials,
+  packages/extensions and sessions are shared with normal Pi. Never open the same
+  session concurrently in stable and dev apps. Use fully isolated `npm run dev`
+  for migrations, settings/session persistence, package management and destructive
+  tests. Do not edit/update stable extension files while testing their dev copy.
+- Both modes clear inherited Desktop runtime, session and subagent routing
+  overrides and leave the parent environment unchanged. Keep the installed stable
+  app and its Desktop data untouched; never install an experimental build over it.
+  Prefer an external terminal; stop dev with Ctrl+C in its launcher terminal.
+- Never kill processes by executable name (`electron.exe`, `node.exe`, etc.).
+  Stop only the identified development PID/tree; never stop a port owner without
+  first verifying that it belongs to this development run.
+- Isolation is not an OS sandbox. Use disposable projects for destructive tests;
+  do not enable Office/native integrations unless explicitly testing their
+  shared external resources. Do not run competing watchers/builds in one checkout.
+- Do not weaken this isolation policy without explicit user approval.
+
 ## Style
 
 - TypeScript strict, `noUncheckedIndexedAccess`, `verbatimModuleSyntax`.
@@ -94,7 +124,9 @@ tests/           vitest: node project (tests/**) + jsdom renderer project (tests
 ## Workflow
 
 - `npm run dev` starts the Electron app with main/preload watch, the host bundle
-  watch and the renderer dev server.
+  watch and the renderer dev server, with automatic development data isolation.
+  `npm run dev:shared-agent` explicitly shares `~/.pi/agent` while retaining private
+  Desktop data and the same build/watch/cleanup supervisor.
 - `npm run build` builds the host bundle plus main/preload/renderer.
 - `npm run build:extension` builds `packages/checkpoints/index.mjs`;
   `npm run verify:extension` checks the package/tarball contract.

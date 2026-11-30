@@ -92,8 +92,17 @@ there.
 ```bash
 npm ci
 npm run runtime:fetch      # bundled Node + npm + shims (~37 MB, not committed)
-npm run dev                # Electron + watch builds; renderer dev server on 127.0.0.1:5273
+npm run dev                # isolated Desktop + Pi data; renderer on 127.0.0.1:5273
 ```
+
+For ordinary UI testing with your existing settings/authentication/extensions,
+use `npm run dev:shared-agent` instead. It retains private development Desktop
+state but **shares the writable `~/.pi/agent` profile**, including sessions. Never
+open the same session in stable and dev apps; use fully isolated `npm run dev`
+for migrations, package management and destructive tests. Run one dev instance
+at a time. Neither mode copies production Desktop layout. See
+[Safe self-development](CONTRIBUTING.md#safe-self-development) for data paths and
+process-cleanup rules.
 
 Gates (run before every commit; CI runs the same set):
 
