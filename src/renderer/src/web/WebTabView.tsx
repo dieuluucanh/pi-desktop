@@ -31,7 +31,14 @@ export function WebTabView({ tab }: { tab: TabRecord }) {
   const webCommand = useAppStore((store) => store.webCommand);
   const setWebTabBounds = useAppStore((store) => store.setWebTabBounds);
   const setHint = useAppStore((store) => store.setHint);
+  const displayZoom = useAppStore((store) => store.prefs.zoomFactor);
+  const sidebarWidth = useAppStore((store) => store.prefs.sidebarWidth);
+  const sidebarCollapsed = useAppStore((store) => store.prefs.sidebarCollapsed);
+  const railWidth = useAppStore((store) => store.prefs.rail.width);
+  const railOpen = useAppStore((store) => store.prefs.rail.open);
   const hostRef = useRef<HTMLDivElement | null>(null);
+  const scheduleRef = useRef<() => void>(() => undefined);
+  const layoutTriggersReady = useRef(false);
   const [address, setAddress] = useState(state?.url ?? tab.url ?? "");
   const [lastUrl, setLastUrl] = useState(state?.url ?? tab.url ?? "");
 
@@ -60,6 +67,10 @@ export function WebTabView({ tab }: { tab: TabRecord }) {
     const schedule = (): void => {
       if (frame === 0) frame = requestAnimationFrame(report);
     };
+    // A ref-stable trigger lets the layout-prefs effect ask for a fresh
+    // measurement without re-running this effect (whose cleanup hides the
+    // view and must only fire on a real unmount).
+    scheduleRef.current = schedule;
 
     report();
     const observer =
@@ -69,6 +80,7 @@ export function WebTabView({ tab }: { tab: TabRecord }) {
     window.addEventListener("resize", schedule);
     return () => {
       if (frame !== 0) cancelAnimationFrame(frame);
+      scheduleRef.current = () => undefined;
       observer?.disconnect();
       stopOverlays();
       window.removeEventListener("resize", schedule);
@@ -79,11 +91,23 @@ export function WebTabView({ tab }: { tab: TabRecord }) {
     };
   }, [tab.id, setWebTabBounds]);
 
+  // App zoom and fixed chrome are CSS-sized, so both move the host's DIP rect.
+  // A prefs change needs a *fresh* measurement converted with the new zoom,
+  // never a stale rectangle re-multiplied. The first run is skipped because the
+  // effect above already reports on mount.
+  useEffect(() => {
+    const trigger = (): void => scheduleRef.current();
+    if (layoutTriggersReady.current) trigger();
+    else layoutTriggersReady.current = true;
+    window.visualViewport?.addEventListener("resize", trigger);
+    return () => window.visualViewport?.removeEventListener("resize", trigger);
+  }, [displayZoom, sidebarWidth, sidebarCollapsed, railWidth, railOpen]);
+
   const stopped = state?.status === "failed";
 
   return (
-    <div className="flex h-full min-h-0 flex-col">
-      <header className="flex shrink-0 items-center gap-1 border-b border-line bg-sunken px-2 py-1">
+    <div className="flex h-full w-full min-h-0 min-w-0 flex-col overflow-hidden">
+      <header className="flex min-w-0 shrink-0 items-center gap-1 overflow-hidden border-b border-line bg-sunken px-2 py-1">
         <Button
           size="icon-sm"
           variant="ghost"
@@ -141,7 +165,7 @@ export function WebTabView({ tab }: { tab: TabRecord }) {
             spellCheck={false}
             className="min-w-0 flex-1 rounded-sm border border-line bg-raised px-2 py-0.5 font-mono text-[11px] text-ink outline-none"
           />
-          <span className="shrink-0 truncate text-[11px] text-ink-faint" title={state?.title ?? ""}>
+          <span className="min-w-0 truncate text-[11px] text-ink-faint" title={state?.title ?? ""}>
             {state?.title ?? ""}
           </span>
         </form>
@@ -189,7 +213,7 @@ export function WebTabView({ tab }: { tab: TabRecord }) {
         </Button>
       </header>
 
-      <div className="relative min-h-0 flex-1">
+      <div className="relative min-h-0 min-w-0 flex-1 overflow-hidden">
         {/* The native view is placed exactly over this element. */}
         <div ref={hostRef} className="h-full w-full bg-canvas" data-testid="web-tab-host" />
         {stopped ? (
