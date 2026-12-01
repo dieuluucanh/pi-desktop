@@ -68,7 +68,7 @@ export interface DiagnosticsServiceDeps {
   /** Machine memory, when main can read it (Electron's system memory API). */
   systemMemory?: () => { totalBytes: number | null; freeBytes: number | null };
   /** Live web renderers; the tab records themselves are unlimited. */
-  web?: () => { tabs: number; liveViews: number; limit: number };
+  web?: () => DiagnosticsSnapshot["web"];
   /**
    * The terminal hosts, one per window (2026-11-08 linux-terminal plan).
    * Optional so every existing test double keeps working: an older caller
@@ -345,7 +345,7 @@ export function createDiagnosticsService(deps: DiagnosticsServiceDeps): Diagnost
         restartBytes: HOST_RSS_RESTART_BYTES,
         ...(deps.systemMemory?.() ?? { totalBytes: null, freeBytes: null }),
       },
-      web: deps.web?.() ?? { tabs: 0, liveViews: 0, limit: 0 },
+      web: deps.web?.() ?? { tabs: 0, liveViews: 0, limit: 0, views: [] },
       incidents: [...mainIncidents, ...sessionIncidents]
         .sort((left, right) => right.at - left.at)
         .slice(0, DEFAULT_INCIDENT_LIMIT),

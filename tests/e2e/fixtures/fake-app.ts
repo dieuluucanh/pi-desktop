@@ -25,6 +25,8 @@ export interface FakeApp extends LaunchedApp {
   menuCommand(id: string): Promise<void>;
   /** The live window's display-zoom factor as a whole percentage (e.g. `110`). */
   zoomPercent(): Promise<number>;
+  /** The exact display-zoom factor (e.g. `0.9`), without percentage rounding. */
+  zoomFactor(): Promise<number>;
 }
 
 export interface FakeAppOptions {
@@ -140,6 +142,12 @@ export async function launchFakeApp(options: FakeAppOptions = {}): Promise<FakeA
       return current.app.evaluate(({ BrowserWindow }) => {
         const window = BrowserWindow.getAllWindows()[0];
         return Math.round((window?.webContents.getZoomFactor() ?? 1) * 100);
+      });
+    },
+    async zoomFactor() {
+      return current.app.evaluate(({ BrowserWindow }) => {
+        const window = BrowserWindow.getAllWindows()[0];
+        return window?.webContents.getZoomFactor() ?? 1;
       });
     },
   };

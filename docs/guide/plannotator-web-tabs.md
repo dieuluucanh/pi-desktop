@@ -59,6 +59,13 @@ Back / forward / reload-stop, an editable address field, favicon and title, copy
 URL, open in the system browser, and zoom. An unreachable page shows a retry
 affordance.
 
+The review page stays inside its tab at every **app display zoom** (including
+50–90 %): the native view is placed from the tab's measured rectangle converted
+into window coordinates with the renderer's zoom factor, and it is re-measured
+when display zoom, the sidebar or the right rail changes. The right-side rail is
+therefore never covered by the review page. The **zoom** buttons in this chrome
+change only the review page, not the rest of Pi Desktop.
+
 ## Isolation
 
 Each web tab is a separate `WebContentsView` in a shared partition with **no

@@ -7,6 +7,7 @@ import {
   sanitizeWebUrl,
   type WebCommand,
   type WebNavigationDisposition,
+  type WebTabBounds,
   type WebNavigationRequest,
   type WebTabState,
 } from "../shared/web-tabs";
@@ -107,6 +108,8 @@ export interface WebTabManager {
   state(tabId: string): WebTabState | null;
   /** Every open web tab's state. */
   states(): WebTabState[];
+  /** Live view rectangles in window DIPs (Diagnostics; pre-clip). */
+  bounds(): Array<{ tabId: string } & WebTabBounds>;
   /** Number of live `WebContentsView`s (Diagnostics/backpressure). */
   liveViewCount(): number;
   /** The live-view cap (Diagnostics/backpressure). */
@@ -466,6 +469,13 @@ export function createWebTabManager(deps: WebTabManagerDeps): WebTabManager {
         .filter(([tabId]) => !views.has(tabId))
         .map(([, state]) => state),
     ],
+
+    bounds: () =>
+      [...views.values()].map((managed) => ({
+        tabId: managed.tabId,
+        ...managed.bounds,
+        visible: managed.visible,
+      })),
 
     liveViewCount: () => views.size,
     webViewLimit: () => MAX_LIVE_WEB_VIEWS,

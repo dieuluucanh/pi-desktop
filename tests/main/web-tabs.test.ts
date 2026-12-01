@@ -236,6 +236,20 @@ describe("createWebTabManager", () => {
     expect(views.get("w1")!.visible).toBe(true);
   });
 
+  it("exposes live view rectangles in DIP for Diagnostics", () => {
+    const { manager } = harness();
+    manager.sync(envelope([webTab("w1", "http://localhost:1/")], "w1"));
+
+    manager.setBounds("w1", { x: 10.4, y: 20.6, width: 300.2, height: 200.9, visible: false });
+
+    expect(manager.bounds()).toEqual([
+      { tabId: "w1", x: 10, y: 21, width: 300, height: 201, visible: false },
+    ]);
+
+    manager.sync(envelope([], null));
+    expect(manager.bounds()).toEqual([]);
+  });
+
   it("ignores bounds for a tab it does not own", () => {
     const { manager } = harness();
     expect(() => manager.setBounds("nope", { x: 0, y: 0, width: 1, height: 1 })).not.toThrow();

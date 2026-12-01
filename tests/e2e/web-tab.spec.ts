@@ -3,6 +3,7 @@ import type { AddressInfo } from "node:net";
 import { expect, test } from "@playwright/test";
 import { launchFakeApp, type FakeApp } from "./fixtures/fake-app";
 import { removeTempDirs } from "./fixtures/app";
+import type { DiagnosticsSnapshot } from "../../src/shared/diagnostics";
 
 /**
  * Web-tab E2E (plan step 25 + 2026-11-18 close/return plan).
@@ -41,6 +42,13 @@ interface PiBridge {
       reload?: boolean;
     }): Promise<Envelope>;
   };
+  diagnostics: { get(): Promise<Pick<DiagnosticsSnapshot, "web">> };
+}
+
+interface BoundsSample {
+  host: { x: number; y: number; width: number; height: number };
+  railLeft: number;
+  view: ({ tabId: string } & DiagnosticsSnapshot["web"]["views"][number]) | null;
 }
 
 let server: Server;
@@ -133,6 +141,23 @@ async function openWeb(
     },
     { url, sessionTabId, focus },
   );
+}
+
+async function sampleBounds(target: FakeApp, webId: string): Promise<BoundsSample> {
+  return target.window.evaluate(async (id) => {
+    const bridge = (window as unknown as { pi: PiBridge }).pi;
+    const host = document.querySelector<HTMLElement>('[data-testid="web-tab-host"]');
+    const rail = document.querySelector<HTMLElement>('[data-testid="rail-strip"]');
+    if (!host || !rail) throw new Error("web tab host or rail strip is missing");
+    const rect = host.getBoundingClientRect();
+    const view =
+      (await bridge.diagnostics.get()).web.views.find((entry) => entry.tabId === id) ?? null;
+    return {
+      host: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
+      railLeft: rail.getBoundingClientRect().x,
+      view,
+    };
+  }, webId);
 }
 
 async function closeSession(target: FakeApp, tabId: string): Promise<Envelope> {
@@ -288,6 +313,65 @@ test("re-points a reused review tab and returns to the latest opener", async () 
     timeout: 30_000,
   });
   await expectSelected(launched, second);
+});
+
+test("keeps the native review view inside its tab at every display zoom", async () => {
+  const launched = await launchFakeApp({ launch: { prefs: { rail: { open: true } } } });
+  app = launched;
+  const opener = await newSession(launched, 1);
+  const opened = await openWeb(launched, pageUrl, opener);
+  const webId = webTabId(opened, pageUrl);
+  await clickTab(launched, webId);
+  await expect(launched.window.getByLabel("Web address")).toHaveValue(pageUrl, {
+    timeout: 30_000,
+  });
+  await expect(launched.window.getByTestId("rail-strip")).toBeVisible();
+
+  const expectAligned = async (factor: number): Promise<void> => {
+    await expect
+      .poll(
+        async () => {
+          const sample = await sampleBounds(launched, webId);
+          return sample.view
+            ? Math.abs(sample.view.width - sample.host.width * factor)
+            : Number.POSITIVE_INFINITY;
+        },
+        { timeout: 15_000 },
+      )
+      .toBeLessThanOrEqual(2);
+    const sample = await sampleBounds(launched, webId);
+    const view = sample.view!;
+    expect(view.visible).toBe(true);
+    expect(Math.abs(view.x - sample.host.x * factor)).toBeLessThanOrEqual(2);
+    expect(Math.abs(view.y - sample.host.y * factor)).toBeLessThanOrEqual(2);
+    expect(Math.abs(view.height - sample.host.height * factor)).toBeLessThanOrEqual(2);
+    // Native views paint above React; the right edge must never reach the rail.
+    expect(view.x + view.width).toBeLessThanOrEqual(sample.railLeft * factor + 2);
+  };
+
+  await expect.poll(() => launched.zoomFactor(), { timeout: 15_000 }).toBeCloseTo(1, 2);
+  await expectAligned(1);
+  for (const factor of [0.9, 0.8, 0.75, 0.67, 0.5]) {
+    await launched.menuCommand("zoom-out");
+    await expect.poll(() => launched.zoomFactor(), { timeout: 15_000 }).toBeCloseTo(factor, 2);
+    await expectAligned(factor);
+  }
+
+  // Upward only to 125 %: at 200 % the default window leaves too little tab
+  // width for a meaningful ±2-DIP comparison with the rail open.
+  await launched.menuCommand("zoom-reset");
+  for (const factor of [1.1, 1.25]) {
+    await launched.menuCommand("zoom-in");
+    await expect.poll(() => launched.zoomFactor(), { timeout: 15_000 }).toBeCloseTo(factor, 2);
+    await expectAligned(factor);
+  }
+
+  await launched.menuCommand("zoom-reset");
+  await expect.poll(() => launched.zoomFactor(), { timeout: 15_000 }).toBeCloseTo(1, 2);
+  const resize = launched.window.getByTestId("right-rail-resize");
+  await resize.focus();
+  await resize.press("ArrowLeft");
+  await expectAligned(1);
 });
 
 test("closing a session removes its review tab and keeps an unrelated web tab", async () => {

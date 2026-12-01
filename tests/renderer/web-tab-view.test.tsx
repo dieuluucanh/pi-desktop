@@ -1,5 +1,5 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { beforeEach, describe, expect, it } from "vitest";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_PREFS } from "../../src/shared/prefs";
 import type { TabRecord } from "../../src/shared/session-ipc";
 import type { WebTabState } from "../../src/shared/web-tabs";
@@ -130,6 +130,48 @@ describe("WebTabView", () => {
     view.unmount();
     expect(handles.webBounds.length).toBeGreaterThan(before);
     expect(handles.webBounds.at(-1)?.bounds.visible).toBe(false);
+  });
+
+  it("re-measures after zoom/chrome prefs changes without hiding the view", async () => {
+    const handles = installBridge();
+    let width = 1000;
+    const rectSpy = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
+      () =>
+        ({
+          x: 0,
+          y: 0,
+          width,
+          height: 600,
+          top: 0,
+          left: 0,
+          right: width,
+          bottom: 600,
+          toJSON: () => ({}),
+        }) as DOMRect,
+    );
+    try {
+      render(<WebTabView tab={tab()} />);
+      await waitFor(() => expect(handles.webBounds.length).toBeGreaterThan(0));
+      expect(handles.webBounds.at(-1)?.bounds.width).toBe(1000);
+
+      // App zoom changes the host's CSS-px width; a fresh report must follow it.
+      width = 900;
+      act(() => useAppStore.setState({ prefs: { ...DEFAULT_PREFS, zoomFactor: 0.9 } }));
+      await waitFor(() => expect(handles.webBounds.at(-1)?.bounds.width).toBe(900));
+      expect(handles.webBounds.at(-1)?.bounds.visible).toBe(true);
+
+      width = 800;
+      act(() =>
+        useAppStore.setState({
+          prefs: { ...DEFAULT_PREFS, rail: { ...DEFAULT_PREFS.rail, width: 400 } },
+        }),
+      );
+      await waitFor(() => expect(handles.webBounds.at(-1)?.bounds.width).toBe(800));
+      expect(handles.webBounds.at(-1)?.bounds.visible).toBe(true);
+      expect(handles.webBounds.some((entry) => entry.bounds.visible === false)).toBe(false);
+    } finally {
+      rectSpy.mockRestore();
+    }
   });
 
   it("shows a retry affordance when the page failed", () => {

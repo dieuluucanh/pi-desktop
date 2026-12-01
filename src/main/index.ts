@@ -2096,6 +2096,7 @@ const diagnostics = createDiagnosticsService({
     tabs: sessions?.tabs().filter((tab) => tab.kind === "web").length ?? 0,
     liveViews: webTabs.liveViewCount(),
     limit: webTabs.webViewLimit(),
+    views: webTabs.bounds(),
   }),
   // One entry per window: whether its terminal host is up, what `terminal.info`
   // said about the native module, and the log file a support request should
