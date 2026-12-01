@@ -3,6 +3,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test, type Locator, type Page } from "@playwright/test";
 
+import {
+  COMPOSER_CONTROL_ICONS,
+  COMPOSER_CONTROL_KIND,
+  COMPOSER_CONTROL_SLOT,
+  COMPOSER_TRANSFORM_CONTRACT,
+  COMPOSER_TRANSFORM_LIMITS,
+  COMPOSER_TRANSFORM_VERSION,
+  negotiateComposerTransform,
+} from "../../src/shared/composer-transform";
 import { removeTempDirs } from "./fixtures/app";
 import { launchFakeApp, type FakeApp } from "./fixtures/fake-app";
 
@@ -34,10 +43,32 @@ import { launchFakeApp, type FakeApp } from "./fixtures/fake-app";
 test.setTimeout(150_000);
 
 /**
+ * The fixture is a publisher, so it negotiates with the same pure wire reader
+ * the real publisher uses rather than a hand-copied approximation. It runs in
+ * the isolated host process and cannot import repo TypeScript, so the spec
+ * lifts the shared function and its frozen inputs into the fixture source at
+ * module load time; a contract change is reflected here automatically.
+ */
+const NEGOTIATION_SOURCE = `
+const fail = (code, message) => ({ ok: false, error: { code, message } });
+const COMPOSER_TRANSFORM_CONTRACT = ${JSON.stringify(COMPOSER_TRANSFORM_CONTRACT)};
+const COMPOSER_TRANSFORM_VERSION = ${COMPOSER_TRANSFORM_VERSION};
+const COMPOSER_CONTROL_KIND = ${JSON.stringify(COMPOSER_CONTROL_KIND)};
+const COMPOSER_CONTROL_SLOT = ${JSON.stringify(COMPOSER_CONTROL_SLOT)};
+const COMPOSER_TRANSFORM_LIMITS = ${JSON.stringify({
+  maxAggregateFrameBytes: COMPOSER_TRANSFORM_LIMITS.maxAggregateFrameBytes,
+})};
+const COMPOSER_CONTROL_ICONS = ${JSON.stringify(COMPOSER_CONTROL_ICONS)};
+const negotiateComposerTransform = ${negotiateComposerTransform.toString()};
+`;
+
+/**
  * Generic fixture publisher. Behaviour is driven by env:
- *   FIXTURE_SCENARIO      candidate | question | hold | fail
- *   FIXTURE_RELEASE_FILE  when set, the operation waits for this file to exist
- *   FIXTURE_COMPOSER_LOG  append-only JSONL evidence log
+ *   FIXTURE_SCENARIO       candidate | question | hold | fail
+ *   FIXTURE_RELEASE_FILE   when set, the operation waits for this file to exist
+ *   FIXTURE_COMPOSER_LOG   append-only JSONL evidence log
+ *   FIXTURE_LEGACY_HELLO   when set, strip the capability from every hello,
+ *                          emulating an old host at the publisher boundary
  */
 const REFINEMENT_EXTENSION = `
 import { appendFileSync, existsSync } from "node:fs";
@@ -49,6 +80,9 @@ const PUBLIC_COMMAND = "fixture-prompt";
 const COMPANION_COMMAND = "fixture-refine-companion";
 const TOGGLE_COMMAND = "fixture-refine-toggle";
 const SCENARIO_COMMAND = "fixture-scenario";
+const LEGACY_HELLO = process.env.FIXTURE_LEGACY_HELLO === "1";
+
+${NEGOTIATION_SOURCE}
 
 export default function (pi) {
   let revision = 0;
@@ -181,6 +215,7 @@ export default function (pi) {
     starts += 1;
     log("started", {
       starts,
+      contract: request.contract,
       requestId: request.requestId,
       ownerId: request.ownerId,
       controlId: request.controlId,
@@ -232,10 +267,12 @@ export default function (pi) {
       return;
     }
     const text = "Refined: " + request.snapshot.text;
-    // The host rejects a candidate whose revision is not newer than the
-    // operation's (each progress frame bumps it), exactly like a real runtime.
+    // Candidate revisions are their own namespace: the host compares them with
+    // the previous candidate, never with the transport/status sequence. The
+    // real Workflow adapter sends its first candidate as revision 1, so this
+    // fixture does the same instead of papering over the old comparison.
     port.candidate({
-      candidateRevision: 100,
+      candidateRevision: 1,
       text,
       summary: "Fixture refinement: kept the intent.",
     });
@@ -288,19 +325,64 @@ export default function (pi) {
     }
   });
 
-  pi.events.on("host-contributions:hello", () => {
-    supported = true;
-    publish();
-  });
-  pi.events.on("host-contributions:probe", () => {
+  // A publisher must not advertise a control until the host hello it actually
+  // received negotiates. LEGACY_HELLO lets the E2E suite exercise the old-host
+  // negative case without changing the real host's hello frame.
+  function onHello(hello, source) {
+    let payload = hello && typeof hello === "object" ? hello : {};
+    if (LEGACY_HELLO) {
+      payload = { ...payload };
+      delete payload.composerTransform;
+    }
+    const advertised =
+      payload.composerTransform && typeof payload.composerTransform === "object"
+        ? payload.composerTransform
+        : undefined;
+    const verdict = negotiateComposerTransform(advertised);
+    supported = verdict.ok;
+    log("hello", {
+      source,
+      supported,
+      reason: verdict.ok ? null : verdict.error.code,
+      legacy: LEGACY_HELLO,
+      keys: Object.keys(payload).sort(),
+    });
     if (supported) publish();
-  });
+  }
+
+  // Like the real publisher, ask the host to re-announce: an extension can be
+  // loaded after the initial hello, and only a received hello can arm us.
+  function probe() {
+    log("probe", { sessionId });
+    pi.events.emit("host-contributions:probe", {
+      contractVersion: 1,
+      owner: { id: OWNER },
+      sessionId,
+      maxContributions: 100,
+    });
+  }
+
+  // The session host binds its contribution bridge after extension
+  // session_start, so a single immediate probe can land before the bridge
+  // listens. Retry briefly; publishing still requires a negotiated hello.
+  function requestHello() {
+    probe();
+    for (const delay of [50, 250, 1000, 3000, 6000]) {
+      setTimeout(() => {
+        if (!supported) probe();
+      }, delay);
+    }
+  }
+
+  pi.events.on("host-contributions:hello", (hello) => onHello(hello, "hello"));
+  requestHello();
   pi.on("session_start", (_event, ctx) => {
     try {
       sessionId = ctx.sessionManager.getSessionId();
     } catch {
       /* keep the default */
     }
+    requestHello();
     if (supported) publish();
   });
 }
@@ -327,6 +409,8 @@ test.afterEach(async ({}, testInfo) => {
     const entries = existsSync(logPath) ? readFileSync(logPath, "utf8").trim() : "(empty)";
     await testInfo.attach("publisher-log.jsonl", { body: entries, contentType: "text/plain" });
     console.log(`publisher log (${testInfo.title}):\n${entries}`);
+    const mainOutput = app?.output.join("") ?? "";
+    if (mainOutput) console.log(`main output (${testInfo.title}):\n${mainOutput}`);
   }
   if (app) {
     await app.shutdown();
@@ -377,6 +461,18 @@ async function launchRefinement(
       env: {
         FIXTURE_COMPOSER_LOG: logPath,
         FIXTURE_SCENARIO: scenario,
+        // An agent harness can export Desktop host-routing overrides. Clear
+        // them so this spec negotiates with the repo-built host, not with an
+        // installed app's older bundle (the gap this spec must detect).
+        PI_DESKTOP_HOST_ENTRY: "",
+        PI_DESKTOP_HOST_BUILD: "",
+        PI_DESKTOP_HOST_MODE: "",
+        PI_DESKTOP_HOST_ROLE: "",
+        PI_DESKTOP_SESSION_ID: "",
+        PI_DESKTOP_NODE: "",
+        PI_DESKTOP_NPM_CLI: "",
+        PI_DESKTOP_SAFE_MODE: "",
+        PI_DESKTOP_WORKFLOW_BUNDLE_DIR: "",
         // This spec predates managed attachments and exercises the legacy
         // composer image path that the refinement transform consumes. The
         // dedicated attachments spec enables the managed path explicitly.
@@ -419,6 +515,43 @@ function release(search: (name: string) => string): void {
   writeFileSync(search("release"), "go\n", "utf8");
 }
 
+/**
+ * Collects the host's composer-transform diagnostics from the ordinary session
+ * event stream. `composer.transform` is the only handler that emits an
+ * `accepted` line for a request id, so this observes the typed transport
+ * without mutating the frozen preload bridge.
+ */
+async function recordComposerDiagnostics(current: FakeApp): Promise<() => Promise<string[]>> {
+  await current.window.evaluate(() => {
+    const holder = window as unknown as {
+      pi: {
+        sessions: {
+          onEvent(
+            listener: (envelope: {
+              events?: Array<{ event?: string; payload?: { line?: unknown } }>;
+            }) => void,
+          ): () => void;
+        };
+      };
+      fixtureComposerLines?: string[];
+      fixtureComposerOff?: () => void;
+    };
+    const lines: string[] = [];
+    holder.fixtureComposerLines = lines;
+    holder.fixtureComposerOff = holder.pi.sessions.onEvent((envelope) => {
+      for (const entry of envelope.events ?? []) {
+        if (entry.event !== "composer_transform.diagnostic") continue;
+        const line = entry.payload?.line;
+        if (typeof line === "string") lines.push(line);
+      }
+    });
+  });
+  return () =>
+    current.window.evaluate(
+      () => (window as unknown as { fixtureComposerLines?: string[] }).fixtureComposerLines ?? [],
+    );
+}
+
 async function openSession(current: FakeApp): Promise<void> {
   const newSession = current.window.getByRole("button", { name: /new session/i }).first();
   await expect(newSession).toBeVisible({ timeout: 60_000 });
@@ -432,8 +565,15 @@ function composer(current: FakeApp): Locator {
   return current.window.getByRole("textbox", { name: "Prompt" });
 }
 
+/**
+ * The FIXTURE publisher's control. The bundled Workflow now really loads and
+ * ships its own refine control too, so this spec must target its own owner
+ * rather than whichever control happens to render first.
+ */
 function control(current: FakeApp): Locator {
-  return current.window.getByTestId("composer-control").first();
+  // `e2e.refine` is the fixture publisher's owner id inside
+  // REFINEMENT_EXTENSION.
+  return current.window.locator('[data-testid="composer-control"][data-owner="e2e.refine"]');
 }
 
 function sendButton(current: FakeApp): Locator {
@@ -533,6 +673,22 @@ test("the control sits in the bottom-right composer row and reports armed state 
   await expect(launched.app.window.getByTestId("composer-armed-hint")).toHaveCount(0);
 });
 
+test("an old-style hello never publishes the composer-control", async () => {
+  const launched = await launchRefinement("candidate", {
+    extraEnv: { FIXTURE_LEGACY_HELLO: "1" },
+  });
+  await openSession(launched.app);
+
+  const hello = await launched.waitForLog("hello");
+  expect(hello.source).toBe("hello");
+  expect(hello.supported).toBe(false);
+  expect(hello.reason).toBe("unknown-version");
+  expect(hello.legacy).toBe(true);
+  await expect(control(launched.app)).toHaveCount(0);
+  expect(launched.log().filter((entry) => entry.event === "publish")).toHaveLength(0);
+  expect(launched.log().filter((entry) => entry.event === "started")).toHaveLength(0);
+});
+
 test("refine → send → return → off → edit → send dispatches only the later human send", async () => {
   const launched = await launchRefinement("candidate");
   await openSession(launched.app);
@@ -572,19 +728,52 @@ test("refine → send → return → off → edit → send dispatches only the l
   expect(started).toHaveLength(1);
 });
 
-test("a typed /command runs the same structured operation as an armed Send", async () => {
-  const launched = await launchRefinement("candidate");
+test("a typed /command goes through composer.transform and CAS-applies when idle", async () => {
+  const typed = "/fixture-prompt rewrite the intro for maintainers";
+  const launched = await launchRefinement("candidate", { release: true });
   await openSession(launched.app);
+  const diagnostics = await recordComposerDiagnostics(launched.app);
 
   const prompt = composer(launched.app);
   await prompt.click();
-  await prompt.fill("/fixture-prompt rewrite the intro for maintainers");
+  await prompt.fill(typed);
   await prompt.press("Enter");
 
   const started = await launched.waitForLog("started");
-  // The literal arguments are the refinement input; the buffer stays the base.
+  expect(started.contract).toBe(COMPOSER_TRANSFORM_CONTRACT);
+  // The literal arguments (not the command line) are the refinement input,
+  // while the live buffer remains the CAS base until the candidate arrives.
   expect(started.text).toBe("rewrite the intro for maintainers");
+  await expect(prompt).toHaveValue(typed);
+
+  // The host emits this line only from the `composer.transform` handler that
+  // accepted this exact request id. The public command handler cannot mint a
+  // transform request, and a provider prompt never reaches this registry.
+  await expect
+    .poll(
+      async () =>
+        (await diagnostics()).filter(
+          (line) =>
+            line.includes(`composer-transform ${String(started.requestId)} `) &&
+            line.includes(" accepted "),
+        ).length,
+      { timeout: 30_000 },
+    )
+    .toBe(1);
+
+  // Release the operation now that the idle draft is the captured base. Its
+  // result is applied atomically, with no conflict hint from either the
+  // renderer's CAS guard or the legacy editor-text fallback.
+  release((name) => join(logDir ?? "", name));
+  await launched.waitForLog("candidate");
   await expectDraft(launched.app, "Refined: rewrite the intro for maintainers");
+  const applied = await launched.waitForLog("applied");
+  expect(applied.requestId).toBe(started.requestId);
+  expect(Number(applied.appliedRevision)).toBeGreaterThan(0);
+  await expect(launched.app.window.getByTestId("composer-operation-conflict")).toHaveCount(0);
+  await expect(
+    launched.app.window.getByText(/draft changed while it was being refined/i),
+  ).toHaveCount(0);
   await expect(control(launched.app)).toHaveAttribute("aria-pressed", "false");
   expect(launched.log().filter((entry) => entry.event === "public-command-ran")).toHaveLength(0);
   await expectNoConversationRow(launched.app);

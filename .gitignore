@@ -23,6 +23,10 @@ resources/runtime/*
 resources/extensions/*
 !resources/extensions/README.md
 resources/workflow/*.tgz
+# Single tracked source artifact for the current tarball-kind pin, so a clean
+# checkout and CI can stage offline. Any other tarball here stays ignored, and
+# a future release-kind re-pin removes this exception.
+!resources/workflow/dieulc-workflow-0.17.7-dev.0.tgz
 
 # Playwright artifacts
 /test-results/

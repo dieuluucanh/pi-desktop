@@ -33,6 +33,7 @@
     "workflow:verify": "node scripts/verify-workflow-bundle.mjs",
     "workflow:package:verify": "node scripts/verify-packaged-workflow.mjs",
     "workflow:lock": "node scripts/stage-workflow-bundle.mjs --update-lock",
+    "workflow:release:verify": "node scripts/verify-workflow-release-pin.mjs",
     "release:extension": "node scripts/release-extension.mjs",
     "release:extension:status": "node scripts/release-extension.mjs --status",
     "pi:status": "node scripts/pi-agent.mjs --status",

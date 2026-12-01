@@ -1119,9 +1119,14 @@ export function reduceComposerOperation(
       if (!candidate || !operation || operation.operationId === undefined) return state;
       if (fenceMismatch(operation, event)) return state;
       if (isTerminalStatus(operation.status)) return state;
+      // Candidate ordering is monotonic in the candidate namespace only: an
+      // equal or older candidate frame is a duplicate/late delivery and must
+      // never replace a newer one. The transport/status revision is a separate
+      // namespace (prompt-refinement follow-up), so this comparison never
+      // involves it.
       if (
         operation.candidate &&
-        operation.candidate.candidateRevision === candidate.candidateRevision
+        operation.candidate.candidateRevision >= candidate.candidateRevision
       ) {
         return state;
       }

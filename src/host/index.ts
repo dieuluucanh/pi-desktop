@@ -364,6 +364,12 @@ function createCore(options: {
         eventBus: contributionBus,
         ...(request.npmCommand ? { npmCommand: request.npmCommand } : {}),
         ...(request.projectTrusted === undefined ? {} : { projectTrusted: request.projectTrusted }),
+        // The staged Workflow artifact is a NAMED BUILTIN, so the loader needs
+        // the resolved factory. Dropping it here meant the builtin was resolved
+        // and reported as "registered" while never actually loading: the app had
+        // no Workflow commands, no contributions and no refine control, which is
+        // why `/prompt` looked like a no-op.
+        ...(request.workflowBuiltin ? { workflowBuiltin: request.workflowBuiltin } : {}),
         // Phase timings for the last open (2026-11-07 plan): the adapter owns
         // services/scope/session, the core owns trust/bind/reconcile.
         ...(request.onPhase ? { onPhase: request.onPhase } : {}),

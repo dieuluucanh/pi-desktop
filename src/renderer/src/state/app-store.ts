@@ -12,6 +12,12 @@ import { mergeTerminalPrefs, type TerminalPrefs } from "../../../shared/terminal
 import { mergeEditorPrefs, type EditorPrefs } from "../../../shared/editor-prefs";
 import { contributionInputLocked } from "../../../shared/extension-contributions-view";
 import {
+  WORKFLOW_OWNER_ID,
+  WORKFLOW_PUBLIC_COMMAND,
+  resolveWorkflowRefinementSource,
+  type WorkflowRefinementProvenance,
+} from "../../../shared/workflow-bundle";
+import {
   sanitizeRelatedArchive,
   type ArchivedRelatedSession,
 } from "../../../shared/related-session-archive";
@@ -315,6 +321,7 @@ import {
   COMPOSER_TRANSFORM_CONTRACT,
   COMPOSER_TRANSFORM_EVENTS,
   parseComposerTransformCurrentStatus,
+  parseComposerTransformSessionBlock,
   type ComposerTransformBinding,
 } from "../../../shared/composer-transform";
 import {
@@ -325,6 +332,7 @@ import {
   type ComposerSendRoute,
 } from "../session/composer-send";
 import {
+  matchComposerTransformCommand,
   planComposerCommandTransform,
   type ComposerCommandTransformRoute,
 } from "../session/composer-command-route";
@@ -1116,6 +1124,13 @@ export interface AppStateShape {
   mainOutdated: string | null;
   /** Transient, user-visible explanation for an action that is not wired yet. */
   hint: string | null;
+  /**
+   * A tab-local composer notice (prompt-refinement follow-up): a blocked
+   * refinement explains itself next to the composer instead of only in the
+   * app-wide status bar. Keyed by tab; cleared when it is dismissed, the draft
+   * is sent, or a refinement actually starts.
+   */
+  composerNotices: Record<string, string>;
   /** A connectivity failure the user should see until it is dismissed or a call works. */
   offlineNotice: string | null;
   /**
@@ -1322,6 +1337,8 @@ export interface AppStateShape {
   /** Hides the trust prompt, leaving the project untrusted. */
   dismissTrust: () => void;
   setHint: (hint: string | null) => void;
+  /** Sets or clears one tab's composer-local notice. */
+  setComposerNotice: (tabId: string, message: string | null) => void;
   /**
    * Records a failed operation: sets the transient hint and, when the message
    * looks like a network failure, raises the persistent offline banner
@@ -1539,6 +1556,13 @@ export interface AppStateShape {
 
   /** Completion engine (plan step 7). */
   completionCommands: Record<string, HostCommandEntry[]>;
+  /**
+   * Host-resolved refinement provenance per tab (prompt-refinement follow-up).
+   * The host names the winning registration; the renderer never classifies a
+   * command path itself, so an installed override is treated like any other
+   * fixed Workflow copy.
+   */
+  refinementProvenance: Record<string, WorkflowRefinementProvenance>;
   completionFiles: Record<string, FileCacheEntry>;
   loadCommands: (tabId: string, options?: { refresh?: boolean }) => Promise<HostCommandEntry[]>;
   /** Drops a tab's cached command list so the next lookup refetches it. */
@@ -2918,17 +2942,27 @@ function tabHostReadable(state: AppStateShape, tabId: string): boolean {
   return tab.status === "idle" || tab.status === "running" || tab.status === "starting";
 }
 
+/**
+ * The one host-owned binding for a tab (prompt-refinement follow-up).
+ *
+ * The renderer must never synthesize identity: the host mints the canonical
+ * binding (session id, epoch, unpredictable binding id, host generation) and
+ * publishes it on `SessionSnapshot.composerTransform`, which the extension
+ * receives on the same capability hello. An unbound/old host has no block here,
+ * so the caller refuses with an actionable message instead of inventing a
+ * `tab:<id>` value the extension could never accept.
+ */
 function composerBindingFor(state: AppStateShape, tabId: string): ComposerTransformBinding | null {
-  const identity = state.sessionStates[tabId] as { sessionId?: string | null } | undefined;
+  const identity = state.sessionStates[tabId] as
+    { sessionId?: string | null; composerTransform?: unknown } | undefined;
   const sessionId = typeof identity?.sessionId === "string" ? identity.sessionId : null;
   if (!sessionId) return null;
-  const epoch = state.sessionEpochs[tabId] ?? 0;
-  return {
-    sessionId,
-    epoch,
-    bindingId: `tab:${tabId}`.slice(0, 160),
-    hostGeneration: epoch,
-  };
+  const parsed = parseComposerTransformSessionBlock(identity?.composerTransform);
+  if (!parsed.ok) return null;
+  // A block for another session (a stale frame that lost its tab fence) never
+  // authorizes an operation in this tab.
+  if (parsed.value.binding.sessionId !== sessionId) return null;
+  return parsed.value.binding;
 }
 
 /**
@@ -3008,6 +3042,46 @@ function queuedComposerMessages(state: AppStateShape, tabId: string): number {
 }
 
 /**
+ * Provenance flags for the built-in refinement command. The owner, name and
+ * source checks are deliberately conjunctive: Workflow being installed is not
+ * enough, the command must be an extension command with the published name,
+ * and ownership is derived by the shared reader exactly as the host derives a
+ * related-session owner key (path first, then `package:<source>`).
+ *
+ * Only the staged built-in may be refused for a missing negotiation. A foreign
+ * `/prompt` while Workflow is installed is reported as foreign so it cannot
+ * borrow the built-in's control; with no Workflow owner every other publisher
+ * keeps its existing routing untouched.
+ */
+function workflowRefineCommandFlags(
+  state: AppStateShape,
+  tabId: string,
+  resolution: { name: string; source?: string; sourceInfo?: unknown },
+  controls: readonly ComposerControlDescriptor[],
+): { unsupported: boolean; foreign: boolean } {
+  if (resolution.source !== "extension" || resolution.name !== WORKFLOW_PUBLIC_COMMAND) {
+    return { unsupported: false, foreign: false };
+  }
+  if (!state.contributions[tabId]?.owners.some((owner) => owner.ownerId === WORKFLOW_OWNER_ID)) {
+    return { unsupported: false, foreign: false };
+  }
+  // The HOST resolves which copy won; the renderer only consumes that verdict.
+  // A fallback for an older host uses the same exact-identity rule (the SDK's
+  // `builtin:workflow` path), never a `workflow/index.ts` suffix.
+  const provenance = state.refinementProvenance[tabId];
+  const builtin =
+    provenance && provenance.command === WORKFLOW_PUBLIC_COMMAND
+      ? provenance.builtin
+      : resolveWorkflowRefinementSource({ sourceInfo: resolution.sourceInfo }).builtin;
+  // The control is the negotiation: a host that advertises one must keep the
+  // structured path. Only its absence fails closed for the built-in command.
+  const negotiated = matchComposerTransformCommand(controls, WORKFLOW_PUBLIC_COMMAND).some(
+    (control) => control.ownerId === WORKFLOW_OWNER_ID,
+  );
+  return { unsupported: builtin && !negotiated, foreign: !builtin };
+}
+
+/**
  * The typed-command transform decision for one resolved `/command`
  * (plan step 24). A read of the live store only: it never clears the draft,
  * remembers history or starts work, so a refusal leaves everything editable.
@@ -3015,14 +3089,20 @@ function queuedComposerMessages(state: AppStateShape, tabId: string): number {
 function composerCommandTransformRouteFor(
   state: AppStateShape,
   tabId: string,
-  resolution: { name: string; argument: string; source?: string },
+  resolution: { name: string; argument: string; source?: string; sourceInfo?: unknown },
 ): ComposerCommandTransformRoute {
   const tab = state.tabs.find((entry) => entry.id === tabId);
   const bashRunning =
     (state.sessionStates[tabId] as { bashRunning?: boolean } | undefined)?.bashRunning === true;
+  const controls = composerOperationStateFor(state, tabId).projection.controls;
+  const refineFlags = workflowRefineCommandFlags(state, tabId, resolution, controls);
   return planComposerCommandTransform({
-    ...resolution,
-    controls: composerOperationStateFor(state, tabId).projection.controls,
+    name: resolution.name,
+    argument: resolution.argument,
+    source: resolution.source,
+    unsupportedRefineCommand: refineFlags.unsupported,
+    foreignRefineCommand: refineFlags.foreign,
+    controls,
     operation: composerOperationDerivedFor(state, tabId),
     running: tab?.status === "running",
     bashRunning,
@@ -3723,6 +3803,7 @@ async function startComposerTransformSend(
     return "refused";
   }
 
+  state.setComposerNotice(tabId, null);
   live.applyComposerOperationEvent(tabId, {
     type: "start",
     requestId,
@@ -3937,6 +4018,7 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
   info: null,
   mainOutdated: null,
   hint: null,
+  composerNotices: {},
   offlineNotice: null,
   staleHosts: {},
   tabs: [],
@@ -4000,6 +4082,7 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
   historySeed: {},
   historyBrowse: {},
   completionCommands: {},
+  refinementProvenance: {},
   completionFiles: {},
   modelCatalog: {},
   providerAuth: {},
@@ -4577,6 +4660,18 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
   dismissTrust: () => set({ trustPrompt: null }),
 
   setHint: (hint) => set({ hint }),
+
+  setComposerNotice: (tabId, message) => {
+    const current = get().composerNotices;
+    if (message === null) {
+      if (!(tabId in current)) return;
+      const { [tabId]: _removed, ...rest } = current;
+      set({ composerNotices: rest });
+      return;
+    }
+    if (current[tabId] === message) return;
+    set({ composerNotices: { ...current, [tabId]: message } });
+  },
 
   noteFailure: (error) => {
     const message = errorMessage(error);
@@ -6360,9 +6455,19 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
     if (!api?.sessions) return cached ?? [];
     try {
       const response = (await api.sessions.request({ tabId, method: "commands.list" })) as
-        { commands?: HostCommandEntry[] } | undefined;
+        | {
+            commands?: HostCommandEntry[];
+            refinement?: WorkflowRefinementProvenance;
+          }
+        | undefined;
       const commands = Array.isArray(response?.commands) ? response.commands : [];
-      set({ completionCommands: { ...get().completionCommands, [tabId]: commands } });
+      const refinement = response?.refinement;
+      set({
+        completionCommands: { ...get().completionCommands, [tabId]: commands },
+        ...(refinement && typeof refinement === "object"
+          ? { refinementProvenance: { ...get().refinementProvenance, [tabId]: refinement } }
+          : {}),
+      });
       return commands;
     } catch (error) {
       get().noteFailure(error);
@@ -6372,7 +6477,8 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
 
   invalidateCommands: (tabId) => {
     const { [tabId]: _removed, ...rest } = get().completionCommands;
-    set({ completionCommands: rest });
+    const { [tabId]: _stale, ...provenance } = get().refinementProvenance;
+    set({ completionCommands: rest, refinementProvenance: provenance });
   },
 
   completeCommandArguments: async (tabId, name, prefix) => {
@@ -6486,8 +6592,13 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
         name,
         argument,
         source: command.source,
+        sourceInfo: command.sourceInfo,
       });
       if (typed.kind === "refuse") {
+        // A refused refinement explains itself AT the composer (the status-bar
+        // hint alone is easy to miss and reads like nothing happened), while
+        // the draft, attachments and history stay byte-for-byte untouched.
+        get().setComposerNotice(tabId, typed.hint);
         set({ hint: typed.hint });
         return { handled: true, sent: false, disposition: "refused" };
       }

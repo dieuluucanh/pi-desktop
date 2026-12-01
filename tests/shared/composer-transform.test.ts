@@ -7,9 +7,12 @@ import {
   COMPOSER_CONTROL_BEHAVIORS,
   COMPOSER_CONTROL_ICONS,
   COMPOSER_CONTROL_KIND,
+  COMPOSER_CONTROL_SLOT,
   COMPOSER_TRANSFORM_CONTRACT,
   COMPOSER_TRANSFORM_LIMITS,
   COMPOSER_TRANSFORM_PRIVACY,
+  COMPOSER_TRANSFORM_VERSION,
+  buildComposerTransformCapabilities,
   composerRendezvousChannel,
   composerTransformDiagnostics,
   composerTransformFallback,
@@ -38,7 +41,9 @@ import {
   CONTRIBUTION_KINDS,
   CONTRIBUTION_SLOTS,
   HOST_CONTRIBUTION_LIMITS,
+  HOST_CONTRIBUTION_VERSION,
   parseContributionEnvelope,
+  type HostContributionCapabilities,
 } from "../../src/shared/extension-contributions";
 
 /**
@@ -463,5 +468,57 @@ describe("composer-transform conformance with the publisher", () => {
     }
     expect(rememberComposerRequestId(seen, "req_alpha_0000").duplicate).toBe(true);
     expect(rememberComposerRequestId(seen, "req_alpha_9999").evicted).toBe("req_alpha_0000");
+  });
+});
+
+describe("advertised composer-transform capabilities", () => {
+  it("generates an accepted block from the frozen v1 constants", () => {
+    const advertised = buildComposerTransformCapabilities();
+    expect(advertised.contractVersion).toBe(COMPOSER_TRANSFORM_VERSION);
+    expect(advertised.kinds).toEqual([COMPOSER_CONTROL_KIND]);
+    expect(advertised.slots).toEqual([COMPOSER_CONTROL_SLOT]);
+    expect(advertised.maxFrameBytes).toBe(COMPOSER_TRANSFORM_LIMITS.maxAggregateFrameBytes);
+    expect(advertised.icons).toEqual([...COMPOSER_CONTROL_ICONS]);
+    // Consumers cannot mutate the frozen contract through the advertised block.
+    expect(advertised.icons).not.toBe(COMPOSER_CONTROL_ICONS);
+
+    const negotiated = negotiateComposerTransform(advertised);
+    expect(negotiated.ok).toBe(true);
+    if (negotiated.ok) {
+      expect(negotiated.value).toEqual({
+        version: COMPOSER_TRANSFORM_VERSION,
+        contract: COMPOSER_TRANSFORM_CONTRACT,
+        maxFrameBytes: COMPOSER_TRANSFORM_LIMITS.maxAggregateFrameBytes,
+        icons: [...COMPOSER_CONTROL_ICONS],
+      });
+    }
+
+    // The additive field is part of the generic contribution hello type.
+    const hostContributionCapabilities: HostContributionCapabilities = {
+      contractVersion: HOST_CONTRIBUTION_VERSION,
+      kinds: CONTRIBUTION_KINDS,
+      slots: CONTRIBUTION_SLOTS,
+      composerTransform: advertised,
+    };
+    expect(hostContributionCapabilities.composerTransform).toEqual(advertised);
+  });
+
+  it("rejects version, kind and slot mismatches", () => {
+    const advertised = buildComposerTransformCapabilities();
+    expectError(
+      negotiateComposerTransform({
+        ...advertised,
+        contractVersion: COMPOSER_TRANSFORM_VERSION - 1,
+      }),
+      "unknown-version",
+    );
+    expectError(
+      negotiateComposerTransform({ ...advertised, kinds: ["status"] }),
+      "unsupported-kind",
+    );
+    expectError(
+      negotiateComposerTransform({ ...advertised, slots: ["input"] }),
+      "unsupported-kind",
+    );
   });
 });

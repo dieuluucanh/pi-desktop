@@ -7,8 +7,20 @@ import {
   type SessionCoreDeps,
   type SessionRuntimeRequest,
 } from "../../src/host/session-core";
+import type { ComposerTransformHost } from "../../src/host/composer-transform";
 import { createSdkContributionBridge } from "../../src/host/sdk/contributions";
 import type { AttachmentDeliveryScope } from "../../src/shared/attachments";
+import {
+  COMPOSER_CONTROL_KIND,
+  COMPOSER_CONTROL_SLOT,
+  COMPOSER_TRANSFORM_EVENTS,
+  buildComposerTransformCapabilities,
+  buildComposerTransformSessionBlock,
+  negotiateComposerTransform,
+  type ComposerTransformBinding,
+  type ComposerTransformResult,
+} from "../../src/shared/composer-transform";
+import type { HostContributionCapabilities } from "../../src/shared/extension-contributions";
 import { attachmentTranscriptCard } from "../../src/shared/attachments";
 import { renderAttachmentTextSections } from "../../src/attachments/text";
 import {
@@ -1354,6 +1366,51 @@ describe("generic extension contributions (orchestrator step 8)", () => {
     };
   }
 
+  const genericHellos = (bus: ReturnType<typeof inMemoryBus>) =>
+    bus.sent.filter((entry) => entry.channel === "host-contributions:hello");
+
+  const transformHellos = (bus: ReturnType<typeof inMemoryBus>) =>
+    bus.sent.filter((entry) => entry.channel === COMPOSER_TRANSFORM_EVENTS.hello);
+
+  const helloCapabilities = (entry: { payload: unknown } | undefined) =>
+    entry?.payload as HostContributionCapabilities;
+
+  /** Only the lifecycle/capability surface the composition root uses. */
+  function fakeTransformHost(
+    bus: ReturnType<typeof inMemoryBus>,
+    lifecycle: string[],
+    binding?: ComposerTransformBinding,
+  ): ComposerTransformHost {
+    const capabilities = buildComposerTransformCapabilities();
+    const block = binding ? buildComposerTransformSessionBlock(binding) : undefined;
+    const unavailable = (): ComposerTransformResult<never> => ({
+      ok: false,
+      error: { code: "unsupported-contract", message: "fixture" },
+    });
+    return {
+      handlers: () => ({}),
+      start: unavailable,
+      status: unavailable,
+      current: unavailable,
+      cancel: unavailable,
+      applied: unavailable,
+      capabilities: () => block ?? capabilities,
+      sessionBlock: () => block,
+      announce() {
+        lifecycle.push("announce");
+        bus.emit(COMPOSER_TRANSFORM_EVENTS.hello, block ?? capabilities);
+      },
+      invalidate(reason) {
+        lifecycle.push(`invalidate:${reason}`);
+      },
+      reset() {
+        lifecycle.push("reset");
+      },
+      dispose() {},
+      diagnostics: () => undefined,
+    };
+  }
+
   it("gives the runtime the shared bus and answers contributions.state", async () => {
     const bus = inMemoryBus();
     const requests: SessionRuntimeRequest[] = [];
@@ -1372,7 +1429,10 @@ describe("generic extension contributions (orchestrator step 8)", () => {
     // extension's `pi.events` publication would land on a private bus.
     expect(requests[0]?.eventBus).toBe(bus);
     // Bind announces support, which is what makes an extension publish.
-    expect(bus.sent.some((entry) => entry.channel === "host-contributions:hello")).toBe(true);
+    expect(genericHellos(bus)).toHaveLength(1);
+    // No injected transform host means no composer capability on that hello.
+    expect(helloCapabilities(genericHellos(bus)[0])?.composerTransform).toBeUndefined();
+    expect(transformHellos(bus)).toHaveLength(0);
 
     bus.emit("host-contributions:update", envelope());
     const snapshot = (await call("contributions.state")) as {
@@ -1411,9 +1471,129 @@ describe("generic extension contributions (orchestrator step 8)", () => {
     expect(
       ((await call("contributions.state")) as { contributions: unknown[] }).contributions,
     ).toHaveLength(0);
-    expect(bus.sent.filter((entry) => entry.channel === "host-contributions:hello")).toHaveLength(
-      2,
-    );
+    expect(genericHellos(bus)).toHaveLength(2);
+  });
+
+  it("advertises the live composer-transform capability on announce and probe", async () => {
+    const bus = inMemoryBus();
+    const lifecycle: string[] = [];
+    const { call } = harness({
+      contributionBus: bus,
+      createContributionBridge: (host) => createSdkContributionBridge({ host, bus }),
+      createComposerTransformHost: () => fakeTransformHost(bus, lifecycle),
+    });
+
+    await call("session.create");
+    // Invalidate and reset still happen before either hello is published.
+    expect(lifecycle).toEqual(["invalidate:the session binding changed", "reset", "announce"]);
+    expect(genericHellos(bus)).toHaveLength(1);
+    expect(transformHellos(bus)).toHaveLength(1);
+    const announced = helloCapabilities(genericHellos(bus)[0]);
+    expect(announced.kinds).toContain(COMPOSER_CONTROL_KIND);
+    expect(announced.slots).toContain(COMPOSER_CONTROL_SLOT);
+    expect(negotiateComposerTransform(announced.composerTransform).ok).toBe(true);
+
+    bus.emit("host-contributions:probe", {});
+    // One generic hello per announce/probe: the capability rides inside the
+    // existing payload instead of adding a second generic frame.
+    expect(genericHellos(bus)).toHaveLength(2);
+    const probed = helloCapabilities(genericHellos(bus)[1]);
+    expect(negotiateComposerTransform(probed.composerTransform).ok).toBe(true);
+    expect(transformHellos(bus)).toHaveLength(1);
+  });
+
+  it("omits composerTransform when a transform host cannot be built", async () => {
+    const exercise = async (
+      createComposerTransformHost?: SessionCoreDeps["createComposerTransformHost"],
+    ) => {
+      const bus = inMemoryBus();
+      const { call, core } = harness({
+        contributionBus: bus,
+        createContributionBridge: (host) => createSdkContributionBridge({ host, bus }),
+        ...(createComposerTransformHost ? { createComposerTransformHost } : {}),
+      });
+      await call("session.create");
+      expect(genericHellos(bus)).toHaveLength(1);
+      expect(helloCapabilities(genericHellos(bus)[0])?.composerTransform).toBeUndefined();
+      expect(transformHellos(bus)).toHaveLength(0);
+      await core.dispose();
+    };
+    await exercise();
+    await exercise(() => null);
+  });
+
+  it("exposes one canonical binding on state.get and on the hello that matches it", async () => {
+    const bus = inMemoryBus();
+    const lifecycle: string[] = [];
+    const binding = {
+      sessionId: "session-1",
+      epoch: 4,
+      bindingId: "host-0123456789abcdef0123456789abcdef",
+      hostGeneration: 4,
+    };
+    const { call, core } = harness({
+      contributionBus: bus,
+      createContributionBridge: (host) => createSdkContributionBridge({ host, bus }),
+      createComposerTransformHost: () => fakeTransformHost(bus, lifecycle, binding),
+    });
+
+    // Unbound: the snapshot must not carry a partially usable identity.
+    const unbound = (await call("state.get")) as Record<string, unknown>;
+    expect("composerTransform" in unbound).toBe(false);
+
+    await call("session.create");
+
+    const first = (await call("state.get")) as {
+      composerTransform?: Record<string, unknown>;
+    };
+    const block = first.composerTransform;
+    expect(block).toBeTruthy();
+    // Every advertised field plus the canonical binding, not a subset.
+    for (const field of [
+      "contractVersion",
+      "kinds",
+      "slots",
+      "maxFrameBytes",
+      "icons",
+      "binding",
+    ]) {
+      expect(Object.prototype.hasOwnProperty.call(block, field)).toBe(true);
+    }
+    expect(block?.binding).toEqual(binding);
+    expect(block?.contractVersion).toBe(1);
+
+    // The hello the extension receives carries the very same binding.
+    const announced = helloCapabilities(genericHellos(bus)[0]);
+    expect(announced.composerTransform?.binding).toEqual(binding);
+    expect(transformHellos(bus)[0]?.payload).toMatchObject({ binding });
+
+    // Repeated reads never mint a new identity.
+    const second = (await call("state.get")) as { composerTransform?: { binding?: unknown } };
+    expect(second.composerTransform?.binding).toEqual(binding);
+    await core.dispose();
+  });
+
+  it("keeps one generic hello per rebind with a live transform host", async () => {
+    const bus = inMemoryBus();
+    const lifecycle: string[] = [];
+    const { call } = harness({
+      contributionBus: bus,
+      createContributionBridge: (host) => createSdkContributionBridge({ host, bus }),
+      createComposerTransformHost: () => fakeTransformHost(bus, lifecycle),
+    });
+
+    await call("session.create");
+    await call("session.fork", { entryId: "entry-1" });
+    expect(genericHellos(bus)).toHaveLength(2);
+    expect(transformHellos(bus)).toHaveLength(2);
+    expect(lifecycle).toEqual([
+      "invalidate:the session binding changed",
+      "reset",
+      "announce",
+      "invalidate:the session binding changed",
+      "reset",
+      "announce",
+    ]);
   });
 
   it("runs an action through the live command runner with the published args", async () => {

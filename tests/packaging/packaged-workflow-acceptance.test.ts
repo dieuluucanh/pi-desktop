@@ -5,7 +5,16 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 
+import { createContributionHost } from "../../src/host/contributions";
 import {
+  buildComposerTransformCapabilities,
+  negotiateComposerTransform,
+  type ComposerTransformCapabilities,
+} from "../../src/shared/composer-transform";
+import { WORKFLOW_OWNER_ID, WORKFLOW_PUBLIC_COMMAND } from "../../src/shared/workflow-bundle";
+import {
+  assessSessionReadiness,
+  checkDesktopRefinementCapability,
   REQUIRED_PARITY_COMMANDS,
   REQUIRED_REFINEMENT_COMMANDS,
   availableRuntimes,
@@ -274,6 +283,78 @@ describe("bundled Node preflight", () => {
   });
 });
 
+describe("Desktop hello negotiation acceptance", () => {
+  function helloFrom(newHost: boolean) {
+    return createContributionHost({
+      emit: () => undefined,
+      runCommand: async () => ({ ran: false }),
+      ...(newHost
+        ? { capabilities: () => ({ composerTransform: buildComposerTransformCapabilities() }) }
+        : {}),
+    }).hello();
+  }
+
+  function stagedCopy(): string {
+    const dir = join(tempDir(), "workflow");
+    cpSync(join(repoRoot, WORKFLOW_STAGE_DIR), dir, { recursive: true });
+    return dir;
+  }
+
+  it("accepts the real host hello and the pinned artifact identity", async () => {
+    const result = await checkDesktopRefinementCapability({
+      hello: helloFrom(true),
+      artifactDir: stagedCopy(),
+      root: repoRoot,
+    });
+    expect(negotiateComposerTransform(helloFrom(true).composerTransform).ok).toBe(true);
+    expect(result).toEqual({
+      ok: true,
+      problems: [],
+      negotiated: true,
+      ownerId: WORKFLOW_OWNER_ID,
+      publicCommand: WORKFLOW_PUBLIC_COMMAND,
+    });
+  });
+
+  it("fails an old-host hello and a staged identity that drifted from the shared constants", async () => {
+    const old = await checkDesktopRefinementCapability({
+      hello: helloFrom(false),
+      artifactDir: stagedCopy(),
+      root: repoRoot,
+    });
+    expect(old.ok).toBe(false);
+    expect(old.problems.join("\n")).toMatch(/does not negotiate composer-transform-v1/);
+
+    const dir = stagedCopy();
+    for (const [file, before, after] of [
+      [
+        "workflow-contributions.ts",
+        /WORKFLOW_OWNER_ID = "[^"]+"/,
+        `WORKFLOW_OWNER_ID = "wrong.owner"`,
+      ],
+      [
+        "composer-transform-adapter.ts",
+        /COMPOSER_PUBLIC_COMMAND = "[^"]+"/,
+        `COMPOSER_PUBLIC_COMMAND = "wrong-command"`,
+      ],
+    ] as const) {
+      const path = join(dir, file);
+      const source = readFileSync(path, "utf8");
+      expect(before.test(source)).toBe(true);
+      writeFileSync(path, source.replace(before, after));
+    }
+    const drifted = await checkDesktopRefinementCapability({
+      hello: helloFrom(true),
+      artifactDir: dir,
+      root: repoRoot,
+    });
+    expect(drifted.ok).toBe(false);
+    expect(drifted.problems.join("\n")).toMatch(
+      /owner id .* does not match|public command .* does not match/,
+    );
+  });
+});
+
 describe("artifact check against the lock", () => {
   function stageCopy(): { dir: string; metadata: Record<string, unknown> } {
     const dir = join(tempDir(), "workflow");
@@ -331,5 +412,120 @@ describe("artifact check against the lock", () => {
       metadata: null,
     });
     expect(problems[0]).toMatch(/no staged Workflow bundle/);
+  });
+});
+
+/**
+ * Real packaged readiness (prompt-refinement follow-up, step 8).
+ *
+ * These exercise the session-role RPC verdict as DATA. They never claim a
+ * packaged binary ran: the actual scenario needs a locally built package and is
+ * reported NOT RUN when there is none.
+ */
+describe("session-role refinement readiness", () => {
+  // The verifier is a plain .mjs, so its declared port takes `unknown`; this
+  // adapter is the single place that narrows to the shared capability type.
+  const transform = {
+    negotiateComposerTransform: (capabilities: unknown) =>
+      negotiateComposerTransform(capabilities as ComposerTransformCapabilities | undefined),
+    WORKFLOW_OWNER_ID,
+  };
+
+  const binding = {
+    sessionId: "session-live",
+    epoch: 2,
+    bindingId: "host-aabbccddeeff00112233445566778899",
+    hostGeneration: 2,
+  };
+
+  const readyState = () => ({
+    sessionId: "session-live",
+    composerTransform: {
+      contractVersion: 1,
+      kinds: ["composer-control"],
+      slots: ["composer-actions"],
+      maxFrameBytes: 33_554_432,
+      icons: ["sparkles"],
+      binding,
+    },
+  });
+
+  const readyContributions = () => ({
+    contributions: [
+      {
+        ownerId: WORKFLOW_OWNER_ID,
+        kind: "composer-control",
+        id: "refine-prompt",
+        checked: false,
+        enabled: true,
+        behavior: "one-shot-return",
+      },
+    ],
+  });
+
+  it("accepts a real session whose state and contributions agree", () => {
+    const verdict = assessSessionReadiness({
+      hello: { role: "session" },
+      state: readyState(),
+      contributions: readyContributions(),
+      transform,
+    });
+    expect(verdict).toEqual({ ok: true, problems: [], controlCount: 1 });
+  });
+
+  it("requires the session role, not the control-role inspector", () => {
+    const verdict = assessSessionReadiness({
+      hello: { role: "control" },
+      state: readyState(),
+      contributions: readyContributions(),
+      transform,
+    });
+    expect(verdict.ok).toBe(false);
+    expect(verdict.problems.join("\n")).toMatch(/expected session/);
+  });
+
+  it("rejects a state block without a binding or with a foreign session", () => {
+    const missing = assessSessionReadiness({
+      hello: { role: "session" },
+      state: { sessionId: "session-live" },
+      contributions: readyContributions(),
+      transform,
+    });
+    expect(missing.ok).toBe(false);
+    expect(missing.problems.join("\n")).toMatch(/no composerTransform/);
+
+    const foreign = assessSessionReadiness({
+      hello: { role: "session" },
+      state: { ...readyState(), sessionId: "other-session" },
+      contributions: readyContributions(),
+      transform,
+    });
+    expect(foreign.ok).toBe(false);
+    expect(foreign.problems.join("\n")).toMatch(/does not name the opened session/);
+  });
+
+  it("rejects an owner-without-control publication", () => {
+    const verdict = assessSessionReadiness({
+      hello: { role: "session" },
+      state: readyState(),
+      contributions: { contributions: [{ ownerId: WORKFLOW_OWNER_ID, kind: "status" }] },
+      transform,
+    });
+    expect(verdict.ok).toBe(false);
+    expect(verdict.problems.join("\n")).toMatch(/exactly one published composer-control/);
+  });
+
+  it("rejects a control that is checked or disabled", () => {
+    for (const overrides of [{ checked: true }, { enabled: false }]) {
+      const verdict = assessSessionReadiness({
+        hello: { role: "session" },
+        state: readyState(),
+        contributions: {
+          contributions: [{ ...readyContributions().contributions[0], ...overrides }],
+        },
+        transform,
+      });
+      expect(verdict.ok, JSON.stringify(overrides)).toBe(false);
+    }
   });
 });

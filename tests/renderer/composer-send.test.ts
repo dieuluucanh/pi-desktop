@@ -86,7 +86,7 @@ function input(over: Partial<ComposerSendRouteInput> = {}): ComposerSendRouteInp
 const BINDING: ComposerTransformBinding = {
   sessionId: "session-1",
   epoch: 1,
-  bindingId: "tab:tab-1",
+  bindingId: "host-feedfacefeedfacefeedfacefeedface",
   hostGeneration: 1,
 };
 

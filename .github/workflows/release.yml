@@ -244,13 +244,18 @@ jobs:
 
       # Fetches the win32-x64 runtime, builds, regenerates the host shims, runs
       # `runtime:verify`, then NSIS + portable (+ `latest.yml`, blockmap).
+      # A development Workflow pin (tarball source or a -dev.N version) must
+      # never reach an installer. This runs before the build/upload steps of
+      # every platform job and fails loudly with the re-pin remediation.
+      - name: Verify the Workflow pin may ship
+        run: npm run workflow:release:verify
       - name: Build
         run: npm run build
 
       - name: Stage and verify the Workflow bundle
         run: |
           set -euo pipefail
-          npm run workflow:stage
+          npm run workflow:stage -- --offline
           npm run workflow:verify -- --offline --require-dev
 
       - name: Fetch the bundled runtime
@@ -396,13 +401,18 @@ jobs:
       - name: Install
         run: bash scripts/retry.sh 3 30 -- npm ci
 
+      # A development Workflow pin (tarball source or a -dev.N version) must
+      # never reach an installer. This runs before the build/upload steps of
+      # every platform job and fails loudly with the re-pin remediation.
+      - name: Verify the Workflow pin may ship
+        run: npm run workflow:release:verify
       - name: Build
         run: npm run build
 
       - name: Stage and verify the Workflow bundle
         run: |
           set -euo pipefail
-          npm run workflow:stage
+          npm run workflow:stage -- --offline
           npm run workflow:verify -- --offline --require-dev
 
       # Fetch order matters: `runtime:fetch` writes `resources/runtime/bin` for
@@ -641,13 +651,18 @@ jobs:
       - name: Install
         run: bash scripts/retry.sh 3 30 -- npm ci
 
+      # A development Workflow pin (tarball source or a -dev.N version) must
+      # never reach an installer. This runs before the build/upload steps of
+      # every platform job and fails loudly with the re-pin remediation.
+      - name: Verify the Workflow pin may ship
+        run: npm run workflow:release:verify
       - name: Build
         run: npm run build
 
       - name: Stage and verify the Workflow bundle
         run: |
           set -euo pipefail
-          npm run workflow:stage
+          npm run workflow:stage -- --offline
           npm run workflow:verify -- --offline --require-dev
 
       # Same ordering rule as linux: foreign x64 first without shims, host arm64

@@ -103,6 +103,73 @@ export function workflowRegistrations(snapshot: unknown): Array<Record<string, u
 /** Command names a resource row advertises. */
 export function contributedCommands(row: unknown): string[];
 
+export interface DesktopRefinementCapabilityInput {
+  /** The generic contribution hello, normally `createContributionHost().hello()`. */
+  hello: unknown;
+  /** The staged Workflow directory whose source constants are checked. */
+  artifactDir: string;
+  /** Repository root holding `src/shared`; defaults to this checkout. */
+  root?: string;
+}
+
+export interface DesktopRefinementCapabilityResult {
+  ok: boolean;
+  problems: string[];
+  negotiated: boolean;
+  ownerId: string | null;
+  publicCommand: string | null;
+}
+
+/** Shared by the packaged verifier and its unit-level acceptance case. */
+export function checkDesktopRefinementCapability(
+  input: DesktopRefinementCapabilityInput,
+): Promise<DesktopRefinementCapabilityResult>;
+
 export const sep: string;
 
 export function main(argv: string[]): Promise<number>;
+
+export interface SessionReadinessInput {
+  hello: unknown;
+  state: unknown;
+  contributions: unknown;
+  transform: {
+    /**
+     * The shared neutral `ComposerTransformResult`: `ok: true` or a structured
+     * `{ code, message }` error, exactly as `src/shared/composer-transform.ts`
+     * returns it.
+     */
+    negotiateComposerTransform?: (
+      capabilities: unknown,
+    ) => { ok: true } | { ok: false; error: { code: string; message: string } };
+    WORKFLOW_OWNER_ID?: string;
+  };
+}
+
+export interface SessionReadinessResult {
+  ok: boolean;
+  problems: string[];
+  controlCount: number;
+}
+
+/**
+ * Data-only verdict for one packaged session. `session.create` → `state.get` →
+ * `contributions.state` results feed it; a synthetic hello never does.
+ */
+export function assessSessionReadiness(input: SessionReadinessInput): SessionReadinessResult;
+
+export interface SessionReadinessObservation {
+  hello: unknown;
+  state: unknown;
+  contributions: unknown;
+  error: string | null;
+  stderr: string;
+}
+
+/**
+ * Spawns a `--role session` packaged host with a private offline profile and
+ * runs the real readiness sequence. Reports an error instead of throwing.
+ */
+export function startSessionReadinessScenario(
+  context: unknown,
+): Promise<SessionReadinessObservation>;

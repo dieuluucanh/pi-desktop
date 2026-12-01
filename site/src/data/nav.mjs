@@ -49,6 +49,7 @@ export const NAV_GROUPS = [
       "docs/architecture/review-mode-baseline.md",
       "docs/architecture/prompt-refinement.md",
       "docs/architecture/refinement-acceptance-2026-11-24.md",
+      "docs/architecture/refinement-followup-2026-11-30.md",
       "docs/architecture/packaged-workflow-acceptance-2026-11-24.md",
       "docs/architecture/versions.md",
     ],

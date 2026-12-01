@@ -12,6 +12,7 @@ import {
 } from "../../src/shared/composer-transform";
 import { DEFAULT_PREFS } from "../../src/shared/prefs";
 import type { TabRecord } from "../../src/shared/session-ipc";
+import { WORKFLOW_BUILTIN_PATH, WORKFLOW_OWNER_ID } from "../../src/shared/workflow-bundle";
 import { composerOperationDerivedFor, useAppStore } from "../../src/renderer/src/state/app-store";
 import type { HostCommandEntry } from "../../src/renderer/src/completion/command-source";
 import type { ImageAttachment } from "../../src/renderer/src/session/image-attachment";
@@ -102,6 +103,21 @@ function contributions(
   );
 }
 
+/** A Workflow-owned contribution set with no negotiated composer control. */
+function unmappedWorkflowContributions(): ContributionSnapshot {
+  return buildContributionSnapshot(
+    [
+      {
+        ownerId: WORKFLOW_OWNER_ID,
+        epoch: 0,
+        revision: 1,
+        contributions: [action("toggle", "prompt-toggle"), action("transform")],
+      },
+    ],
+    { supported: true, updatedAt: 1 },
+  );
+}
+
 function tab(status: TabRecord["status"] = "idle"): TabRecord {
   return {
     id: "tab-1",
@@ -161,7 +177,26 @@ function resetStore(over: Partial<Parameters<typeof useAppStore.setState>[0]> = 
     tabs: [tab()],
     activeTabId: "tab-1",
     transcripts: {},
-    sessionStates: { "tab-1": { sessionId: "session-1" } },
+    // The host publishes the canonical binding on its snapshot; the renderer
+    // adopts it verbatim instead of synthesizing `tab:<id>`.
+    sessionStates: {
+      "tab-1": {
+        sessionId: "session-1",
+        composerTransform: {
+          contractVersion: 1,
+          kinds: ["composer-control"],
+          slots: ["composer-actions"],
+          maxFrameBytes: 33_554_432,
+          icons: ["sparkles"],
+          binding: {
+            sessionId: "session-1",
+            epoch: 1,
+            bindingId: "host-11223344556677889900aabbccddeeff",
+            hostGeneration: 1,
+          },
+        },
+      },
+    },
     sessionEpochs: { "tab-1": 1 },
     contributions: { "tab-1": contributions() },
     completionCommands: {},
@@ -351,6 +386,51 @@ describe("typed refinement refusals", () => {
     expect(methods(request)).not.toContain("commands.run");
     expect(useAppStore.getState().hint).toBe("Vision model required");
     expect(useAppStore.getState().prefs.drafts["tab-1"]).toBe("/prompt describe this screenshot");
+  });
+
+  // Store-level justification for plan step 5: unlike the pure-router cases,
+  // only the store sees the live owner snapshot and `commands.list` provenance
+  // together. This one case proves that composition and the refused
+  // disposition: no host method runs and the draft (bytes, revision, images)
+  // is identical before and after.
+  it("refuses the built-in /prompt in a mismatched host without touching the draft", async () => {
+    const snapshot = unmappedWorkflowContributions();
+    const request = stubRequest({
+      snapshot,
+      commands: [
+        {
+          name: PUBLIC_COMMAND,
+          source: "extension",
+          sourceInfo: {
+            path: WORKFLOW_BUILTIN_PATH,
+            source: "workflow",
+            scope: "session",
+          },
+        },
+      ],
+    });
+    resetStore({ contributions: { "tab-1": snapshot } });
+    const text = "/prompt  keep  every\tbyte";
+    useAppStore.getState().setDraft("tab-1", text);
+    useAppStore.getState().addDraftImages("tab-1", [image("image-1")]);
+    const before = useAppStore.getState().draftSnapshot("tab-1");
+
+    await expect(useAppStore.getState().sendPrompt("tab-1", text)).resolves.toBe("refused");
+
+    expect(useAppStore.getState().hint).toBe(
+      "Refine prompt is unavailable in this host — the draft was left unchanged and nothing was sent",
+    );
+    expect(methods(request)).not.toContain("commands.run");
+    expect(methods(request)).not.toContain("prompt");
+    expect(methods(request)).not.toContain("composer.transform");
+    const after = useAppStore.getState();
+    expect(after.prefs.drafts["tab-1"]).toBe(text);
+    expect(after.draftHistory["tab-1"] ?? []).toEqual([]);
+    const restored = after.draftSnapshot("tab-1");
+    expect(restored.text).toBe(before.text);
+    expect(restored.text).toBe(text);
+    expect(restored.revision).toBe(before.revision);
+    expect(restored.attachments).toEqual(before.attachments);
   });
 
   it("leaves an unknown or malformed command on the existing hint path", async () => {

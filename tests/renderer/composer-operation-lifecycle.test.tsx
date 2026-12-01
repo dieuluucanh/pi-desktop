@@ -185,7 +185,24 @@ function resetStore(over: Record<string, unknown> = {}): void {
     tabs: [tab()],
     activeTabId: TAB,
     transcripts: {},
-    sessionStates: { [TAB]: { sessionId: "session-1" } },
+    sessionStates: {
+      [TAB]: {
+        sessionId: "session-1",
+        composerTransform: {
+          contractVersion: 1,
+          kinds: ["composer-control"],
+          slots: ["composer-actions"],
+          maxFrameBytes: 33_554_432,
+          icons: ["sparkles"],
+          binding: {
+            sessionId: "session-1",
+            epoch: 1,
+            bindingId: "host-feedfacefeedfacefeedfacefeedface",
+            hostGeneration: 1,
+          },
+        },
+      },
+    },
     sessionEpochs: { [TAB]: 1 },
     contributions: { [TAB]: contributions() },
     composerDrafts: {},
@@ -410,7 +427,7 @@ describe("cancellation ownership", () => {
       binding: {
         sessionId: "session-1",
         epoch: 1,
-        bindingId: "tab:tab-1",
+        bindingId: "host-feedfacefeedfacefeedfacefeedface",
         hostGeneration: 1,
       },
       descriptorGeneration: { ownerId: OWNER, epoch: 0, revision: 1 },
