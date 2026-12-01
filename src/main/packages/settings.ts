@@ -7,7 +7,7 @@
  * filtered object) are both preserved.
  */
 
-import type { FsPort } from "../fs-port";
+import { fileErrorCode, type FsPort } from "../fs-port";
 import * as path from "node:path";
 
 import { parsePackageSource, tryParsePackageSource } from "./spec";
@@ -160,15 +160,95 @@ function nextTempPath(filePath: string): string {
   return `${filePath}.${process.pid}.${tempWriteSequence}.tmp`;
 }
 
-/** Atomic write: temp file + rename, so a crash cannot truncate settings.json. */
+/** Five sleeps between six total replacement attempts: 620 ms in all. */
+export const REPLACEMENT_RETRY_DELAYS_MS = [20, 40, 80, 160, 320] as const;
+export const MAX_REPLACEMENT_ATTEMPTS = 6;
+
+const WINDOWS_SHARING_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
+
+export interface ReplacementRetryPolicy {
+  /** Injectable so Windows behaviour is deterministic on any CI platform. */
+  platform: string;
+  delaysMs: readonly number[];
+  sleep(delayMs: number): Promise<void>;
+}
+
+export interface ReplacementRetryOptions {
+  platform?: string;
+  delaysMs?: readonly number[];
+  sleep?: (delayMs: number) => Promise<void>;
+}
+
+export function resolveReplacementRetryPolicy(
+  options?: ReplacementRetryOptions,
+): ReplacementRetryPolicy {
+  return {
+    platform: options?.platform ?? process.platform,
+    delaysMs: options?.delaysMs ?? REPLACEMENT_RETRY_DELAYS_MS,
+    sleep:
+      options?.sleep ?? ((delayMs) => new Promise<void>((resolve) => setTimeout(resolve, delayMs))),
+  };
+}
+
+/** Only Windows sharing failures are retryable; a missing temp is never retried. */
+export function isRetryableReplacementError(
+  error: unknown,
+  policy: ReplacementRetryPolicy,
+): boolean {
+  const code = fileErrorCode(error);
+  return policy.platform === "win32" && code !== null && WINDOWS_SHARING_CODES.has(code);
+}
+
+async function discardOwnTemp(fs: FsPort, tempPath: string): Promise<void> {
+  try {
+    await fs.remove(tempPath);
+  } catch {
+    // Cleanup is best effort: keep the original write/rename failure intact.
+  }
+}
+
+/**
+ * Atomic write: same-directory temp file + rename, so a crash cannot truncate
+ * the destination. The bytes are serialized and written exactly once. A
+ * transient Windows sharing failure retries only the rename of those same
+ * bytes; other platforms/codes fail immediately, including rename-source
+ * ENOENT. On terminal failure only this invocation's temp is cleaned up, and
+ * the original error wins over any cleanup failure.
+ */
 export async function writeSettingsDocument(
   fs: FsPort,
   filePath: string,
   doc: SettingsDocument,
+  retry?: ReplacementRetryOptions,
 ): Promise<void> {
+  const policy = resolveReplacementRetryPolicy(retry);
   const tempPath = nextTempPath(filePath);
-  await fs.writeTextFile(tempPath, serializeSettingsDocument(doc));
-  await fs.rename(tempPath, filePath);
+  try {
+    await fs.writeTextFile(tempPath, serializeSettingsDocument(doc));
+  } catch (error) {
+    await discardOwnTemp(fs, tempPath);
+    throw error;
+  }
+
+  for (let attempt = 0; attempt < MAX_REPLACEMENT_ATTEMPTS; attempt += 1) {
+    try {
+      await fs.rename(tempPath, filePath);
+      return;
+    } catch (error) {
+      const lastAttempt = attempt === MAX_REPLACEMENT_ATTEMPTS - 1;
+      const delayMs = policy.delaysMs[attempt];
+      if (lastAttempt || delayMs === undefined || !isRetryableReplacementError(error, policy)) {
+        await discardOwnTemp(fs, tempPath);
+        throw error;
+      }
+      try {
+        await policy.sleep(delayMs);
+      } catch {
+        await discardOwnTemp(fs, tempPath);
+        throw error;
+      }
+    }
+  }
 }
 
 export interface AddPackageResult extends UpsertOutcome {
