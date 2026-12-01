@@ -453,7 +453,14 @@ renderer's Tailwind scan root, so `styles.css` also declares them with
   `src/main/web-view-host.ts`. The renderer draws the chrome (`WebTabView`) and
   reports the rectangle the native view must occupy over `web:set-bounds`; a
   native view always paints above React, so the chrome reports `visible: false`
-  whenever a dialog/menu is open (`src/renderer/src/web/overlay-detect.ts`). A
+  whenever a dialog/menu is open (`src/renderer/src/web/overlay-detect.ts`).
+  Those rectangles are viewport-relative CSS pixels: main converts them to
+  window DIPs with the app renderer's zoom factor at the IPC boundary
+  (`src/main/web-bounds.ts`), because fixed chrome is CSS-sized too and the
+  host's DIP rectangle changes with display zoom. The correction after a zoom
+  or rail/sidebar change is a fresh renderer measurement, never a cached
+  rectangle; `src/main/web-view-host.ts` clips any still-out-of-window rectangle
+  as a last resort and warns when that safety net fires. A
   loopback URL that arrives in an extension notification or tool result opens a
   tab automatically (`openLoopbackUrl`); anything else that would leave the page
   is refused and answered through `WebNavigationDialog`. Security is structural:
