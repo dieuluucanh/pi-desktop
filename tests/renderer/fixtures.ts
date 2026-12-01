@@ -791,7 +791,7 @@ function diagnosticsSnapshot(info: AppInfo): DiagnosticsSnapshot {
       totalBytes: 17_179_869_184,
       freeBytes: 8_589_934_592,
     },
-    web: { tabs: 0, liveViews: 0, limit: 4 },
+    web: { tabs: 0, liveViews: 0, limit: 4, views: [] },
     incidents: [],
     extensionErrors: [],
     office: {
