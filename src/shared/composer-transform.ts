@@ -1782,6 +1782,94 @@ export interface ComposerTransformCapabilities {
   slots?: readonly string[];
   maxFrameBytes?: number;
   icons?: readonly string[];
+  /**
+   * Additive: the host's canonical binding for the live session attachment.
+   * A host that has no live session omits it rather than inventing identity.
+   */
+  binding?: ComposerTransformBinding;
+}
+
+/**
+ * The complete, validated capability+binding block a bound host advertises on
+ * its composer-transform hello, its generic contribution hello and its
+ * `SessionSnapshot.composerTransform`.
+ *
+ * One type for all three transports is deliberate: the extension and the
+ * renderer must consume the same canonical identity the host minted, so an
+ * extension cannot invent its own binding and a renderer cannot substitute a
+ * local one.
+ */
+export interface ComposerTransformSessionBlock {
+  contractVersion: typeof COMPOSER_TRANSFORM_VERSION;
+  kinds: readonly string[];
+  slots: readonly string[];
+  maxFrameBytes: number;
+  icons: readonly ComposerControlIcon[];
+  binding: ComposerTransformBinding;
+}
+
+/** Builds the full block for one already-minted binding. */
+export function buildComposerTransformSessionBlock(
+  binding: ComposerTransformBinding,
+): ComposerTransformSessionBlock {
+  const capabilities = buildComposerTransformCapabilities();
+  return {
+    contractVersion: capabilities.contractVersion,
+    kinds: [...capabilities.kinds],
+    slots: [...capabilities.slots],
+    maxFrameBytes: capabilities.maxFrameBytes,
+    icons: [...capabilities.icons],
+    binding: { ...binding },
+  };
+}
+
+/**
+ * Validates the block at a trust boundary (renderer, snapshot consumer,
+ * publisher). A malformed or partial block is rejected whole: an operation
+ * must never start from half an identity.
+ */
+export function parseComposerTransformSessionBlock(
+  raw: unknown,
+): ComposerTransformResult<ComposerTransformSessionBlock> {
+  if (!isRecord(raw)) return fail("unsupported-contract", "composer transform block is missing");
+  // SAFETY: `negotiateComposerTransform` validates every field it reads and
+  // rejects anything that is not a well-formed capability object, so widening
+  // the record to the capability shape cannot smuggle a value past it.
+  const negotiation = negotiateComposerTransform(raw as unknown as ComposerTransformCapabilities);
+  if (!negotiation.ok) return negotiation;
+  const binding = parseBinding(raw.binding);
+  if (!binding.ok) return binding;
+  return {
+    ok: true,
+    value: {
+      contractVersion: COMPOSER_TRANSFORM_VERSION,
+      kinds: Array.isArray(raw.kinds) ? raw.kinds.map(String) : [COMPOSER_CONTROL_KIND],
+      slots: Array.isArray(raw.slots) ? raw.slots.map(String) : [COMPOSER_CONTROL_SLOT],
+      maxFrameBytes: negotiation.value.maxFrameBytes,
+      icons: [...negotiation.value.icons],
+      binding: binding.value,
+    },
+  };
+}
+
+/**
+ * Builds the advertised v1 capability block from the frozen constants. The
+ * arrays are fresh per call so a consumer cannot mutate contract state.
+ */
+export function buildComposerTransformCapabilities(): ComposerTransformCapabilities & {
+  contractVersion: typeof COMPOSER_TRANSFORM_VERSION;
+  kinds: readonly string[];
+  slots: readonly string[];
+  maxFrameBytes: number;
+  icons: readonly ComposerControlIcon[];
+} {
+  return {
+    contractVersion: COMPOSER_TRANSFORM_VERSION,
+    kinds: [COMPOSER_CONTROL_KIND],
+    slots: [COMPOSER_CONTROL_SLOT],
+    maxFrameBytes: COMPOSER_TRANSFORM_LIMITS.maxAggregateFrameBytes,
+    icons: [...COMPOSER_CONTROL_ICONS],
+  };
 }
 
 export interface NegotiatedComposerTransform {
@@ -1816,6 +1904,10 @@ export function negotiateComposerTransform(
   }
   if (capabilities.slots && !capabilities.slots.includes(COMPOSER_CONTROL_SLOT)) {
     return fail("unsupported-kind", "host has no composer-actions slot");
+  }
+  if (capabilities.binding) {
+    const binding = parseBinding(capabilities.binding);
+    if (!binding.ok) return binding;
   }
   const maxFrameBytes =
     capabilities.maxFrameBytes === undefined

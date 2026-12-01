@@ -5,6 +5,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { createContributionHost } from "../../src/host/contributions";
+import { createSdkContributionBridge } from "../../src/host/sdk/contributions";
+import {
+  COMPOSER_CONTROL_KIND,
+  buildComposerTransformCapabilities,
+  negotiateComposerTransform,
+  parseComposerControlContribution,
+} from "../../src/shared/composer-transform";
+import type { HostContributionCapabilities } from "../../src/shared/extension-contributions";
+
 process.env.GIT_AUTHOR_NAME ??= "Test";
 process.env.GIT_AUTHOR_EMAIL ??= "test@example.com";
 process.env.GIT_COMMITTER_NAME ??= "Test";
@@ -327,6 +337,8 @@ interface Boot {
   ui: ReturnType<typeof createFakeCtx>;
   cwd: string;
   agentDir: string;
+  /** The single hello the real contribution bridge announced to the artifact. */
+  hellos: HostContributionCapabilities[];
   /** Run one registered command by name. */
   run(name: string, args?: string): Promise<void>;
   /** Run one registered tool by name (real artifact definition). */
@@ -360,6 +372,8 @@ async function boot(
     selectAnswer?: string;
     confirmAnswer?: boolean;
     branch?: unknown[];
+    /** Advertise the live composer-transform capability on the generic hello. */
+    newHost?: boolean;
   } = {},
 ): Promise<Boot> {
   const root = mkdtempSync(join(tmpdir(), "wf-artifact-parity-"));
@@ -413,20 +427,30 @@ async function boot(
 
   await pi.emit("session_start", { reason: "startup" }, ui.ctx);
 
-  // A host that speaks the contract announces itself; the artifact probes on
-  // session_start, so this is the answer it is waiting for. Everything below
-  // can then assert on real published contributions instead of status prose.
-  pi.events.emit("host-contributions:hello", {
-    contractVersion: 1,
-    kinds: ["mode", "progress", "status", "action", "input", "related-session", "composer-control"],
-    slots: ["mode", "progress", "status", "action", "input", "sessions", "composer-actions"],
+  // A host that speaks the contract announces itself through the real
+  // registry + SDK bridge; the artifact probes on session_start, so this is
+  // the answer it is waiting for. Everything below can then assert on real
+  // published contributions instead of status prose.
+  const hellos: HostContributionCapabilities[] = [];
+  pi.events.on("host-contributions:hello", (payload: unknown) => {
+    hellos.push(payload as HostContributionCapabilities);
   });
+  const contributionHost = createContributionHost({
+    emit: (event, payload) => pi.events.emit(event, payload),
+    runCommand: async () => ({ ran: false }),
+    capabilities: options.newHost
+      ? () => ({ composerTransform: buildComposerTransformCapabilities() })
+      : undefined,
+  });
+  const bridge = createSdkContributionBridge({ host: contributionHost, bus: pi.events });
+  bridge.announce();
 
   return {
     pi,
     ui,
     cwd,
     agentDir,
+    hellos,
     async run(name, args = "") {
       const command = pi.commands.get(name);
       if (!command) throw new Error(`command /${name} is not registered by the artifact`);
@@ -460,6 +484,7 @@ async function boot(
       return ui.notifies.map((entry) => entry.message).join("\n");
     },
     async cleanup() {
+      bridge.dispose();
       try {
         await pi.emit("session_shutdown", { reason: "quit" }, ui.ctx);
       } catch {
@@ -525,8 +550,16 @@ const POLICY_COMMANDS = [
  */
 const PINNED_ARTIFACT_MISSING: readonly string[] = [];
 
-/** The local tarball version staged by row 13; 0.17.5 carries the child-todo fixes. */
-const STAGED_WORKFLOW_VERSION = "0.17.5";
+/**
+ * The version the tracked lock pins. Read from the lock instead of hard-coded,
+ * so a re-pin cannot leave this suite asserting an old artifact; the lock's
+ * source kind is asserted separately by the release-pin gate.
+ */
+const STAGED_WORKFLOW_VERSION = (
+  JSON.parse(
+    readFileSync(new URL("../../resources/workflow.lock.json", import.meta.url), "utf8"),
+  ) as { version: string }
+).version;
 
 describe.skipIf(!existsSync(ARTIFACT_ENTRY))(
   "staged Workflow artifact: command/mode/config/policy parity",
@@ -1581,6 +1614,34 @@ describe.skipIf(!existsSync(ARTIFACT_ENTRY))(
     });
   },
 );
+
+describe("real Desktop hello meets the pinned Workflow artifact", () => {
+  it("negotiates v1 and publishes an unchecked prompt composer control", async () => {
+    const booted = await boot({ newHost: true });
+    try {
+      expect(booted.hellos).toHaveLength(1);
+      expect(negotiateComposerTransform(booted.hellos[0]?.composerTransform).ok).toBe(true);
+
+      // Exercise the negotiated publisher through its real toggle command;
+      // the disabled state is the user-visible unchecked control.
+      await booted.run("prompt-refine", "off");
+      const published = booted.latestContributions();
+      const raw = published.find((entry) => entry.kind === COMPOSER_CONTROL_KIND);
+      expect(raw, "the real artifact published a composer-control").toBeTruthy();
+      const parsed = parseComposerControlContribution(raw);
+      expect(parsed.ok, parsed.ok ? undefined : parsed.error.message).toBe(true);
+      if (!parsed.ok) return;
+      expect(parsed.value.checked).toBe(false);
+      expect(parsed.value.operation.publicCommand).toBe("prompt");
+      const transformAction = published.find(
+        (entry) => entry.kind === "action" && entry.id === parsed.value.transformActionRef,
+      );
+      expect((transformAction?.command as { name?: string } | undefined)?.name).toBe("prompt");
+    } finally {
+      await booted.cleanup();
+    }
+  });
+});
 
 describe("no Workflow command parsing in Desktop source", () => {
   it("never branches on a Workflow command/mode name", async () => {

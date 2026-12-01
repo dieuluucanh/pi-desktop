@@ -30,6 +30,7 @@ import {
   COMPOSER_CONTROL_SLOT,
   parseComposerControlContribution,
   type ComposerControlContribution,
+  type ComposerTransformCapabilities,
 } from "./composer-transform";
 
 export const HOST_CONTRIBUTION_VERSION = 1 as const;
@@ -226,6 +227,11 @@ export interface HostContributionCapabilities {
   kinds: readonly ContributionKind[];
   slots: readonly ContributionSlot[];
   maxContributions?: number;
+  /**
+   * Additive v1 composer-transform support. Absent on older hosts and
+   * publishers, which keep the contribution/text-command fallback.
+   */
+  composerTransform?: ComposerTransformCapabilities;
 }
 
 export interface ContributionEnvelope {

@@ -2,7 +2,7 @@
   "$comment": "Pinned @dieulc/workflow bundle. Regenerate with `npm run workflow:lock -- --tarball <file.tgz>`. `npm run workflow:stage` verifies every byte against this file before staging; `npm run workflow:verify` re-checks the staged copy.",
   "schema": 1,
   "package": "@dieulc/workflow",
-  "version": "0.17.5",
+  "version": "0.17.7-dev.0",
   "entry": "index.ts",
   "license": "MIT",
   "hostPeers": [
@@ -13,11 +13,10 @@
     "typebox"
   ],
   "source": {
-    "kind": "release",
-    "tarball": "dieulc-workflow-0.17.5.tgz",
-    "url": "https://registry.npmjs.org/@dieulc/workflow/-/workflow-0.17.5.tgz",
-    "tag": "@dieulc/workflow@0.17.5",
-    "integrity": "sha512-B99r3Aqdd9C+pnxTNv8swFhTUUfWQb/bXasPMqNu7Xgw/6KBUJO/UNXNjuYwSMkq72aDvYgKMN0XT4pdqSOyKA=="
+    "kind": "tarball",
+    "tarball": "dieulc-workflow-0.17.7-dev.0.tgz",
+    "path": "resources/workflow/dieulc-workflow-0.17.7-dev.0.tgz",
+    "integrity": "sha512-n24br4nQ+z4DuwBhgONZLu8gFJfUKMQNidGQDhMMYSnK5yr5ZqEkqQVPUmgKmQzLoJoAgYy9/W01l41URxe8dg=="
   },
   "files": [
     {
@@ -50,11 +49,11 @@
     },
     {
       "path": "composer-transform-adapter.ts",
-      "sha256": "9bd0b9b879906f3be7bfe87e3270beb2f28a3cc8f9cdbbd55def09747c3e863d"
+      "sha256": "64e0582edfbd1d7e630c0cb12b72202403e14cca7b7321b0e045451922cfe2bf"
     },
     {
       "path": "composer-transform.ts",
-      "sha256": "89aa3b4febe5b8cafa9ea4ca7e9a1e763ff37fac6b72103fd4da95cad253e13c"
+      "sha256": "60c072e46fc9dc782fe6e70bdcc9da833973e20f945d1032783de132346048e0"
     },
     {
       "path": "default-mode-model.ts",
@@ -90,11 +89,11 @@
     },
     {
       "path": "host-contributions-publisher.ts",
-      "sha256": "a056e18426a74869100a843478734372816d85adfc104e9b2b4353858b9fc0d3"
+      "sha256": "bc8b97f7376aa9bbc505335852d94599a52cddca4eff587c766dbdcd78479c4e"
     },
     {
       "path": "host-contributions.ts",
-      "sha256": "fd897add79f93a691fa5fffd247d2da943cf48df9ac9c7791b417219d8d6b31d"
+      "sha256": "12b85b231ada29ad22909aefb16a7c74303f554a49ed8cb9f35b3549d3d8bf37"
     },
     {
       "path": "in-process-child.ts",
@@ -102,7 +101,7 @@
     },
     {
       "path": "index.ts",
-      "sha256": "368e26842195469e8946f691db15fd3fa04d6cde462f88fffff73d8f559fc42f"
+      "sha256": "d7760f3e7cce3b7552afaca4d4b7bec6db835f1faf23a73f5eb3de07d6bd0900"
     },
     {
       "path": "inspection-policy.ts",
@@ -198,7 +197,7 @@
     },
     {
       "path": "package.json",
-      "sha256": "ecfe3d64d704605ec7f36252dd63eed2f158603f791976691eeb3c59fa8ce8a1"
+      "sha256": "f8ed4794591d234c2766954fb71a37ddaa05814656232ea070d9ea4f317eabdd"
     },
     {
       "path": "parent-exclusion.ts",
@@ -302,7 +301,7 @@
     },
     {
       "path": "review-handoff.ts",
-      "sha256": "2e81602f7e0647ba7a7997b2ce65d07245e6a16cf9d80669bb85c73780eea871"
+      "sha256": "d37f232752cf58344f844068d3841590855a8db695869e99d2bc9240b13f9399"
     },
     {
       "path": "review-negotiation.ts",
@@ -402,7 +401,7 @@
     },
     {
       "path": "workflow-contributions.ts",
-      "sha256": "30234386e4d971ea05166863abea82c250c11775342de182d363fe04fc5e23eb"
+      "sha256": "05431495bb9595bf8dd5afa6a1528547dad16c4db360797d74233721a03bebd6"
     },
     {
       "path": "workflow-mode.ts",

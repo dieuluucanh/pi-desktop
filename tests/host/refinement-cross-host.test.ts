@@ -18,8 +18,15 @@ import {
 import {
   parseContributionEnvelope,
   type ContributionEnvelope,
+  type HostContributionCapabilities,
 } from "../../src/shared/extension-contributions";
 import { createComposerTransformHost } from "../../src/host/composer-transform";
+import { CONTRIBUTION_EVENTS, createContributionHost } from "../../src/host/contributions";
+import { createSdkContributionBridge } from "../../src/host/sdk/contributions";
+import {
+  buildComposerTransformCapabilities,
+  negotiateComposerTransform,
+} from "../../src/shared/composer-transform";
 
 /**
  * Cross-host refinement conformance and negative-execution integration
@@ -368,6 +375,8 @@ interface Boot {
   cwd: string;
   agentDir: string;
   contributions: ContributionEnvelope[];
+  /** The hello frames the real contribution bridge announced to the artifact. */
+  hellos: HostContributionCapabilities[];
   relatedRequests: unknown[];
   sessions: Array<{ options: Record<string, unknown> }>;
   run(name: string, args?: string): Promise<void>;
@@ -461,22 +470,24 @@ async function boot(options: {
   pi.bus.on("session-host:request", (payload) => relatedRequests.push(payload));
 
   await pi.emit("session_start", {}, ui.ctx);
-  pi.bus.emit("host-contributions:hello", {
-    contractVersion: 1,
-    kinds: ["mode", "progress", "status", "action", "input", "related-session", "composer-control"],
-    slots: ["mode", "progress", "status", "action", "input", "sessions", "composer-actions"],
-    ...(options.newHost
-      ? {
-          composerTransform: {
-            contractVersion: 1,
-            kinds: [COMPOSER_CONTROL_KIND],
-            slots: [COMPOSER_CONTROL_SLOT],
-            maxFrameBytes: 33554432,
-            icons: ["sparkles", "wand", "refresh", "edit"],
-          },
-        }
-      : {}),
+
+  // Announce through the real host registry + SDK contribution bridge. The
+  // artifact sees exactly the hello a live Desktop session sends; a new host
+  // supplies the capability getter from the live composer-transform service,
+  // an old host supplies none.
+  const hellos: HostContributionCapabilities[] = [];
+  pi.bus.on(CONTRIBUTION_EVENTS.hello, (payload) => {
+    hellos.push(payload as HostContributionCapabilities);
   });
+  const contributionHost = createContributionHost({
+    emit: (event, payload) => pi.bus.emit(event, payload),
+    runCommand: async () => ({ ran: false }),
+    capabilities: options.newHost
+      ? () => ({ composerTransform: buildComposerTransformCapabilities() })
+      : undefined,
+  });
+  const bridge = createSdkContributionBridge({ host: contributionHost, bus: pi.bus });
+  bridge.announce();
 
   return {
     pi,
@@ -484,6 +495,7 @@ async function boot(options: {
     cwd,
     agentDir,
     contributions,
+    hellos,
     relatedRequests,
     sessions,
     async run(name, args = "") {
@@ -492,6 +504,7 @@ async function boot(options: {
       await command.handler(args, ui.ctx);
     },
     cleanup() {
+      bridge.dispose();
       if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
       else process.env.PI_CODING_AGENT_DIR = previous;
     },
@@ -709,20 +722,56 @@ describe("old host (no composer-transform): the real artifact refines without ex
 
 // ── New host: real published control + real registered commands ──────
 
+describe("new host: a fresh session publishes the control with no prior command", () => {
+  it("publishes an unchecked control from the real artifact before any toggle", async () => {
+    // The regression: the adapter used to be created only by `/prompt-refine`,
+    // so a brand-new session published every contribution except the refine
+    // control. Nothing here runs a command first.
+    const booted = await boot({ newHost: true, script: async () => {} });
+    try {
+      expect(booted.hellos).toHaveLength(1);
+      expect(negotiateComposerTransform(booted.hellos[0]?.composerTransform).ok).toBe(true);
+      const composer = latestComposer(booted);
+      expect(composer, "a fresh session publishes the refine control").toBeTruthy();
+      if (!composer) return;
+      expect(composer.control.checked).toBe(false);
+      expect(composer.control.enabled).toBe(true);
+      expect(composer.control.operation.publicCommand).toBe("prompt");
+      // Passive publication: no provider work, no parent turn, no toggle.
+      expect(booted.sessions).toHaveLength(0);
+      expect(booted.pi.sent).toHaveLength(0);
+      expect(booted.ui.editorTexts).toHaveLength(0);
+    } finally {
+      booted.cleanup();
+    }
+  });
+});
+
 describe("new host: the real artifact publishes the generic composer control", () => {
   it("publishes the fixture control and real command provenance without model work", async () => {
     const booted = await boot({ newHost: true, script: async () => {} });
     try {
-      await booted.run("prompt-refine", "on");
+      // The real Desktop hello, not a hand-written capability block, is what
+      // made the pinned artifact publish below.
+      expect(booted.hellos).toHaveLength(1);
+      expect(negotiateComposerTransform(booted.hellos[0]?.composerTransform).ok).toBe(true);
+      // Exercise the negotiated publisher through its real toggle command;
+      // the disabled state is the user-visible unchecked control.
+      await booted.run("prompt-refine", "off");
       const composer = latestComposer(booted);
       expect(composer).toBeTruthy();
       if (!composer) return;
       expect(composer.control.label).toBe("Refine prompt");
       expect(composer.control.behavior).toBe("one-shot-return");
       expect(composer.control.icon).toBe("sparkles");
+      expect(composer.control.checked).toBe(false);
       expect(composer.control.operation.contract).toBe(COMPOSER_TRANSFORM_CONTRACT);
       expect(composer.control.operation.publicCommand).toBe("prompt");
       expect(composer.control.operation.companionCommand).toBe("prompt-refine-companion");
+      const transformAction = composer.actions.find(
+        (entry) => entry.id === composer.control.transformActionRef,
+      );
+      expect(transformAction?.command).toEqual({ name: "prompt" });
       const names = [...booted.pi.commands.keys()];
       expect(names).toContain("prompt");
       expect(names).toContain("prompt-refine");
@@ -1246,6 +1295,9 @@ describe("old/new host-extension combinations", () => {
   it("an old host publishes no composer control and keeps the text path", async () => {
     const booted = await boot({ newHost: false, script: async () => {} });
     try {
+      expect(booted.hellos).toHaveLength(1);
+      expect(booted.hellos[0]?.composerTransform).toBeUndefined();
+      expect(negotiateComposerTransform(booted.hellos[0]?.composerTransform).ok).toBe(false);
       await booted.run("prompt-refine", "on");
       expect(latestComposer(booted)).toBeUndefined();
       expect(booted.pi.commands.has("prompt")).toBe(true);

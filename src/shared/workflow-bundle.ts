@@ -3,8 +3,8 @@
  *
  * `scripts/stage-workflow-bundle.mjs` writes `workflow-bundle.json` next to the
  * pinned artifact. This module is the **pure** half of the reader: constants,
- * the document types and one structural parser. It imports nothing (no
- * `node:path`, no `node:fs`), so both the Electron main process (which resolves
+ * the document types and structural parsers. It imports nothing (no Node path
+ * or filesystem module), so both the Electron main process (which resolves
  * the directory layout) and the Pi host process (which turns the staged copy
  * into `builtin:workflow`) agree on what a usable bundle is without the host
  * reaching into `src/main`.
@@ -22,12 +22,74 @@ export const WORKFLOW_BUNDLE_METADATA = "workflow-bundle.json";
 export const WORKFLOW_BUNDLE_ENTRY = "index.ts";
 /** The npm name the lock pins; the staged copy is always this package. */
 export const WORKFLOW_PACKAGE_NAME = "@dieulc/workflow";
+/** The owner the staged artifact publishes on the generic contribution bus. */
+export const WORKFLOW_OWNER_ID = "@dieulc/workflow";
+/** The public command behind the staged built-in refinement control. */
+export const WORKFLOW_PUBLIC_COMMAND = "prompt";
+/** The builtin resource name the SDK resolves for the staged artifact. */
+export const WORKFLOW_BUILTIN_NAME = "workflow";
+/** The builtin resource path Pi reports for that registration. */
+export const WORKFLOW_BUILTIN_PATH = `builtin:${WORKFLOW_BUILTIN_NAME}`;
 /** Bumped only with a document the old readers cannot understand. */
 export const WORKFLOW_BUNDLE_SCHEMA = 1;
 /** Explicit staged-directory override (development, tests, support). */
 export const WORKFLOW_BUNDLE_OVERRIDE_ENV = "PI_DESKTOP_WORKFLOW_BUNDLE";
 
 export type WorkflowBundleSource = "override" | "packaged" | "dev-resources" | "dev-out";
+
+/**
+ * Renderer-safe refinement provenance for one live session (prompt-refinement
+ * follow-up). The **host** resolves this from live registrations and the
+ * actually-registered artifact; the renderer never guesses from a path suffix.
+ */
+export interface WorkflowRefinementProvenance {
+  /** Owner id the Workflow publisher uses on the contribution bus. */
+  ownerId: typeof WORKFLOW_OWNER_ID;
+  /** The public command the control advertises, when a registration exists. */
+  command: string | null;
+  /**
+   * True only when the live registration is the staged built-in identity: the
+   * SDK's `builtin:workflow` path, or the exact entry path of the staged bundle
+   * the host registered. A profile/npm copy is never reported as the builtin.
+   */
+  builtin: boolean;
+  /** Winning copy kind, from live provenance (never a basename heuristic). */
+  source: "builtin" | "installed" | "absent";
+  /** The artifact version the host resolved, or null when it is not known. */
+  version: string | null;
+  /** The path/source the winning registration reported, for diagnostics. */
+  identity: string | null;
+  /** True when the host advertises a usable composer-transform binding. */
+  ready: boolean;
+}
+
+/**
+ * Resolves the winning Workflow registration's kind from **exact** identity:
+ * the SDK's builtin path, or the entry path of the staged bundle this host
+ * registered. Anything else is an installed/other copy.
+ *
+ * This replaces the earlier "path ends with workflow/index.ts" heuristic, which
+ * classified installed and npm copies as the builtin and therefore could never
+ * tell a fixed override from the bundled artifact.
+ */
+export function resolveWorkflowRefinementSource(input: {
+  sourceInfo: unknown;
+  builtinPath?: string | null;
+  stagedEntryPath?: string | null;
+}): { builtin: boolean; identity: string | null } {
+  if (input.sourceInfo === null || typeof input.sourceInfo !== "object") {
+    return { builtin: false, identity: null };
+  }
+  const info = input.sourceInfo as Record<string, unknown>;
+  const path = typeof info.path === "string" ? info.path : "";
+  const source = typeof info.source === "string" ? info.source : "";
+  const identity = path.length > 0 ? path : source.length > 0 ? `package:${source}` : null;
+  if (identity === null) return { builtin: false, identity: null };
+  const builtinPath = input.builtinPath ?? WORKFLOW_BUILTIN_PATH;
+  const stagedEntry = input.stagedEntryPath ?? null;
+  const builtin = identity === builtinPath || (stagedEntry !== null && identity === stagedEntry);
+  return { builtin, identity };
+}
 
 export interface WorkflowBundleFileHash {
   path: string;

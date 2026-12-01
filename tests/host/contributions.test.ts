@@ -1,8 +1,22 @@
 import { describe, expect, it } from "vitest";
 
-import { CONTRIBUTION_EVENTS, createContributionHost } from "../../src/host/contributions";
+import {
+  CONTRIBUTION_EVENTS,
+  createContributionHost,
+  type ContributionHostOptions,
+} from "../../src/host/contributions";
 import { createSdkContributionBridge } from "../../src/host/sdk/contributions";
-import type { ContributionEnvelope } from "../../src/shared/extension-contributions";
+import {
+  COMPOSER_CONTROL_KIND,
+  COMPOSER_CONTROL_SLOT,
+  buildComposerTransformCapabilities,
+  negotiateComposerTransform,
+  type ComposerTransformCapabilities,
+} from "../../src/shared/composer-transform";
+import type {
+  ContributionEnvelope,
+  HostContributionCapabilities,
+} from "../../src/shared/extension-contributions";
 
 /**
  * Host contribution registry (orchestrator plan step 8).
@@ -25,7 +39,7 @@ const envelope = (over: Partial<ContributionEnvelope> = {}): ContributionEnvelop
   ...over,
 });
 
-function harness() {
+function harness(options: Pick<ContributionHostOptions, "capabilities"> = {}) {
   const emitted: Array<{ event: string; payload?: unknown }> = [];
   const commands: Array<{ name: string; args: string }> = [];
   let known = new Set(["build", "review"]);
@@ -37,9 +51,16 @@ function harness() {
       return { ran: true };
     },
     now: () => 1_000,
+    ...options,
   });
   return { host, emitted, commands, setKnown: (next: string[]) => (known = new Set(next)) };
 }
+
+const helloEntries = (emitted: Array<{ channel: string; payload?: unknown }>) =>
+  emitted.filter((entry) => entry.channel === CONTRIBUTION_EVENTS.hello);
+
+const helloCapabilities = (entry: { payload?: unknown } | undefined) =>
+  entry?.payload as HostContributionCapabilities;
 
 describe("contribution host registry", () => {
   it("accepts a valid envelope and publishes a snapshot", () => {
@@ -302,12 +323,43 @@ describe("contribution bus bridge", () => {
     expect(b.size()).toBe(0);
   });
 
-  it("announce emits the host capabilities", () => {
+  it("announce and probe carry one negotiable hello each", () => {
+    const h = harness({
+      capabilities: () => ({ composerTransform: buildComposerTransformCapabilities() }),
+    });
+    const b = fakeBus();
+    const bridge = createSdkContributionBridge({ host: h.host, bus: b.bus });
+
+    bridge.announce();
+    expect(helloEntries(b.emitted)).toHaveLength(1);
+    expect(
+      negotiateComposerTransform(helloCapabilities(helloEntries(b.emitted)[0])?.composerTransform)
+        .ok,
+    ).toBe(true);
+
+    b.deliver(CONTRIBUTION_EVENTS.probe, {});
+    // One hello per announce/probe: a second generic hello would double-load
+    // every publisher. The dedicated composer-transform hello is separate.
+    expect(helloEntries(b.emitted)).toHaveLength(2);
+    expect(
+      negotiateComposerTransform(helloCapabilities(helloEntries(b.emitted)[1])?.composerTransform)
+        .ok,
+    ).toBe(true);
+    bridge.dispose();
+  });
+
+  it("omits composerTransform from announce and probe on a no-capability host", () => {
     const h = harness();
     const b = fakeBus();
     const bridge = createSdkContributionBridge({ host: h.host, bus: b.bus });
     bridge.announce();
-    expect(b.emitted.at(-1)?.channel).toBe(CONTRIBUTION_EVENTS.hello);
+    b.deliver(CONTRIBUTION_EVENTS.probe, {});
+    const hellos = helloEntries(b.emitted);
+    expect(hellos).toHaveLength(2);
+    for (const hello of hellos) {
+      expect(helloCapabilities(hello)?.composerTransform).toBeUndefined();
+    }
+    bridge.dispose();
   });
 
   it("advertises the additive v1 mode-choice kind and slot", () => {
@@ -317,6 +369,35 @@ describe("contribution bus bridge", () => {
     expect(capabilities.slots).toContain("mode-choice");
     // The additive kind does not bump the contract version.
     expect(capabilities.contractVersion).toBe(1);
+  });
+
+  it("advertises composer-control and composes capabilities on every hello", () => {
+    let advertised: ComposerTransformCapabilities | undefined =
+      buildComposerTransformCapabilities();
+    let reads = 0;
+    const h = harness({
+      capabilities: () => {
+        reads += 1;
+        return advertised ? { composerTransform: advertised } : undefined;
+      },
+    });
+
+    const first = h.host.hello();
+    expect(first.kinds).toContain(COMPOSER_CONTROL_KIND);
+    expect(first.slots).toContain(COMPOSER_CONTROL_SLOT);
+    expect(reads).toBe(1);
+    expect(negotiateComposerTransform(first.composerTransform).ok).toBe(true);
+
+    advertised = undefined;
+    const second = h.host.hello();
+    expect(reads).toBe(2);
+    expect(second.composerTransform).toBeUndefined();
+    // The advertised arrays are fresh on every hello.
+    expect(h.host.hello().kinds).not.toBe(first.kinds);
+  });
+
+  it("omits composerTransform when the host has no transform capability", () => {
+    expect(harness().host.hello().composerTransform).toBeUndefined();
   });
 
   it("a throwing bus listener is reported, never propagated", () => {

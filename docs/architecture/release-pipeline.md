@@ -63,6 +63,28 @@ Every build stages the pinned Workflow tarball after the host build:
   Windows, Linux and macOS jobs, then `npm run workflow:package:verify` against
   each packaged app so an installer that lost the bundle fails before upload.
 
+### Release pin gate
+
+A `v*` release must ship a **published** Workflow build. `workflow:release:verify`
+(`scripts/verify-workflow-release-pin.mjs`) runs in all three release jobs
+before their build step and rejects a development pin:
+
+- `source.kind` must be `release` (not `tarball`);
+- the version must not carry a `-dev`/`-canary`/`-alpha`/`-beta`/`-rc` suffix;
+- the release source must carry an http(s) URL, a tag and a `sha512-` integrity,
+  and must not carry a local repo-relative path.
+
+The repository currently pins a **repository-tracked development tarball**
+(`resources/workflow/dieulc-workflow-0.17.7-dev.0.tgz`, the single `.gitignore`
+exception) so a clean checkout and CI can stage offline. That pin is for
+development and private E2E only: the gate intentionally fails, so no `v*`
+release is permitted until a separate, authorized release-preparation changeset
+publishes the Workflow package, re-pins a genuine release URL/version/integrity
+through `workflow:lock`, re-runs staging, verification and packaged acceptance,
+and reverts the offline staging flags where fetching is required. Packaged
+acceptance and release records must report the actual bundled Workflow version
+and source kind from verified metadata.
+
 `workflow:package:verify` (`scripts/verify-packaged-workflow.mjs`) runs the
 packaged bytes: the bundled Node, the unpacked host bundle and a clean profile,
 with an empty `PATH` and a closed-port proxy. It takes the architecture from

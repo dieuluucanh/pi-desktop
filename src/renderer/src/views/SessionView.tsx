@@ -184,6 +184,10 @@ export function SessionView({ tabId }: { tabId: string }) {
   const closePicker = useAppStore((state) => state.closePicker);
   const setView = useAppStore((state) => state.setView);
   const setHint = useAppStore((state) => state.setHint);
+  // A blocked refinement explains itself next to the composer (the status-bar
+  // hint alone looked like nothing had happened).
+  const composerNotice = useAppStore((state) => state.composerNotices[tabId]);
+  const setComposerNotice = useAppStore((state) => state.setComposerNotice);
   const scopedModels = useAppStore((state) => state.modelScope[tabId]);
   const scopedPatterns = useAppStore((state) => state.modelScopePatterns[tabId]);
   const scopeTarget = useAppStore((state) => state.modelScopeTarget[tabId]);
@@ -828,6 +832,24 @@ export function SessionView({ tabId }: { tabId: string }) {
             </>
           ) : (
             <div className="contents" inert={floatingOverlay || undefined}>
+              {composerNotice ? (
+                <div
+                  data-testid="composer-notice"
+                  role="status"
+                  className="flex items-start gap-2 px-1 text-[11px] text-warn"
+                >
+                  <span className="min-w-0 flex-1">{composerNotice}</span>
+                  <button
+                    type="button"
+                    className="shrink-0 rounded-xs p-0.5 text-ink-muted hover:bg-raised hover:text-ink"
+                    aria-label="Dismiss refinement notice"
+                    title="Dismiss refinement notice"
+                    onClick={() => setComposerNotice(active.id, null)}
+                  >
+                    ×
+                  </button>
+                </div>
+              ) : null}
               <ComposerOperationPanel
                 operation={composerOperation}
                 onCancel={() => void cancelComposerOperation(active.id)}

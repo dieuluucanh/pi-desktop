@@ -58,7 +58,7 @@ jobs:
         run: npm run build:host
 
       - name: Stage the pinned Workflow bundle
-        run: npm run workflow:stage
+        run: npm run workflow:stage -- --offline
 
       - name: Verify the staged Workflow bundle
         run: npm run workflow:verify -- --offline --require-dev
@@ -116,7 +116,7 @@ jobs:
         run: npm run build
 
       - name: Stage the pinned Workflow bundle
-        run: npm run workflow:stage
+        run: npm run workflow:stage -- --offline
 
       # The full E2E suite: shell smoke, the startup budget, and the
       # deterministic-fake-provider flows (session, settings, persistence, web

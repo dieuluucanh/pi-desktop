@@ -100,27 +100,41 @@ the Desktop host. They upgrade and roll back separately.
 - Roll back: reinstall the previous Desktop build. The renderer and host ship in
   one binary, so a rollback never leaves a mismatched contract pair.
 
-**Mixed versions fail safe.** Contribution v1 is additive: an older Desktop drops
-the unknown `composer-control` kind and keeps status/action rows plus the plain
-text command; `composerTransformFallback()` reports `nativeControl: false` and
-`attachmentAware: false`, and a text fallback never promises attachment-aware
-transformation. An older Workflow that publishes only status prose renders as a
-plain generic row, not a parsed state. Because refinement is never required to
-send a message, a mismatch degrades text-only rather than blocking the composer.
+**A negotiated Desktop requires the structured path.** The Desktop host
+advertises `composerTransform` on the hello channel the publisher actually
+reads; the staged built-in's owner, public command and builtin path are the
+shared identity constants in `src/shared/workflow-bundle.ts`. A matching host
+runs the built-in `/prompt` through `composer.transform` and the CAS apply. An
+old or mismatched **host** that never negotiates now fails closed for that one
+command: the typed route refuses with reason `unsupported-host` and the hint
+"Refine prompt is unavailable in this host — the draft was left unchanged and
+nothing was sent". No misleading draft-conflict text, editor write or model
+call is produced, and the draft (including attachments) stays editable. A
+foreign extension registering `/prompt` while Workflow is installed keeps its
+own route; only the staged built-in is refused.
+
+**Other mixed versions stay additive.** Contribution v1 is still additive for
+genuinely old **extensions** and for commands other than the staged built-in:
+the renderer keeps status/action rows, `composerTransformFallback()` reports
+`nativeControl: false` and `attachmentAware: false`, and a text fallback never
+promises attachment-aware transformation. An older Workflow that publishes only
+status prose still renders as a plain generic row, not a parsed state. An old
+Desktop does **not** get an additive text fallback for the built-in refinement
+command — that path was the source of the false conflict report.
 
 ## 4. Compatibility matrix
 
-| Concern            | Terminal Pi (W)                                       | Pi Desktop (D)                                                             |
-| ------------------ | ----------------------------------------------------- | -------------------------------------------------------------------------- |
-| Entry              | `/prompt <draft>` writes the editor                   | Armed composer control; typed `/prompt` routes through the structured path |
-| Capability         | Publishes `composer-transform-v1`                     | Consumes it; unknown kinds fail safe                                       |
-| Model              | Extension-owned `/prompt-model`, Default-mode inherit | Same setting                                                               |
-| Image attachments  | Path is literal text, no bytes (accepted limitation)  | Bounded bytes/IDs after vision-capability validation                       |
-| Apply              | Expected-buffer check + `setEditorText`               | CAS on exact draft revision + idempotent receipt                           |
-| Busy / conflicts   | Refused while a run/review/handoff owns the turn      | Same, plus `request-conflict` for a duplicate binding                      |
-| Cancellation       | Esc cancels the refinement first                      | Esc/Stop routed to the operation first                                     |
-| Recovery           | Draft preserved; recoverable failure                  | Draft preserved; reload adopts live job; receipt replay                    |
-| Old host/extension | —                                                     | Additive fallback, `attachmentAware: false`                                |
+| Concern            | Terminal Pi (W)                                       | Pi Desktop (D)                                                                                                                                                           |
+| ------------------ | ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Entry              | `/prompt <draft>` writes the editor                   | Armed composer control; typed `/prompt` routes through the structured path                                                                                               |
+| Capability         | Publishes `composer-transform-v1`                     | Consumes it; unknown kinds fail safe                                                                                                                                     |
+| Model              | Extension-owned `/prompt-model`, Default-mode inherit | Same setting                                                                                                                                                             |
+| Image attachments  | Path is literal text, no bytes (accepted limitation)  | Bounded bytes/IDs after vision-capability validation                                                                                                                     |
+| Apply              | Expected-buffer check + `setEditorText`               | CAS on exact draft revision + idempotent receipt                                                                                                                         |
+| Busy / conflicts   | Refused while a run/review/handoff owns the turn      | Same, plus `request-conflict` for a duplicate binding                                                                                                                    |
+| Cancellation       | Esc cancels the refinement first                      | Esc/Stop routed to the operation first                                                                                                                                   |
+| Recovery           | Draft preserved; recoverable failure                  | Draft preserved; reload adopts live job; receipt replay                                                                                                                  |
+| Old host/extension | Terminal Pi always uses the extension's own text path | Old host refuses the staged built-in `/prompt` (`unsupported-host`, draft untouched); old extensions/other commands keep the additive fallback, `attachmentAware: false` |
 
 ## 5. Tested versions
 

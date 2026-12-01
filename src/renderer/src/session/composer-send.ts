@@ -69,7 +69,9 @@ export type ComposerSendRefusalReason =
   | "input-locked"
   | "active-operation"
   | "empty-text"
-  | "images-only";
+  | "images-only"
+  /** The staged built-in command ran in a host that never negotiated the structured path. */
+  | "unsupported-host";
 
 export type ComposerSendRoute =
   | { kind: "normal" }

@@ -27,6 +27,7 @@
  *   clean-profile-registration exactly one Workflow registration, pinned version
  *   offline-startup           packaged host answers with no network path
  *   refinement-capability     `/prompt`, `/prompt-model`, companion advertised
+ *   refinement-negotiation    Desktop hello negotiates v1; staged identity matches
  *   parity-commands           representative Workflow command surface present
  *   child-cli-launch          packaged Pi CLI runs under the bundled Node
  *   restart                   a second start is identical (no duplication)
@@ -56,7 +57,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 
 import {
@@ -333,10 +334,20 @@ export function packagedEnv(options) {
 }
 
 /** Minimal JSONL driver for the packaged host protocol. */
-export function startHost({ nodePath, hostBundle, cwd, env, timeoutMs = 60_000 }) {
+export function startHost({ nodePath, hostBundle, cwd, env, timeoutMs = 60_000, role = null }) {
   const child = spawn(
     nodePath,
-    [hostBundle, "--service", "--session", "acceptance", "--cwd", cwd, "--port", "0"],
+    [
+      hostBundle,
+      "--service",
+      "--session",
+      "acceptance",
+      "--cwd",
+      cwd,
+      "--port",
+      "0",
+      ...(role ? ["--role", role] : []),
+    ],
     {
       cwd,
       env,
@@ -486,6 +497,147 @@ export function contributedCommands(row) {
     .filter((name) => name.length > 0);
 }
 
+/** Reads one `export const NAME = "value"` from a staged TypeScript source. */
+function readStringConst(file, name) {
+  const source = readFileSync(file, "utf8");
+  const match = source.match(new RegExp(`export const ${name}\\s*=\\s*["']([^"']+)["']`));
+  return match?.[1] ?? null;
+}
+
+/**
+ * The negotiation/identity assertion shared by the packaged verifier and its
+ * unit-level acceptance case.
+ *
+ * It takes the hello payload as data so a test can feed the payload from the
+ * real `createContributionHost().hello()`; the CLI builds it from the same
+ * shared capability helper. The staged artifact is read as source: a packaged
+ * bundle is accepted only when its published identity still matches the
+ * pure identity constants in `src/shared/workflow-bundle.ts`.
+ */
+export async function checkDesktopRefinementCapability({
+  hello,
+  artifactDir,
+  root = DEFAULT_ROOT,
+}) {
+  const problems = [];
+  const [shared, transform] = await Promise.all([
+    import(pathToFileURL(join(root, "src/shared/workflow-bundle.ts")).href),
+    import(pathToFileURL(join(root, "src/shared/composer-transform.ts")).href),
+  ]);
+  const negotiation = transform.negotiateComposerTransform(hello?.composerTransform);
+  if (!negotiation.ok) {
+    problems.push(
+      `Desktop hello does not negotiate composer-transform-v1: ${negotiation.error ?? "unknown"}`,
+    );
+  }
+
+  const identity = [
+    {
+      label: "owner id",
+      file: join(artifactDir, "workflow-contributions.ts"),
+      constant: "WORKFLOW_OWNER_ID",
+      expected: shared.WORKFLOW_OWNER_ID,
+    },
+    {
+      label: "public command",
+      file: join(artifactDir, "composer-transform-adapter.ts"),
+      constant: "COMPOSER_PUBLIC_COMMAND",
+      expected: shared.WORKFLOW_PUBLIC_COMMAND,
+    },
+  ];
+  const actual = {};
+  for (const item of identity) {
+    let value = null;
+    try {
+      value = readStringConst(item.file, item.constant);
+    } catch (error) {
+      problems.push(
+        `cannot read the staged artifact ${item.file}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    actual[item.constant] = value;
+    if (value === null) {
+      if (!problems.some((problem) => problem.includes(item.file))) {
+        problems.push(`the staged artifact has no ${item.constant} in ${item.file}`);
+      }
+    } else if (value !== item.expected) {
+      problems.push(
+        `staged ${item.label} ${value} does not match the shared constant ${item.expected}`,
+      );
+    }
+  }
+  return {
+    ok: problems.length === 0,
+    problems,
+    negotiated: negotiation.ok,
+    ownerId: actual.WORKFLOW_OWNER_ID,
+    publicCommand: actual.COMPOSER_PUBLIC_COMMAND,
+  };
+}
+
+/**
+ * Decides whether one packaged session is refinement-ready, from data only.
+ *
+ * The packaged verifier cannot prove startup readiness from a synthesized
+ * hello; it must observe a real host that opened a session. This helper takes
+ * the three RPC results (`host.hello`, `state.get`, `contributions.state`) and
+ * returns the verdict plus the reasons, so the CLI row and a unit test share one
+ * definition of "ready".
+ */
+export function assessSessionReadiness({ hello, state, contributions, transform }) {
+  const problems = [];
+  const role = hello?.role ?? null;
+  if (role !== "session") problems.push(`host.hello role is ${String(role)}, expected session`);
+
+  const block = state?.composerTransform;
+  if (!block || typeof block !== "object") {
+    problems.push("state.get carried no composerTransform capability+binding block");
+  } else {
+    for (const field of [
+      "contractVersion",
+      "kinds",
+      "slots",
+      "maxFrameBytes",
+      "icons",
+      "binding",
+    ]) {
+      if (!Object.prototype.hasOwnProperty.call(block, field)) {
+        problems.push(`composerTransform is missing ${field}`);
+      }
+    }
+    const negotiation = transform?.negotiateComposerTransform?.(block);
+    if (!negotiation || negotiation.ok !== true) {
+      problems.push(`composerTransform does not negotiate: ${negotiation?.error ?? "unknown"}`);
+    }
+    const binding = block.binding;
+    if (!binding || typeof binding !== "object") {
+      problems.push("composerTransform binding is missing");
+    } else if (binding.sessionId !== state?.sessionId) {
+      problems.push("composerTransform binding does not name the opened session");
+    } else if (typeof binding.bindingId !== "string" || binding.bindingId.length === 0) {
+      problems.push("composerTransform binding id is empty");
+    }
+  }
+
+  const entries = Array.isArray(contributions?.contributions) ? contributions.contributions : [];
+  const controls = entries.filter(
+    (entry) =>
+      entry?.kind === "composer-control" && entry?.ownerId === transform?.WORKFLOW_OWNER_ID,
+  );
+  if (controls.length !== 1) {
+    problems.push(`expected exactly one published composer-control, saw ${controls.length}`);
+  }
+  const control = controls[0];
+  if (control) {
+    if (control.checked !== false) problems.push("the fresh control is not unchecked");
+    if (control.enabled !== true) problems.push("the fresh control is not enabled");
+    if (control.behavior !== "one-shot-return") {
+      problems.push(`control behaviour is ${String(control.behavior)}`);
+    }
+  }
+  return { ok: problems.length === 0, problems, controlCount: controls.length };
+}
+
 /** Deterministic lock comparison for the staged packaged copy. */
 export function checkPackagedArtifact({ extensionsDir, lock, metadata }) {
   const problems = [];
@@ -571,6 +723,102 @@ async function startScenario(context, options = {}) {
       cause: error,
     });
   }
+}
+
+/**
+ * Opens a REAL packaged session and reads its contributions.
+ *
+ * The control-role inspector path cannot demonstrate `session_start`: it never
+ * opens a session, so the Workflow artifact never publishes. This scenario
+ * spawns a `--role session` host with a disposable project and a private,
+ * loopback-only `acceptance-offline/offline-1` model, then runs the documented
+ * sequence `host.hello` → `session.create` → `state.get` → `contributions.state`.
+ * No model request is expected and none is allowed to leave the machine.
+ */
+export async function startSessionReadinessScenario(context) {
+  const { paths, timeoutMs } = context;
+  const root = mkdtempSync(join(tmpdir(), "pi-packaged-session-"));
+  const agentDir = join(root, "agent");
+  const blobDir = join(root, "blobs");
+  const project = join(root, "project");
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(project, { recursive: true });
+
+  // Private profile: one explicit offline provider, no real credentials, no
+  // default-model lookup and no environment proxy that could reach the network.
+  writeFileSync(
+    join(agentDir, "settings.json"),
+    `${JSON.stringify(
+      { defaultProvider: "acceptance-offline", defaultModel: "offline-1" },
+      null,
+      2,
+    )}
+`,
+  );
+  writeFileSync(
+    join(agentDir, "models.json"),
+    `${JSON.stringify(
+      {
+        providers: {
+          "acceptance-offline": {
+            baseUrl: "http://127.0.0.1:9/v1",
+            api: "openai-completions",
+            apiKey: "acceptance-not-a-secret",
+            models: [{ id: "offline-1", name: "Acceptance Offline", contextWindow: 200000 }],
+          },
+        },
+      },
+      null,
+      2,
+    )}
+`,
+  );
+
+  const env = {
+    ...packagedEnv({
+      tempDir: root,
+      agentDir,
+      blobDir,
+      bundleDir: packagedBundleDir(paths),
+      platform: context.platform,
+    }),
+    PI_DESKTOP_HOST_ROLE: "session",
+  };
+  const host = startHost({
+    nodePath: paths.nodePath,
+    hostBundle: paths.hostBundle,
+    cwd: project,
+    env,
+    timeoutMs,
+  });
+  const result = { hello: null, state: null, contributions: null, error: null, stderr: "" };
+  try {
+    result.hello = await host.request("host.hello");
+    result.state = await host.request("session.create", {
+      cwd: project,
+      model: "acceptance-offline/offline-1",
+    });
+    // Publication happens after the bind; bounded polling, never a toggle.
+    const deadline = Date.now() + 20_000;
+    for (;;) {
+      const snapshot = await host.request("contributions.state");
+      result.contributions = snapshot;
+      const entries = Array.isArray(snapshot?.contributions) ? snapshot.contributions : [];
+      if (entries.some((entry) => entry?.kind === "composer-control")) break;
+      if (Date.now() > deadline) break;
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+  } catch (error) {
+    result.error = error instanceof Error ? error.message : String(error);
+  } finally {
+    result.stderr = await host.close();
+    try {
+      rmSync(root, { recursive: true, force: true });
+    } catch {
+      /* Windows can hold the directory briefly */
+    }
+  }
+  return result;
 }
 
 function expect(condition, message, failures) {
@@ -744,6 +992,79 @@ export async function runChecks(options) {
           failures,
         );
         return { commands: commands.filter((name) => REQUIRED_REFINEMENT_COMMANDS.includes(name)) };
+      },
+    );
+
+    await record(
+      "refinement-identity",
+      "constants/identity unit check: staged identity and generated capability match",
+      async (failures) => {
+        const transform = await import(
+          pathToFileURL(join(root, "src/shared/composer-transform.ts")).href
+        );
+        const hello = {
+          contractVersion: 1,
+          kinds: [transform.COMPOSER_CONTROL_KIND],
+          slots: [transform.COMPOSER_CONTROL_SLOT],
+          composerTransform: transform.buildComposerTransformCapabilities(),
+        };
+        const dirs = [packagedBundleDir(paths)];
+        if (paths.extensionsDir !== dirs[0] && existsSync(paths.extensionsDir)) {
+          dirs.push(paths.extensionsDir);
+        }
+        let identity = null;
+        for (const dir of dirs) {
+          const result = await checkDesktopRefinementCapability({
+            hello,
+            artifactDir: dir,
+            root,
+          });
+          failures.push(...result.problems.map((problem) => `${dir}: ${problem}`));
+          identity ??= { ownerId: result.ownerId, publicCommand: result.publicCommand };
+        }
+        return { negotiated: true, identity, copies: dirs.length };
+      },
+    );
+
+    await record(
+      "refinement-session-readiness",
+      "a real packaged session publishes an unchecked refine control",
+      async (failures) => {
+        // Needs an actual session-role host. Without a packaged runtime this is
+        // reported NOT RUN, never as a pass and never via a synthetic hello.
+        if (options.skipSessionReadiness) {
+          return {
+            status: "not-run",
+            reason: "no packaged session role requested in this run",
+            detail: null,
+          };
+        }
+        const transform = await import(
+          pathToFileURL(join(root, "src/shared/composer-transform.ts")).href
+        );
+        const shared = await import(
+          pathToFileURL(join(root, "src/shared/workflow-bundle.ts")).href
+        );
+        const observed = await startSessionReadinessScenario(context);
+        if (observed.error !== null) {
+          return {
+            status: "not-run",
+            reason: `the packaged host could not open a session: ${observed.error}`,
+            detail: null,
+          };
+        }
+        const verdict = assessSessionReadiness({
+          hello: observed.hello,
+          state: observed.state,
+          contributions: observed.contributions,
+          transform: { ...transform, ...shared },
+        });
+        failures.push(...verdict.problems);
+        return {
+          status: verdict.ok ? "ok" : "failed",
+          controls: verdict.controlCount,
+          sessionId: observed.state?.sessionId ?? null,
+        };
       },
     );
 

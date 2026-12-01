@@ -83,6 +83,12 @@ import {
 } from "./composer-transform";
 import { COMPOSER_CONTROL_KIND as COMPOSER_CONTROL_CONTRIBUTION_KIND } from "../shared/composer-transform";
 import {
+  WORKFLOW_OWNER_ID,
+  WORKFLOW_PUBLIC_COMMAND,
+  resolveWorkflowRefinementSource,
+  type WorkflowRefinementProvenance,
+} from "../shared/workflow-bundle";
+import {
   createSessionHostBridge,
   type RelatedSessionOwner,
   type SessionHostBridge,
@@ -717,6 +723,23 @@ export function createSessionCore(deps: SessionCoreDeps): SessionCore {
         ran: result.ran,
         ...(result.error === undefined ? {} : { error: result.error }),
       };
+    },
+    // Read the live transform host on every announce/probe. A host without the
+    // injected SDK factory advertises nothing, so old publishers keep the
+    // contribution/text-command fallback.
+    capabilities: () => {
+      if (!deps.createComposerTransformHost) return undefined;
+      // A hello is a liveness announcement: a capability computation must never
+      // throw out of it, or a publisher that only needs generic support stops
+      // negotiating entirely. A failure here degrades to "no composer
+      // capability" and is reported, never propagated.
+      try {
+        const transform = ensureComposerTransform();
+        return transform ? { composerTransform: transform.capabilities() } : undefined;
+      } catch (error) {
+        recordRuntimeError(error);
+        return undefined;
+      }
     },
   });
   let contributionBridge: ContributionBridge | null = null;
@@ -1627,7 +1650,39 @@ export function createSessionCore(deps: SessionCoreDeps): SessionCore {
         autoRetry: false,
       };
     }
-    return sessionSnapshot(session, cwd);
+    return {
+      ...sessionSnapshot(session, cwd),
+      ...(composerTransform?.sessionBlock()
+        ? { composerTransform: composerTransform.sessionBlock()! }
+        : {}),
+    };
+  };
+
+  /**
+   * The winning Workflow registration and whether this host can run a typed
+   * refinement. `builtin` is exact identity (the SDK's `builtin:workflow` path
+   * or this host's staged entry path), never a basename match, so a fixed
+   * installed override is reported as `installed` and may work normally.
+   */
+  const workflowRefinementProvenance = (): WorkflowRefinementProvenance => {
+    const registrations = session?.extensionRunner?.getRegisteredCommands?.() ?? [];
+    const registration = registrations
+      .map((entry) => asRecord(entry))
+      .find((entry) => entry.name === WORKFLOW_PUBLIC_COMMAND);
+    const bound = resolveWorkflowRefinementSource({
+      sourceInfo: registration?.sourceInfo,
+      stagedEntryPath: deps.workflowBuiltin?.entryPath ?? null,
+    });
+    const block = composerTransform?.sessionBlock();
+    return {
+      ownerId: WORKFLOW_OWNER_ID,
+      command: registration ? WORKFLOW_PUBLIC_COMMAND : null,
+      builtin: bound.builtin,
+      source: registration ? (bound.builtin ? "builtin" : "installed") : "absent",
+      version: bound.builtin ? (deps.workflowBuiltin?.version ?? null) : null,
+      identity: bound.identity,
+      ready: block !== undefined,
+    };
   };
 
   const ensure = (): HostSession => {
@@ -2730,7 +2785,13 @@ export function createSessionCore(deps: SessionCoreDeps): SessionCore {
       leafId: manager?.getLeafId?.() ?? null,
     }),
 
-    "commands.list": () => ({ commands: collectCommands(ensure()) }),
+    "commands.list": () => ({
+      commands: collectCommands(ensure()),
+      // Renderer-safe refinement provenance: the host resolves the WINNING
+      // registration from live SDK source info and the artifact it actually
+      // registered, so the renderer never classifies a path suffix itself.
+      refinement: workflowRefinementProvenance(),
+    }),
 
     // Generic extension contributions (orchestrator plan step 8): a renderer
     // reads one snapshot and runs an action by (owner, contribution id).

@@ -185,6 +185,66 @@ describe("event fencing by tab/session/host/UI binding", () => {
     expect(result.operation?.candidate).toBe(undefined);
   });
 
+  it("takes candidate revision 1 after progress and ignores an older candidate", () => {
+    // Candidate identity is independent of the transport/status sequence: the
+    // real Workflow adapter's first candidate is revision 1 even though
+    // progress frames have advanced the record revision.
+    const running = armedStarted();
+    const progressed = reduceComposerOperation(running, {
+      type: "progress",
+      progress: {
+        contract: COMPOSER_TRANSFORM_CONTRACT,
+        requestId: "req-1",
+        operationId: "op-1",
+        state: "running",
+        message: "composing",
+        at: 5,
+      },
+    });
+    expect(progressed).not.toBe(running);
+
+    const first = reduceComposerOperation(progressed, {
+      type: "candidate",
+      candidate: {
+        contract: COMPOSER_TRANSFORM_CONTRACT,
+        requestId: "req-1",
+        operationId: "op-1",
+        candidateRevision: 1,
+        text: "refined once",
+        at: 6,
+      },
+    });
+    expect(first.operation?.candidate?.candidateRevision).toBe(1);
+    expect(first.operation?.candidate?.text).toBe("refined once");
+
+    // An equal/older candidate frame is a duplicate or late delivery.
+    const duplicate = reduceComposerOperation(first, {
+      type: "candidate",
+      candidate: {
+        contract: COMPOSER_TRANSFORM_CONTRACT,
+        requestId: "req-1",
+        operationId: "op-1",
+        candidateRevision: 1,
+        text: "older text",
+        at: 7,
+      },
+    });
+    expect(duplicate).toBe(first);
+
+    const newer = reduceComposerOperation(first, {
+      type: "candidate",
+      candidate: {
+        contract: COMPOSER_TRANSFORM_CONTRACT,
+        requestId: "req-1",
+        operationId: "op-1",
+        candidateRevision: 2,
+        text: "refined twice",
+        at: 8,
+      },
+    });
+    expect(newer.operation?.candidate?.candidateRevision).toBe(2);
+  });
+
   it("ignores a reconciliation read for another request id", () => {
     const running = armedStarted();
     const foreign = reduceComposerOperation(running, {

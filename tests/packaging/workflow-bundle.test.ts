@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import {
   appendFileSync,
+  copyFileSync,
   cpSync,
   existsSync,
   mkdirSync,
@@ -11,7 +12,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
@@ -180,6 +181,44 @@ describe("Workflow bundle staging", () => {
     expect(report.errors).toEqual([]);
     expect(report.ok).toBe(true);
   }, 180_000);
+});
+
+describe("tarball-kind pin portability", () => {
+  it("stages a clean root from only the lock and the tracked artifact, offline", async () => {
+    // A tarball-kind lock is only reproducible if the artifact travels with the
+    // lock. Simulate a clean checkout: a fresh root with the repository lock and
+    // its repo-relative source tarball, no staged copies, no author cache.
+    const lock = readJson(join(repoRoot, WORKFLOW_LOCK_FILE)) as {
+      source: { kind: string; path?: string };
+    };
+    expect(lock.source.kind).toBe("tarball");
+    const sourcePath = lock.source.path ?? "";
+    expect(sourcePath.length).toBeGreaterThan(0);
+
+    const root = makeRoot();
+    const destination = join(root, sourcePath);
+    mkdirSync(dirname(destination), { recursive: true });
+    copyFileSync(join(repoRoot, sourcePath), destination);
+    writeFileSync(join(root, WORKFLOW_LOCK_FILE), readFileSync(join(repoRoot, WORKFLOW_LOCK_FILE)));
+
+    // No --tarball: the lock's own repo-relative path must resolve.
+    await runStage(["--root", root, "--offline", "--json"]);
+    expect(existsSync(join(root, "resources", "extensions", "workflow", "index.ts"))).toBe(true);
+    expect(existsSync(join(root, "out", "extensions", "workflow", "index.ts"))).toBe(true);
+
+    const verify = await runVerify(["--root", root, "--offline", "--require-dev", "--json"]);
+    const report = JSON.parse(verify.stdout) as { ok: boolean; errors: string[] };
+    expect(report.errors).toEqual([]);
+    expect(report.ok).toBe(true);
+  }, 240_000);
+
+  it("fails when the pinned artifact is missing from a clean root", async () => {
+    const root = makeRoot();
+    writeFileSync(join(root, WORKFLOW_LOCK_FILE), readFileSync(join(repoRoot, WORKFLOW_LOCK_FILE)));
+    await expect(runStage(["--root", root, "--offline", "--json"])).rejects.toThrow(
+      /does not exist|pinned local tarball/i,
+    );
+  }, 240_000);
 });
 
 describe("Workflow bundle failures", () => {

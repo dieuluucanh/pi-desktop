@@ -105,13 +105,24 @@ before.
 
 ## Compatibility and limits
 
-| Concern                     | Behaviour                                                                  |
-| --------------------------- | -------------------------------------------------------------------------- |
-| Terminal Pi                 | `/prompt <draft>` writes the editor; image paths are text only             |
-| Pi Desktop                  | Armed composer control; typed `/prompt` routes through the structured path |
-| Refinement model            | Extension-owned `/prompt-model` with Default-mode inheritance              |
-| Old desktop / old extension | Additive fallback: text/status only, `attachmentAware: false`              |
-| Apply                       | CAS on the exact draft revision + idempotent receipt                       |
+A negotiated Desktop **requires** the structured path: its host advertises the
+composer-transform capability on the hello channel the extension reads, so an
+armed control and typed `/prompt` share one operation. If you run the built-in
+`/prompt` in an old or mismatched host, Desktop refuses that one command with
+"Refine prompt is unavailable in this host — the draft was left unchanged and
+nothing was sent". Your text and attached images stay exactly as they were;
+there is no misleading draft-conflict message and no model call. Other
+extensions' commands and genuinely old extensions keep the additive text
+fallback.
+
+| Concern                       | Behaviour                                                                                               |
+| ----------------------------- | ------------------------------------------------------------------------------------------------------- |
+| Terminal Pi                   | `/prompt <draft>` writes the editor; image paths are text only                                          |
+| Pi Desktop                    | Armed composer control; typed `/prompt` routes through the structured path                              |
+| Refinement model              | Extension-owned `/prompt-model` with Default-mode inheritance                                           |
+| Old / mismatched host         | Built-in `/prompt` is refused (`unsupported-host`); draft untouched, no conflict message, no model call |
+| Old extension / other command | Additive fallback: text/status only, `attachmentAware: false`                                           |
+| Apply                         | CAS on the exact draft revision + idempotent receipt                                                    |
 
 **Pinned:** `@dieulc/workflow` 0.17.5 with Pi SDK 1.7.0. **Not proven here:**
 semantic _quality_ is a human-reviewed property, not a guarantee; a live-model
