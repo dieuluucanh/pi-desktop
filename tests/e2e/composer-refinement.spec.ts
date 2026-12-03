@@ -57,8 +57,50 @@ const COMPOSER_CONTROL_KIND = ${JSON.stringify(COMPOSER_CONTROL_KIND)};
 const COMPOSER_CONTROL_SLOT = ${JSON.stringify(COMPOSER_CONTROL_SLOT)};
 const COMPOSER_TRANSFORM_LIMITS = ${JSON.stringify({
   maxAggregateFrameBytes: COMPOSER_TRANSFORM_LIMITS.maxAggregateFrameBytes,
+  maxSessionIdChars: COMPOSER_TRANSFORM_LIMITS.maxSessionIdChars,
+  maxBindingIdChars: COMPOSER_TRANSFORM_LIMITS.maxBindingIdChars,
 })};
 const COMPOSER_CONTROL_ICONS = ${JSON.stringify(COMPOSER_CONTROL_ICONS)};
+// The lifted closure must be self-contained: serializing
+// negotiateComposerTransform alone dropped its binding parser, and the
+// fixture crashed with a ReferenceError as soon as a capable hello carried a
+// binding. A compact equivalent is declared here instead of exporting private
+// helpers from the shared module.
+const CONTROL = {
+  test(value) {
+    for (let index = 0; index < value.length; index += 1) {
+      const code = value.charCodeAt(index);
+      if (code <= 31 || code === 127) return true;
+    }
+    return false;
+  },
+};
+const isRecord = (value) => !!value && typeof value === "object" && !Array.isArray(value);
+const plainText = (value, max) => {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || trimmed.length > max) return undefined;
+  if (CONTROL.test(trimmed)) return undefined;
+  return trimmed;
+};
+const nonNegativeInt = (value) =>
+  typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : undefined;
+const parseBinding = (raw) => {
+  if (!isRecord(raw)) return fail("invalid-binding", "binding must be an object");
+  const sessionId = plainText(raw.sessionId, COMPOSER_TRANSFORM_LIMITS.maxSessionIdChars);
+  if (!sessionId) return fail("invalid-binding", "binding.sessionId is required");
+  const epoch = nonNegativeInt(raw.epoch);
+  if (epoch === undefined) {
+    return fail("invalid-binding", "binding.epoch must be a non-negative integer");
+  }
+  const bindingId = plainText(raw.bindingId, COMPOSER_TRANSFORM_LIMITS.maxBindingIdChars);
+  if (!bindingId) return fail("invalid-binding", "binding.bindingId is required");
+  const hostGeneration = nonNegativeInt(raw.hostGeneration);
+  if (hostGeneration === undefined) {
+    return fail("invalid-binding", "binding.hostGeneration must be a non-negative integer");
+  }
+  return { ok: true, value: { sessionId, epoch, bindingId, hostGeneration } };
+};
 const negotiateComposerTransform = ${negotiateComposerTransform.toString()};
 `;
 
@@ -741,10 +783,10 @@ test("a typed /command goes through composer.transform and CAS-applies when idle
 
   const started = await launched.waitForLog("started");
   expect(started.contract).toBe(COMPOSER_TRANSFORM_CONTRACT);
-  // The literal arguments (not the command line) are the refinement input,
-  // while the live buffer remains the CAS base until the candidate arrives.
+  // The literal arguments (not the command line) are the refinement input; the
+  // typed command line is consumed while the operation runs.
   expect(started.text).toBe("rewrite the intro for maintainers");
-  await expect(prompt).toHaveValue(typed);
+  await expect(prompt).toHaveValue("");
 
   // The host emits this line only from the `composer.transform` handler that
   // accepted this exact request id. The public command handler cannot mint a
@@ -911,12 +953,14 @@ test("typing while a refinement runs wins: the candidate conflicts instead of ov
   release((name) => join(logDir ?? "", name));
 
   await launched.waitForLog("candidate");
-  const conflict = launched.app.window.getByTestId("composer-operation-conflict");
-  await expect(conflict).toBeVisible({ timeout: 60_000 });
+  await expect(launched.app.window.getByTestId("composer-notice")).toContainText(
+    /refined prompt was not inserted/i,
+    { timeout: 60_000 },
+  );
   await expect(prompt).toHaveValue("base text plus my newest edit");
-  // The original stays recoverable without replacing the newer draft.
-  await expect(launched.app.window.getByTestId("composer-operation-view-original")).toBeVisible();
-  await expect(launched.app.window.getByTestId("composer-operation-replace")).toBeVisible();
+  // No recovery surface: the newer draft simply wins.
+  await expect(launched.app.window.getByTestId("composer-operation-replace")).toHaveCount(0);
+  await expect(launched.app.window.getByTestId("composer-operation-view-original")).toHaveCount(0);
 });
 
 test("cancellation keeps the arm and a retryable error keeps the draft", async () => {
@@ -938,7 +982,10 @@ test("cancellation keeps the arm and a retryable error keeps the draft", async (
   await launched.waitForLog("aborted-hold");
   await expect(prompt).toHaveValue("hold this draft");
   await expect(control(launched.app)).toHaveAttribute("aria-pressed", "true");
-  await expect(launched.app.window.getByTestId("composer-operation-cancel")).toHaveCount(0);
+  await expect(launched.app.window.getByTestId("composer-refinement-status")).toHaveCount(0);
+  await expect(launched.app.window.getByTestId("composer-notice")).toContainText(
+    /prompt refinement was cancelled/i,
+  );
   await expectNoConversationRow(launched.app);
   expect(launched.app.provider.requests).toHaveLength(0);
 
@@ -950,9 +997,29 @@ test("cancellation keeps the arm and a retryable error keeps the draft", async (
   await launched.waitForLog("failed");
   await expect(prompt).toHaveValue("retry after the provider error");
   await expect(control(launched.app)).toHaveAttribute("aria-pressed", "true");
-  await expect(launched.app.window.getByTestId("composer-operation-status")).toBeVisible({
-    timeout: 30_000,
-  });
+  await expectNoConversationRow(launched.app);
+});
+
+test("a typed /prompt cancellation restores the literal prompt", async () => {
+  const launched = await launchRefinement("hold", { release: true });
+  await openSession(launched.app);
+
+  const prompt = composer(launched.app);
+  await prompt.click();
+  await prompt.fill("/fixture-prompt hold this typed draft");
+  await prompt.press("Enter");
+  await launched.waitForLog("started");
+  await expect(prompt).toHaveValue("");
+  release((name) => join(logDir ?? "", name));
+  await launched.waitForLog("holding");
+
+  await launched.app.window.keyboard.press("Escape");
+  await launched.waitForLog("aborted-hold");
+  await expect(prompt).toHaveValue("hold this typed draft");
+  await expect(launched.app.window.getByTestId("composer-refinement-status")).toHaveCount(0);
+  await expect(launched.app.window.getByTestId("composer-notice")).toContainText(
+    /prompt refinement was cancelled/i,
+  );
   await expectNoConversationRow(launched.app);
 });
 
@@ -970,7 +1037,7 @@ test("two tabs stay isolated and a background question only marks attention", as
   const newSession = launched.app.window.getByRole("button", { name: /new session/i }).first();
   await newSession.click();
   await expect(composer(launched.app)).toBeVisible({ timeout: 60_000 });
-  await expect(launched.app.window.getByTestId("composer-operation-panel")).toHaveCount(0);
+  await expect(launched.app.window.getByTestId("composer-refinement-status")).toHaveCount(0);
   await composer(launched.app).fill("second tab draft");
 
   release((name) => join(logDir ?? "", name));

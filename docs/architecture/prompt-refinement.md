@@ -42,8 +42,11 @@ A refinement is host work whose observable state is per tab.
    A narrowing policy generation cancels the operation and disposes the child;
    the candidate is never applied from stale authority.
 
-Cancellation: Esc/Stop cancels the refinement first (never an unrelated Review);
-explicit toggle-off cancels and disarms; other errors keep the control armed.
+Cancellation: Esc/Stop cancels the refinement first (never an unrelated Review).
+The host's operation signal is linked to the same command-service controller the
+child runtime and the questionnaire use, so a cancel during bootstrap, a model
+request or a question aborts once. Desktop has no arming step, so there is no
+"keep the control armed" state to preserve.
 Conflicts: newer typing/attachment changes/ABA edits/tab switch keep the
 candidate viewable but require an explicit replace against the confirmed
 revision. Recovery: original draft + candidate live in a bounded in-memory store
@@ -126,7 +129,7 @@ command — that path was the source of the false conflict report.
 
 | Concern            | Terminal Pi (W)                                       | Pi Desktop (D)                                                                                                                                                           |
 | ------------------ | ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Entry              | `/prompt <draft>` writes the editor                   | Armed composer control; typed `/prompt` routes through the structured path                                                                                               |
+| Entry              | `/prompt <draft>` writes the editor                   | One icon-only Refine button overlaid in the prompt box bottom-right plus typed `/prompt`; both start directly, with no arming step and no toggle action                  |
 | Capability         | Publishes `composer-transform-v1`                     | Consumes it; unknown kinds fail safe                                                                                                                                     |
 | Model              | Extension-owned `/prompt-model`, Default-mode inherit | Same setting                                                                                                                                                             |
 | Image attachments  | Path is literal text, no bytes (accepted limitation)  | Bounded bytes/IDs after vision-capability validation                                                                                                                     |
@@ -138,7 +141,7 @@ command — that path was the source of the false conflict report.
 
 ## 5. Tested versions
 
-`@dieulc/workflow` **0.17.5** against the Pi SDK **1.7.0** (Desktop's exact pin;
+`@dieulc/workflow` **0.17.10-dev.0** against the Pi SDK **1.7.0** (Desktop's exact pin;
 `tests/packaging/pi-pins.test.ts` enforces the family equality). The automated
 contract suite covers the structured grant-only bootstrap and the shared fixture
 is byte-identical between W and D (both suites assert the same SHA-256); a live
@@ -170,3 +173,21 @@ renderer suites cover the contract; the live/manual rows below are separate.
   deliberately omits.
 - Generic SDK APIs that Workflow does not use are outside this contract and are
   not advertised as supported.
+- **Desktop has no delayed-send queue.** While a refinement is live, an ordinary
+  prompt or managed-file Send is refused (with a composer notice) instead of
+  being queued behind it. Shell and unrelated slash commands are unaffected.
+  Terminal's SDK may queue a second submission; that is TUI behaviour, not part
+  of the Workflow contract.
+- **No host Build-composition port.** The bundled `0.17.10-dev.0` build requires a
+  host to register `createWorkflowHostExtension({ buildComposition })` before an
+  in-process Orchestrator child may start. Desktop does not register one yet, so
+  `orchestrator_start` fails closed with `build_composition_missing` and
+  dispatches nothing. Refinement, Plan/Build modes and direct Build are
+  unaffected; wiring that host contract is separate work.
+- **Real-artifact Electron result application is not yet verified here.** The
+  deterministic host-level suite (`tests/host/refinement-cross-host.test.ts`)
+  exercises the real artifact's inspect/ask/`prompt_submit` sequence and a
+  candidate apply. The Electron spec asserts the button, typed start, the
+  “Refining…” strip, no parent turn and cancel; scripting the real child's
+  submit turn through the fake provider did not produce an applied candidate, so
+  that row is recorded as NOT RUN rather than claimed.

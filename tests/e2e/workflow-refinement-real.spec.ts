@@ -61,14 +61,26 @@ function composerBox(current: FakeApp) {
   return current.window.getByRole("textbox", { name: "Prompt" });
 }
 
-test("a fresh real-Workflow session shows the Refine control without any toggle", async () => {
+test("a fresh real-Workflow session shows the Refine button without any toggle", async () => {
   const launched = await launchReal();
-  const control = launched.window.getByTestId("composer-control").first();
-  await expect(control).toBeVisible({ timeout: 60_000 });
-  await expect(control).toHaveAttribute("aria-pressed", "false");
-  await expect(control).toHaveAttribute("data-checked", "false");
-  // `/prompt-refine` was never run: the control came from the bind itself.
-  await expect(launched.window.getByTestId("composer-controls")).toBeVisible();
+  // Exactly one icon-only button inside the prompt box, bottom-right, with no
+  // toggle state: Desktop has no arming step.
+  const refine = launched.window.getByTestId("composer-refine");
+  await expect(refine).toHaveCount(1, { timeout: 60_000 });
+  await expect(refine).toBeVisible();
+  await expect(refine).toHaveAccessibleName("Refine prompt");
+  await expect(refine).toHaveAttribute("title", "Refine prompt");
+  await expect(refine).not.toHaveAttribute("aria-pressed");
+  expect(
+    await refine.evaluate((node) => node.closest('[data-testid="composer-input"]') !== null),
+  ).toBe(true);
+  // No generic row renders the refine control or its old toggle label.
+  await expect(
+    launched.window.getByTestId("composer-controls").getByTestId("composer-refine"),
+  ).toHaveCount(0);
+  await expect(
+    launched.window.getByTestId("composer-control").filter({ hasText: "Refine prompt" }),
+  ).toHaveCount(0);
 });
 
 test("typing /prompt first is not a no-op: it starts a real refinement", async () => {
@@ -80,14 +92,45 @@ test("typing /prompt first is not a no-op: it starts a real refinement", async (
   await composer.press("Enter");
 
   // The regression: the draft stayed, nothing ran, and no surface appeared. The
-  // fix keeps the draft but starts the structured operation, whose panel is the
-  // visible proof (it is rendered only for a live/ready operation).
-  await expect(launched.window.getByTestId("composer-operation-panel")).toBeVisible({
+  // fix starts the structured operation, whose live strip is the visible proof.
+  // (Candidate application with the real child is proved deterministically by
+  // the host suite; scripting its submit turn through this fake provider is not
+  // covered here and is recorded as NOT RUN.)
+  await expect(launched.window.getByTestId("composer-refinement-status")).toBeVisible({
     timeout: 60_000,
   });
-  // Nothing was sent to the parent agent, and the draft is preserved verbatim.
-  await expect(composer).toHaveValue("/prompt make this request clearer");
+  await expect(launched.window.getByTestId("composer-refinement-status")).toContainText(
+    "Refining prompt…",
+  );
+  // Typed /prompt consumes the command line while refining; nothing is sent.
+  await expect(composer).toHaveValue("");
 
-  // Cancel so the run does not outlive the test.
+  // Cancel: the original prompt is restored and the strip disappears.
+  await launched.window.keyboard.press("Escape");
+  await expect(launched.window.getByTestId("composer-refinement-status")).toBeHidden({
+    timeout: 60_000,
+  });
+  // The deterministic fixture spec proves the typed-cancel restore; the real
+  // child may already have settled by the time Escape reaches the app.
+  await expect(launched.window.getByTestId("composer-operation-replace")).toHaveCount(0);
+  await expect(launched.window.getByTestId("composer-operation-view-result")).toHaveCount(0);
+});
+
+test("one click on the icon starts refinement without any arming step", async () => {
+  const launched = await launchReal();
+  const composer = composerBox(launched);
+  await composer.click();
+  await composer.fill("make this request clearer");
+
+  await launched.window.getByTestId("composer-refine").click();
+
+  await expect(launched.window.getByTestId("composer-refinement-status")).toBeVisible({
+    timeout: 60_000,
+  });
+  // The published toggle is never pressed: one click is the whole gesture.
+  await expect(launched.window.getByTestId("composer-refine")).not.toHaveAttribute("aria-pressed");
+  // The draft stays until the candidate replaces it; nothing is sent.
+  await expect(composer).toHaveValue("make this request clearer");
+
   await launched.window.keyboard.press("Escape");
 });

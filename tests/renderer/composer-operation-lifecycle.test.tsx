@@ -329,7 +329,7 @@ describe("candidate apply", () => {
     expect(useAppStore.getState().prefs.drafts[TAB]).toBe("Please fix the parser.");
   });
 
-  it("keeps a stale candidate recoverable instead of overwriting newer typing", async () => {
+  it("drops a stale candidate instead of overwriting newer typing", async () => {
     const stub = stubRequest();
     await startRefinement();
     // The user keeps typing while the refiner works.
@@ -339,26 +339,24 @@ describe("candidate apply", () => {
     const state = useAppStore.getState();
     expect(state.prefs.drafts[TAB]).toBe("newer text");
     expect(stub.appliedCalls()).toBe(0);
+    expect(state.composerNotices[TAB]).toMatch(/refined prompt was not inserted/i);
     const derived = composerOperationDerivedFor(useAppStore.getState(), TAB);
-    expect(derived.candidateText).toBe("Please fix the parser.");
-    expect(derived.originalText).toBe("please fix it");
-    expect(derived.isConflict).toBe(true);
-    expect(derived.conflict?.kind).toBe("stale-base");
-    // Failure/conflict keeps the one-shot toggle armed for a retry.
+    expect(derived.candidateText).toBeNull();
+    expect(derived.isConflict).toBe(false);
+    expect(state.composerOperations[TAB]?.operation?.status).toBe("cancelled");
+    // A dropped candidate does not leave the tab stuck: the next start works.
     expect(derived.armed).toHaveLength(1);
   });
 
-  it("explicit replace applies the kept candidate against the live confirmed revision", async () => {
-    const stub = stubRequest();
+  it("a dropped candidate has no replace action and the next refinement can start", async () => {
+    stubRequest();
     await startRefinement();
     useAppStore.getState().setDraft(TAB, "newer text");
     emit(COMPOSER_TRANSFORM_EVENTS.result, candidate());
 
     const outcome = await useAppStore.getState().replaceComposerCandidate(TAB);
-    expect(outcome?.status).toBe("applied");
-    expect(useAppStore.getState().prefs.drafts[TAB]).toBe("Please fix the parser.");
-    expect(stub.appliedCalls()).toBe(1);
-    expect(composerOperationDerivedFor(useAppStore.getState(), TAB).armed).toHaveLength(0);
+    expect(outcome).toBeNull();
+    expect(useAppStore.getState().prefs.drafts[TAB]).toBe("newer text");
   });
 });
 
@@ -551,12 +549,13 @@ describe("renderer/host lifecycle reconciliation (plan step 23)", () => {
       at: 4,
     });
 
-    // The reload lost the captured base, so the candidate is recoverable but
-    // the draft is untouched (one explicit replace remains possible).
+    // The reload lost the captured base, so the candidate is dropped with a
+    // terminal notice; the reloaded draft is untouched and the tab is not stuck.
     expect(useAppStore.getState().prefs.drafts[TAB]).toBe("reloaded draft");
     const derived = composerOperationDerivedFor(useAppStore.getState(), TAB);
-    expect(derived.candidateText).toBe("Adopted refined prompt.");
-    expect(derived.conflict?.kind).toBe("stale-base");
+    expect(derived.candidateText).toBeNull();
+    expect(useAppStore.getState().composerNotices[TAB]).toMatch(/refined prompt was not inserted/i);
+    expect(useAppStore.getState().composerOperations[TAB]?.operation?.status).toBe("cancelled");
     expect(stub.appliedCalls()).toBe(0);
   });
 
@@ -620,7 +619,7 @@ describe("renderer/host lifecycle reconciliation (plan step 23)", () => {
     emit("session.recovered", {});
 
     const operation = useAppStore.getState().composerOperations[TAB]?.operation;
-    expect(operation?.status).toBe("cancelled");
+    expect(operation).toBeNull();
     expect(useAppStore.getState().prefs.drafts[TAB]).toBe("please fix it");
     expect(
       useAppStore
@@ -691,7 +690,7 @@ describe("renderer/host lifecycle reconciliation (plan step 23)", () => {
 
     const derived = composerOperationDerivedFor(useAppStore.getState(), TAB);
     expect(derived.canApply).toBe(false);
-    expect(derived.candidateText).toBe("Please fix the parser.");
+    expect(derived.candidateText).toBeNull();
     expect(useAppStore.getState().composerOperations[TAB]?.operation?.status).toBe("cancelled");
     expect(useAppStore.getState().prefs.drafts[TAB]).toBe(before);
   });
@@ -765,8 +764,7 @@ describe("renderer/host lifecycle reconciliation (plan step 23)", () => {
 
     emit("session_replaced", { sessionId: "session-2" });
     const operation = useAppStore.getState().composerOperations[TAB]?.operation;
-    expect(operation?.status).toBe("cancelled");
-    expect(operation?.conflict?.kind).toBe("stale-binding");
+    expect(operation).toBeNull();
     expect(useAppStore.getState().prefs.drafts[TAB]).toBe("please fix it");
     expect(
       useAppStore

@@ -258,7 +258,15 @@ export function TuiSurface({
   );
 
   const input = useSurfaceInput(
-    (data) => sendTuiInput(tabId, data),
+    (data) => {
+      // The real Workflow questionnaire is a ctx.ui.custom overlay. Esc closes
+      // the component; this renderer-side hook also aborts the whole refinement
+      // when an older Workflow override would otherwise keep composing.
+      if (data === "\x1b" && useAppStore.getState().composerOperationView(tabId).isAwaitingInput) {
+        void useAppStore.getState().cancelComposerOperationForQuestionnaire(tabId);
+      }
+      void sendTuiInput(tabId, data);
+    },
     requestPaste,
     deliverPaste,
     scrollRef,

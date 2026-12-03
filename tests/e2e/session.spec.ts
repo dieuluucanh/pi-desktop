@@ -32,7 +32,7 @@ async function startSession(
     .getByRole("button", { name: /new session/i })
     .first()
     .click();
-  const composer = current.window.getByLabel("Prompt");
+  const composer = current.window.getByLabel("Prompt", { exact: true });
   await expect(composer).toBeVisible({ timeout: 30_000 });
   return composer;
 }
@@ -132,7 +132,7 @@ test("@smoke keeps two session tabs independent", async () => {
     .getByRole("button", { name: /new session/i })
     .first()
     .click();
-  const second = app.window.getByLabel("Prompt");
+  const second = app.window.getByLabel("Prompt", { exact: true });
   await expect(second).toBeVisible({ timeout: 30_000 });
   app.provider.enqueue({ kind: "text", text: "second tab reply" });
   await second.fill("Second tab");
@@ -415,7 +415,9 @@ test("closes a starting session once without startup errors or resurrection", as
     // A real ready tab is the survivor; closing another starting tab must select it.
     const previous = await openStarting();
     previous.release();
-    await expect(current.window.getByLabel("Prompt")).toBeVisible({ timeout: 30_000 });
+    await expect(current.window.getByLabel("Prompt", { exact: true })).toBeVisible({
+      timeout: 30_000,
+    });
     await ensure(previous.id); // settles the actual create/activate lifecycle, not merely the green dot
     await expect(
       current.window.locator(`[data-testid="tab-${previous.id}"] [data-status="idle"]`),

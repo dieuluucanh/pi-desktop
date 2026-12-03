@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Cpu } from "lucide-react";
 import { Composer } from "../session/Composer";
-import { ComposerOperationPanel } from "../session/ComposerOperationPanel";
+import { ComposerRefinementStatus } from "../session/ComposerRefinementStatus";
 import { RelatedSessionsBar } from "../session/RelatedSessionsBar";
 import { WorkingBar } from "../session/WorkingBar";
 import { useAttachmentDraft } from "../attachments/use-attachment-draft";
@@ -55,6 +55,7 @@ import {
   projectComposerControls,
 } from "../../../shared/composer-operation";
 import { composerControlKey } from "../session/composer-controls-model";
+import { isWorkflowComposerControl } from "../../../shared/workflow-bundle";
 import { isLoopbackUrl } from "../../../shared/web-tabs";
 
 /**
@@ -125,11 +126,27 @@ export function SessionView({ tabId }: { tabId: string }) {
   const relatedArchive = useAppStore((state) => state.relatedArchive);
   const openArchivedRelatedSession = useAppStore((state) => state.openArchivedRelatedSession);
   const contributionSnapshot = contributionSnapshots[tabId];
+  /** The Workflow actions the composer control owns; never shown as bar rows. */
+  const consumedComposerActions = useMemo(() => {
+    const entries = contributionSnapshot?.contributions ?? [];
+    return entries.flatMap((entry) => {
+      if (entry.kind !== "composer-control" || !isWorkflowComposerControl(entry)) return [];
+      return [
+        ...(entry.actionRef === undefined ? [] : [{ ownerId: entry.ownerId, id: entry.actionRef }]),
+        ...(entry.transformActionRef === undefined
+          ? []
+          : [{ ownerId: entry.ownerId, id: entry.transformActionRef }]),
+      ];
+    });
+  }, [contributionSnapshot]);
   // One generic badge (mode, else progress, else status) and one generic input
   // state. Neither depends on an extension name, glyph or status text.
   const contributionBar = useMemo(
-    () => buildContributionBar(contributionSnapshot ?? EMPTY_CONTRIBUTION_SNAPSHOT),
-    [contributionSnapshot],
+    () =>
+      buildContributionBar(contributionSnapshot ?? EMPTY_CONTRIBUTION_SNAPSHOT, {
+        consumedActions: consumedComposerActions,
+      }),
+    [contributionSnapshot, consumedComposerActions],
   );
   // One generic presentation: a single mode identity (composer corner), its
   // resolved same-owner activation, and the remaining rows/actions. Neither
@@ -157,7 +174,12 @@ export function SessionView({ tabId }: { tabId: string }) {
   const activateTab = useAppStore((state) => state.activateTab);
   const cancelComposerOperation = useAppStore((state) => state.cancelComposerOperation);
   const composerOperationOwnsStop = useAppStore((state) => state.composerOperationOwnsStop);
-  const replaceComposerCandidate = useAppStore((state) => state.replaceComposerCandidate);
+  const refinePromptFromButton = useAppStore((state) => state.refinePromptFromButton);
+  const composerCommandRefineIntent = useAppStore((state) => state.composerCommandRefineIntent);
+  // The ONE canonical Workflow control rendered as the composer's icon button.
+  // It is removed from the generic control row below so the feature has exactly
+  // one button in a native composer.
+  const refineControl = composerControlProjection.controls.find(isWorkflowComposerControl) ?? null;
   const clearQueue = useAppStore((state) => state.clearQueue);
   const restoreQueue = useAppStore((state) => state.restoreQueue);
   const setDraft = useAppStore((state) => state.setDraft);
@@ -187,6 +209,7 @@ export function SessionView({ tabId }: { tabId: string }) {
   // A blocked refinement explains itself next to the composer (the status-bar
   // hint alone looked like nothing had happened).
   const composerNotice = useAppStore((state) => state.composerNotices[tabId]);
+  const composerNoticeTone = useAppStore((state) => state.composerNoticeTones[tabId]);
   const setComposerNotice = useAppStore((state) => state.setComposerNotice);
   const scopedModels = useAppStore((state) => state.modelScope[tabId]);
   const scopedPatterns = useAppStore((state) => state.modelScopePatterns[tabId]);
@@ -767,6 +790,7 @@ export function SessionView({ tabId }: { tabId: string }) {
           {dialog ? (
             <ExtensionDialogDock
               dialog={dialog}
+              tabId={active.id}
               maxHeight={viewport.rows * viewport.cell.height}
               focusToken={surfaceFocusToken}
               active={active.id === focusedTabId}
@@ -835,8 +859,12 @@ export function SessionView({ tabId }: { tabId: string }) {
               {composerNotice ? (
                 <div
                   data-testid="composer-notice"
+                  data-tone={composerNoticeTone ?? "warn"}
                   role="status"
-                  className="flex items-start gap-2 px-1 text-[11px] text-warn"
+                  className={cn(
+                    "flex items-start gap-2 px-1 text-[11px]",
+                    composerNoticeTone === "info" ? "text-ink-muted" : "text-warn",
+                  )}
                 >
                   <span className="min-w-0 flex-1">{composerNotice}</span>
                   <button
@@ -850,20 +878,7 @@ export function SessionView({ tabId }: { tabId: string }) {
                   </button>
                 </div>
               ) : null}
-              <ComposerOperationPanel
-                operation={composerOperation}
-                onCancel={() => void cancelComposerOperation(active.id)}
-                onReplace={() =>
-                  void replaceComposerCandidate(active.id).then((outcome) => {
-                    if (!outcome || outcome.status === "applied") return;
-                    setHint(
-                      outcome.reason === "stale-base"
-                        ? "Your draft changed again — review it and replace once more if you still want the refined text."
-                        : "The refined prompt could not replace the draft; it is still available to view and copy.",
-                    );
-                  })
-                }
-              />
+              <ComposerRefinementStatus operation={composerOperation} />
               <Composer
                 tabId={active.id}
                 running={active.status === "running"}
@@ -945,14 +960,15 @@ export function SessionView({ tabId }: { tabId: string }) {
                 contributionModeAction={contributionModeAction}
                 contributionModeChoices={contributionBar.modeChoices}
                 onRunContributionMode={(ownerId, id) => runContributionAction(tabId, ownerId, id)}
-                composerControls={composerControlProjection.controls}
+                composerControls={composerControlProjection.controls.filter(
+                  (control) =>
+                    !isWorkflowComposerControl(control) && control.actionRef !== undefined,
+                )}
                 composerControlArmedKeys={composerOperation.armed.map((control) =>
                   composerControlKey(control),
                 )}
                 composerControlBusy={
-                  composerOperation.isRunning ||
-                  composerOperation.isAwaitingInput ||
-                  composerOperation.hasCandidate
+                  composerOperation.isRunning || composerOperation.isAwaitingInput
                 }
                 composerControlConflict={
                   composerOperation.isConflict
@@ -971,8 +987,22 @@ export function SessionView({ tabId }: { tabId: string }) {
                   if (armedNow && composerOperationOwnsStop(tabId)) {
                     await cancelComposerOperation(tabId);
                   }
-                  return runContributionAction(tabId, control.ownerId, control.actionRef);
+                  return runContributionAction(tabId, control.ownerId, control.actionRef!);
                 }}
+                refineButton={
+                  refineControl
+                    ? {
+                        available: true,
+                        disabledReason: refineControl.enabled
+                          ? null
+                          : (refineControl.disabledReason ?? null),
+                        busy: composerOperation.isRunning || composerOperation.isAwaitingInput,
+                        onActivate: async () => {
+                          await refinePromptFromButton(active.id);
+                        },
+                      }
+                    : null
+                }
                 inputLocked={inputLocked}
                 extensionShortcuts={shortcutState?.shortcuts.shortcuts ?? []}
                 onInvokeShortcut={(key) => void invokeShortcut(key, active.id)}
@@ -980,6 +1010,12 @@ export function SessionView({ tabId }: { tabId: string }) {
                 onDraftChange={(text) => setDraft(active.id, text)}
                 onSend={async (text, images, options) => {
                   if (attachmentDraft.state.descriptors.length > 0) {
+                    // Resolve refinement intent BEFORE the managed-file path: a
+                    // typed `/prompt` with files selected must explain the
+                    // refinement refusal, not start an attachment turn.
+                    if (composerCommandRefineIntent(active.id, text)) {
+                      return sendPrompt(active.id, text);
+                    }
                     if (images.length > 0) {
                       setHint("Remove legacy image payloads before sending managed files.");
                       return "refused";
@@ -1018,7 +1054,8 @@ export function SessionView({ tabId }: { tabId: string }) {
                   extensionBusy ||
                   inputLocked ||
                   composerOperation.isRunning ||
-                  composerOperation.isAwaitingInput
+                  composerOperation.isAwaitingInput ||
+                  composerOperation.hasCandidate
                 }
                 onClearQueue={() => void clearQueue(active.id)}
                 onRestoreQueue={() => void restoreQueue(active.id)}

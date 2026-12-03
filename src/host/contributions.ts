@@ -104,6 +104,8 @@ export interface ContributionHost {
   /** Runs an action after re-validating that the host still offers it. */
   runAction(ownerId: string, contributionId: string): Promise<{ ran: boolean; error?: string }>;
   reset(): void;
+  /** Re-emit the current snapshot without changing registry/revision. */
+  republish(): void;
   handlers(): Partial<Record<HostMethod, HostHandler>>;
 }
 
@@ -265,6 +267,10 @@ export function createContributionHost(options: ContributionHostOptions): Contri
     reset() {
       registry.clear();
       updatedAt = now();
+      publish();
+    },
+
+    republish() {
       publish();
     },
 

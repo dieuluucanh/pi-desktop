@@ -187,7 +187,9 @@ async function openSession(current: FakeApp): Promise<void> {
   // verified visible first. An unfocused Electron window can throttle rAF and
   // stall that wait without ever moving the control.
   await newSession.click({ timeout: 60_000, force: true });
-  await expect(current.window.getByLabel("Prompt")).toBeVisible({ timeout: 60_000 });
+  await expect(current.window.getByLabel("Prompt", { exact: true })).toBeVisible({
+    timeout: 60_000,
+  });
 }
 
 async function setZoom(current: FakeApp, percent: 100 | 200): Promise<void> {

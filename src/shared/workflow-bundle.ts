@@ -14,6 +14,18 @@
  * mistaken for a usable bundle.
  */
 
+/**
+ * True for the canonical Workflow publisher's own composer control.
+ *
+ * A PRESENTATION identity only. Workflow's published `checked` flag is the
+ * legacy Terminal one-shot arm; Desktop has no arming step, so that flag is
+ * never projected and never accepted as an override. Every other publisher
+ * keeps its checked/armed contract untouched.
+ */
+export function isWorkflowComposerControl(control: { ownerId: string }): boolean {
+  return control.ownerId === WORKFLOW_OWNER_ID;
+}
+
 /** Directory name of the staged copy (`<resources>/extensions/workflow`). */
 export const WORKFLOW_BUNDLE_DIR = "workflow";
 /** The identity document inside that directory. */
@@ -26,6 +38,12 @@ export const WORKFLOW_PACKAGE_NAME = "@dieulc/workflow";
 export const WORKFLOW_OWNER_ID = "@dieulc/workflow";
 /** The public command behind the staged built-in refinement control. */
 export const WORKFLOW_PUBLIC_COMMAND = "prompt";
+/**
+ * The legacy one-shot arm command Desktop no longer honours as an arm. It is
+ * still recognised by exact source so a Desktop session can explain the change
+ * instead of silently toggling a control the renderer ignores.
+ */
+
 /** The builtin resource name the SDK resolves for the staged artifact. */
 export const WORKFLOW_BUILTIN_NAME = "workflow";
 /** The builtin resource path Pi reports for that registration. */
@@ -36,6 +54,17 @@ export const WORKFLOW_BUNDLE_SCHEMA = 1;
 export const WORKFLOW_BUNDLE_OVERRIDE_ENV = "PI_DESKTOP_WORKFLOW_BUNDLE";
 
 export type WorkflowBundleSource = "override" | "packaged" | "dev-resources" | "dev-out";
+
+/**
+ * One command's live source identity, narrowed for renderer-safe comparison.
+ * Path/source/scope only: never a credential, a path outside the extension tree
+ * or a diagnostic dump.
+ */
+export interface WorkflowCommandSourceIdentity {
+  path: string | null;
+  source: string | null;
+  scope: string | null;
+}
 
 /**
  * Renderer-safe refinement provenance for one live session (prompt-refinement
@@ -61,6 +90,23 @@ export interface WorkflowRefinementProvenance {
   identity: string | null;
   /** True when the host advertises a usable composer-transform binding. */
   ready: boolean;
+  /**
+   * The invocation name the typed entrance resolves to (`prompt`, or a
+   * collision suffix the SDK assigned). Null when it is ambiguous or absent.
+   */
+  publicInvocation: string | null;
+  /** Source identity of that public registration, for exact typed-command match. */
+  publicSource: WorkflowCommandSourceIdentity | null;
+  /**
+   * True only when the canonical Workflow control resolves live: a published
+   * `composer-control`, its same-owner toggle/transform actions, the declared
+   * public command and companion from one extension source, and a negotiated
+   * binding. This is a routing verdict, never an execution authority: the host
+   * re-resolves every fact when `composer.transform` starts.
+   */
+  compatible: boolean;
+  /** Why `compatible` is false, in bounded user-facing words. */
+  incompatibleReason: string | null;
 }
 
 /**

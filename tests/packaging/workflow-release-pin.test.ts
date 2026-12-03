@@ -33,11 +33,11 @@ const RELEASE_LOCK = {
 
 const DEV_TARBALL_LOCK = {
   package: "@dieulc/workflow",
-  version: "0.17.7-dev.0",
+  version: "0.17.8-dev.0",
   source: {
     kind: "tarball",
-    tarball: "dieulc-workflow-0.17.7-dev.0.tgz",
-    path: "resources/workflow/dieulc-workflow-0.17.7-dev.0.tgz",
+    tarball: "dieulc-workflow-0.17.8-dev.0.tgz",
+    path: "resources/workflow/dieulc-workflow-0.17.8-dev.0.tgz",
     integrity: "sha512-abc",
   },
 };
@@ -91,7 +91,7 @@ describe("release pin gate", () => {
     const result = verifyReleasePin({ root: repoRoot });
     expect(result.lockPath.endsWith("workflow.lock.json")).toBe(true);
     expect(result.ok).toBe(false);
-    expect(result.version).toBe("0.17.7-dev.0");
+    expect(result.version).toBe("0.17.10-dev.0");
     expect(result.sourceKind).toBe("tarball");
     // The remediation must name the real next step instead of guessing.
     expect(result.problems.join("\n")).toMatch(

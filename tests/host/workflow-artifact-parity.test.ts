@@ -1471,7 +1471,13 @@ describe.skipIf(!existsSync(ARTIFACT_ENTRY))(
           title: "Standalone child-view parity",
           steps: ["Wire CSV export", "Add export tests"],
         });
-        expect(JSON.stringify(started)).toMatch(/created with 2 row/);
+        // This Workflow build requires the host to register an explicit Build
+        // composition port before an in-process Orchestrator child may start.
+        // Desktop does not register one yet, so the run fails closed with a
+        // typed refusal and nothing is dispatched -- the honest behaviour, not
+        // a silent child built from the parent's composition.
+        expect(JSON.stringify(started)).toMatch(/build_composition_missing/);
+        expect(JSON.stringify(started)).toMatch(/Nothing was dispatched/);
 
         await booted.run("orchestrator", "view child");
         expect(booted.notices()).toMatch(/View: child/);
@@ -1622,20 +1628,23 @@ describe("real Desktop hello meets the pinned Workflow artifact", () => {
       expect(booted.hellos).toHaveLength(1);
       expect(negotiateComposerTransform(booted.hellos[0]?.composerTransform).ok).toBe(true);
 
-      // Exercise the negotiated publisher through its real toggle command;
-      // the disabled state is the user-visible unchecked control.
-      await booted.run("prompt-refine", "off");
+      // No warm-up command: a fresh capable session must publish the control
+      // passively. The published descriptor is the wire readiness signal (one
+      // enabled, unchecked control whose transform action invokes `/prompt`).
       const published = booted.latestContributions();
-      const raw = published.find((entry) => entry.kind === COMPOSER_CONTROL_KIND);
-      expect(raw, "the real artifact published a composer-control").toBeTruthy();
-      const parsed = parseComposerControlContribution(raw);
+      const controls = published.filter((entry) => entry.kind === COMPOSER_CONTROL_KIND);
+      expect(controls, "exactly one composer-control").toHaveLength(1);
+      const parsed = parseComposerControlContribution(controls[0]);
       expect(parsed.ok, parsed.ok ? undefined : parsed.error.message).toBe(true);
       if (!parsed.ok) return;
       expect(parsed.value.checked).toBe(false);
+      expect(parsed.value.enabled).toBe(true);
       expect(parsed.value.operation.publicCommand).toBe("prompt");
+      expect(parsed.value.actionRef, "a direct-start control has no toggle action").toBeUndefined();
       const transformAction = published.find(
         (entry) => entry.kind === "action" && entry.id === parsed.value.transformActionRef,
       );
+      expect(transformAction, "the declared transform action resolves").toBeTruthy();
       expect((transformAction?.command as { name?: string } | undefined)?.name).toBe("prompt");
     } finally {
       await booted.cleanup();

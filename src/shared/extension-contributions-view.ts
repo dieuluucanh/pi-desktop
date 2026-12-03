@@ -587,8 +587,27 @@ function actionOrder(a: ContributionView, b: ContributionView): number {
   return a.order - b.order || a.id.localeCompare(b.id);
 }
 
-export function buildContributionBar(snapshot: ContributionSnapshot): ContributionBarModel {
+/**
+ * Which actions a mounted composer-control UI already renders.
+ *
+ * A validated `composer-control` names its same-owner toggle/transform actions;
+ * the composer renders them as its own control. Passing them here suppresses
+ * the duplicate rows in the working bar/menu WITHOUT dropping the descriptors
+ * from the host registry or hiding an action whose control was rejected. An
+ * unrelated action that merely shares a label is never consumed.
+ */
+export interface ContributionBarOptions {
+  consumedActions?: readonly { ownerId: string; id: string }[];
+}
+
+export function buildContributionBar(
+  snapshot: ContributionSnapshot,
+  options: ContributionBarOptions = {},
+): ContributionBarModel {
   const ordered = [...snapshot.contributions].sort(presentationOrder);
+  const consumedByComposer = new Set(
+    (options.consumedActions ?? []).map((entry) => entry.ownerId + "\u0000" + entry.id),
+  );
   // Identity is the primary mode only. A `mode-choice` has its own slot and
   // kind, so it can never be promoted here even when its order/id sorts first.
   const mode = ordered.find((entry) => entry.kind === "mode" && entry.slot === "mode") ?? null;
@@ -626,7 +645,10 @@ export function buildContributionBar(snapshot: ContributionSnapshot): Contributi
   for (const entry of modeChoices) consume(entry.action);
 
   const actions = ordered.filter(
-    (entry) => entry.slot === "action" && !consumedActions.has(`${entry.ownerId}\u0000${entry.id}`),
+    (entry) =>
+      entry.slot === "action" &&
+      !consumedActions.has(`${entry.ownerId}\u0000${entry.id}`) &&
+      !consumedByComposer.has(entry.ownerId + "\u0000" + entry.id),
   );
 
   // Group metadata is resolved from the visible bar actions only. The FIRST

@@ -193,11 +193,7 @@ describe("planComposerCommandTransform", () => {
   });
 
   it("refuses while an operation owns the tab", () => {
-    for (const operation of [
-      derived({ isRunning: true }),
-      derived({ isAwaitingInput: true }),
-      derived({ hasCandidate: true }),
-    ]) {
+    for (const operation of [derived({ isRunning: true }), derived({ isAwaitingInput: true })]) {
       expect(planComposerCommandTransform(input({ operation }))).toMatchObject({
         kind: "refuse",
         reason: "active-operation",

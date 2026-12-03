@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Paperclip, Send, Square, X } from "lucide-react";
+import { Paperclip, Send, Sparkles, Square, X } from "lucide-react";
 import { AttachmentTray } from "../attachments/AttachmentTray";
 import type { AttachmentDraftState } from "../attachments/controller";
 import type { AttachmentPreview } from "../../../shared/attachments";
@@ -197,6 +197,18 @@ export interface ComposerProps {
   composerControlConflict?: string | null;
   /** Runs a control's same-owner toggle action through the host. */
   onActivateComposerControl?: (control: ComposerControlDescriptor) => Promise<boolean> | boolean;
+  /**
+   * The ONE canonical Workflow refinement button. It is not a generic
+   * contribution: Desktop has no arming step, so a single click starts the
+   * typed operation for the current draft. Rendered immediately left of Send,
+   * outside the scrolling generic-control strip.
+   */
+  refineButton?: {
+    available: boolean;
+    disabledReason: string | null;
+    busy: boolean;
+    onActivate: () => Promise<void> | void;
+  } | null;
 }
 
 /** What the composer needs from the completion engine (plan step 7). */
@@ -408,6 +420,7 @@ export function Composer({
   composerControlBusy = false,
   composerControlConflict = null,
   onActivateComposerControl,
+  refineButton,
 }: ComposerProps) {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -1138,6 +1151,21 @@ export function Composer({
             onMeasure={onModeMeasure}
             {...(onRunContributionMode ? { onRunAction: onRunContributionMode } : {})}
           />
+          {refineButton ? (
+            <Button
+              size="icon-md"
+              variant="ghost"
+              data-testid="composer-refine"
+              aria-label="Refine prompt"
+              title={refineButton.disabledReason ?? "Refine prompt"}
+              className="absolute bottom-1 right-1 z-10 shrink-0"
+              disabled={refineButton.busy || refineButton.disabledReason !== null}
+              onPointerDown={(event) => event.preventDefault()}
+              onClick={() => void refineButton.onActivate()}
+            >
+              <Sparkles className="size-4" aria-hidden />
+            </Button>
+          ) : null}
         </div>
 
         <div className="flex flex-col self-stretch gap-1">

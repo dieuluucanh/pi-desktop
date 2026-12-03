@@ -870,7 +870,7 @@ This row adds the independent Desktop reader, not renderer integration.
   ```
 
   Workflow registers `/prompt` (input) and `/prompt-refine-companion` (bootstrap)
-  and `/prompt-refine` (toggle) against this contract; the host learns none of
+  against this contract; the host learns none of
   those names from its code — they come from the publisher's metadata.
 
 ### Related-session identity pass-through (2026-11-22)

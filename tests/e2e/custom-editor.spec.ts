@@ -48,7 +48,7 @@ test("keeps the native composer when an extension installs a custom editor", asy
     .first()
     .click();
 
-  const composer = app.window.getByLabel("Prompt");
+  const composer = app.window.getByLabel("Prompt", { exact: true });
   await expect(composer).toBeVisible({ timeout: 30_000 });
   // The extension loaded and ran session_start…
   await expect(app.window.getByTestId("extension-status-editor-probe")).toHaveText("on", {

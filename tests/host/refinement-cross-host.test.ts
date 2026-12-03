@@ -757,7 +757,7 @@ describe("new host: the real artifact publishes the generic composer control", (
       expect(negotiateComposerTransform(booted.hellos[0]?.composerTransform).ok).toBe(true);
       // Exercise the negotiated publisher through its real toggle command;
       // the disabled state is the user-visible unchecked control.
-      await booted.run("prompt-refine", "off");
+
       const composer = latestComposer(booted);
       expect(composer).toBeTruthy();
       if (!composer) return;
@@ -774,7 +774,7 @@ describe("new host: the real artifact publishes the generic composer control", (
       expect(transformAction?.command).toEqual({ name: "prompt" });
       const names = [...booted.pi.commands.keys()];
       expect(names).toContain("prompt");
-      expect(names).toContain("prompt-refine");
+
       expect(names).toContain("prompt-refine-companion");
       // Toggling / publishing performs no provider work.
       expect(booted.sessions).toHaveLength(0);
@@ -789,7 +789,6 @@ describe("new host: the real artifact publishes the generic composer control", (
     const scenario = FIXTURE.cases.inspectAskCandidate;
     const booted = await boot({ newHost: true, script: async () => {} });
     try {
-      await booted.run("prompt-refine", "on");
       const composer = latestComposer(booted);
       expect(composer).toBeTruthy();
       if (!composer) return;
@@ -829,7 +828,7 @@ describe("new host: the real artifact publishes the generic composer control", (
         startRequest({
           ownerId: composer.envelope.owner.id,
           controlId: composer.control.id,
-          actionId: composer.control.actionRef,
+          actionId: composer.control.actionRef!,
           transformActionId: composer.control.transformActionRef,
           revision: composer.envelope.revision,
           draft: scenario.draftText,
@@ -1298,10 +1297,10 @@ describe("old/new host-extension combinations", () => {
       expect(booted.hellos).toHaveLength(1);
       expect(booted.hellos[0]?.composerTransform).toBeUndefined();
       expect(negotiateComposerTransform(booted.hellos[0]?.composerTransform).ok).toBe(false);
-      await booted.run("prompt-refine", "on");
+
       expect(latestComposer(booted)).toBeUndefined();
       expect(booted.pi.commands.has("prompt")).toBe(true);
-      expect(booted.pi.commands.has("prompt-refine")).toBe(true);
+
       // No native control was implied and no model work happened.
       expect(booted.sessions).toHaveLength(0);
       expect(booted.ui.editorTexts).toHaveLength(0);
@@ -1313,7 +1312,6 @@ describe("old/new host-extension combinations", () => {
   it("a name collision across extension sources is refused before any claim", async () => {
     const booted = await boot({ newHost: true, script: async () => {} });
     try {
-      await booted.run("prompt-refine", "on");
       const composer = latestComposer(booted);
       expect(composer).toBeTruthy();
       if (!composer) return;
@@ -1357,7 +1355,7 @@ describe("old/new host-extension combinations", () => {
         startRequest({
           ownerId: composer.envelope.owner.id,
           controlId: composer.control.id,
-          actionId: composer.control.actionRef,
+          actionId: composer.control.actionRef!,
           transformActionId: composer.control.transformActionRef,
           revision: composer.envelope.revision,
           draft: FIXTURE.cases.inspectAskCandidate.draftText,
@@ -1376,7 +1374,6 @@ describe("old/new host-extension combinations", () => {
   it("two unrelated publishers resolve independently on one bus", async () => {
     const booted = await boot({ newHost: true, script: async () => {} });
     try {
-      await booted.run("prompt-refine", "on");
       const artifact = latestComposer(booted);
       expect(artifact).toBeTruthy();
       if (!artifact) return;
@@ -1426,7 +1423,7 @@ describe("old/new host-extension combinations", () => {
         startRequest({
           ownerId: artifact.envelope.owner.id,
           controlId: artifact.control.id,
-          actionId: artifact.control.actionRef,
+          actionId: artifact.control.actionRef!,
           transformActionId: artifact.control.transformActionRef,
           revision: artifact.envelope.revision,
           draft: "a different draft",

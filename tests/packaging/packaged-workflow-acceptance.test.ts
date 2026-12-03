@@ -208,6 +208,7 @@ describe("registration counting", () => {
   it("names the refinement and parity surfaces the package must advertise", () => {
     expect(REQUIRED_REFINEMENT_COMMANDS).toContain("prompt");
     expect(REQUIRED_REFINEMENT_COMMANDS).toContain("prompt-refine-companion");
+    expect(REQUIRED_REFINEMENT_COMMANDS).not.toContain("prompt-refine");
     expect(REQUIRED_PARITY_COMMANDS).toContain("workflow-cycle");
     expect(REQUIRED_PARITY_COMMANDS).toContain("review");
     expect(REQUIRED_PARITY_COMMANDS).toContain("orchestrator");

@@ -2,7 +2,7 @@
   "$comment": "Pinned @dieulc/workflow bundle. Regenerate with `npm run workflow:lock -- --tarball <file.tgz>`. `npm run workflow:stage` verifies every byte against this file before staging; `npm run workflow:verify` re-checks the staged copy.",
   "schema": 1,
   "package": "@dieulc/workflow",
-  "version": "0.17.7-dev.0",
+  "version": "0.17.10-dev.0",
   "entry": "index.ts",
   "license": "MIT",
   "hostPeers": [
@@ -14,9 +14,9 @@
   ],
   "source": {
     "kind": "tarball",
-    "tarball": "dieulc-workflow-0.17.7-dev.0.tgz",
-    "path": "resources/workflow/dieulc-workflow-0.17.7-dev.0.tgz",
-    "integrity": "sha512-n24br4nQ+z4DuwBhgONZLu8gFJfUKMQNidGQDhMMYSnK5yr5ZqEkqQVPUmgKmQzLoJoAgYy9/W01l41URxe8dg=="
+    "tarball": "dieulc-workflow-0.17.10-dev.0.tgz",
+    "path": "resources/workflow/dieulc-workflow-0.17.10-dev.0.tgz",
+    "integrity": "sha512-T+eF4shN+cZ1VZFZpwCvq/R2zaoXQekUcVzs2ZA3Zt21UqaGtO1iYN7jYUWKTufHG+u30s+SPPmt4Nro/0vniA=="
   },
   "files": [
     {
@@ -25,7 +25,11 @@
     },
     {
       "path": "README.md",
-      "sha256": "a6ae6a6b74e4d842f899c7b01cb2a909536aa510153bbb941df3748a31fe82cf"
+      "sha256": "7536ee2b993b531ab2df24af804d1ae413c845f4278416a94bd57b9038db415f"
+    },
+    {
+      "path": "build-composition.ts",
+      "sha256": "a3db6743c729cd54f24b2223ffce8f1cabda04e77b85ed7418d07bc1f9ca7cb4"
     },
     {
       "path": "checkpoint.ts",
@@ -33,7 +37,7 @@
     },
     {
       "path": "child-stats.ts",
-      "sha256": "e8d74d1c9cb208a521b07c6e4e468f590cf0f122caa1586980aa8b0ef3566077"
+      "sha256": "204eb6c7ef69aa759cbe11d92269152bd9edd0add8f9f77e782eea20bba7243c"
     },
     {
       "path": "clarification-presenter.ts",
@@ -49,15 +53,19 @@
     },
     {
       "path": "composer-transform-adapter.ts",
-      "sha256": "64e0582edfbd1d7e630c0cb12b72202403e14cca7b7321b0e045451922cfe2bf"
+      "sha256": "3436f295ffe04d592f2ea88ad14a3a0ff37353c1a3fd3e3d2d39cc3318a162aa"
     },
     {
       "path": "composer-transform.ts",
-      "sha256": "60c072e46fc9dc782fe6e70bdcc9da833973e20f945d1032783de132346048e0"
+      "sha256": "4f22f1a33cb538cf81e3bb20d3bf46cca20804a13f413304c1cd130ff98b6a47"
     },
     {
       "path": "default-mode-model.ts",
       "sha256": "b19f2c9bf3e91b9759b769601973da7820716d19b3a639109c52890ef099fb02"
+    },
+    {
+      "path": "direct-build-continuation.ts",
+      "sha256": "d1ba661220ffdb84c868efaa6330d5dfe0f35292384280602fafc06a0954f3b0"
     },
     {
       "path": "edit-policy.ts",
@@ -69,7 +77,7 @@
     },
     {
       "path": "git-bounded.ts",
-      "sha256": "c95107f8c2d1507320a54216c3de104cce4f5722c43c28187a8161410b09674b"
+      "sha256": "373418d1ee4c50f521fae4be66078de993fae01c06c515ca4edf65ea6251b533"
     },
     {
       "path": "handoff-config.ts",
@@ -89,7 +97,7 @@
     },
     {
       "path": "host-contributions-publisher.ts",
-      "sha256": "bc8b97f7376aa9bbc505335852d94599a52cddca4eff587c766dbdcd78479c4e"
+      "sha256": "263475276860bd1609aebe7b7b421cc650ba8a1cb2f252e9e62aff914fe2ce1d"
     },
     {
       "path": "host-contributions.ts",
@@ -97,11 +105,11 @@
     },
     {
       "path": "in-process-child.ts",
-      "sha256": "1e6c91951b4da5db0210ebc6a5dd8bae45a4e382d806be9c38be181eaf50dcd7"
+      "sha256": "e5fce058dc11b3363de2453a9c24aadbf4fd9e586f2d0313cf8448e225097da7"
     },
     {
       "path": "index.ts",
-      "sha256": "d7760f3e7cce3b7552afaca4d4b7bec6db835f1faf23a73f5eb3de07d6bd0900"
+      "sha256": "a4a87a8cf65ced091880ef0b3ce65a2e6a013a2c7c74a8f751b0b584e5aaab6a"
     },
     {
       "path": "inspection-policy.ts",
@@ -120,20 +128,28 @@
       "sha256": "86368bca8207644b8f1421272e7975d518aefc91e5328ae6c44a8b9a559146bb"
     },
     {
+      "path": "orchestrator-accept.ts",
+      "sha256": "e52919e859f50da9ec9326ff91ddb64ece3d60a1157fe493d90928df4b13e91d"
+    },
+    {
       "path": "orchestrator-activity.ts",
-      "sha256": "d2bb1cdbac4287f7225f3275acb424bb9a56baae37e3b18357f6d05b205c3eb4"
+      "sha256": "6b41d0a92a2b82fb883274a3ba55a2d05d524f5939dfcb6ed3384b2b0f3d4f87"
+    },
+    {
+      "path": "orchestrator-admission.ts",
+      "sha256": "7b20166676a4b3b98b452ad9844c9ebf4ac44d54ef34cfd190c91b2d8de4aaea"
     },
     {
       "path": "orchestrator-child-contract.ts",
-      "sha256": "e744615919afb57a155ab82d7de5d4254efd433cb6b4f6e56024c7a107c3832e"
+      "sha256": "75c19389ddd4739d5c21d1fe464950c3b09e423da86e2da1914f51efe44b4f47"
     },
     {
       "path": "orchestrator-child-controller.ts",
-      "sha256": "fcbc2535204d76a97e3699455c16ee7126c4506572dc0526b6aa886ffa576b04"
+      "sha256": "a2b13362c55af195608e570ea084d5b9d28da0fe01eabba9b11d1f38ad0112db"
     },
     {
       "path": "orchestrator-child-session.ts",
-      "sha256": "389c1ce724fd2ed25b26ade480a3b3d8029b488b6e0d795a62e4c5a72ecb4792"
+      "sha256": "6282dac09fb9764933aa81c95b620fd83982c4389522344ef4d0440462295a8d"
     },
     {
       "path": "orchestrator-child-teardown.ts",
@@ -145,19 +161,31 @@
     },
     {
       "path": "orchestrator-child-view.ts",
-      "sha256": "ff263e9ae8348287e27c92f76b368f0bbcefef245056d636e761dae9fde1b82a"
+      "sha256": "779f067c7c39a03dd0692a3a9da9cab2405aecb586fc442449ddee09365cf962"
+    },
+    {
+      "path": "orchestrator-command-match.ts",
+      "sha256": "1cff4bef3fc46e93f16bd2d76c58d83cb4adebfc915d3b63314589fe91763808"
     },
     {
       "path": "orchestrator-command.ts",
-      "sha256": "3818dca847f82296ce5f021d56f6dec6507778afbed7f952462856adff2d2bb7"
+      "sha256": "990965e71a9108c0c9a38d54175ea84d520244e07374cffb495fc17de6228b06"
     },
     {
       "path": "orchestrator-config.ts",
-      "sha256": "3920ae20a2763dba7b4e5a662d54106f0870d2f1d4d194428167d9c3b2f13c06"
+      "sha256": "825db70b9e34bdff5f1aa9cd099391d66f83316954d1b5785dd6d95c197f8e3d"
+    },
+    {
+      "path": "orchestrator-continuity.ts",
+      "sha256": "c708711ae6907036cf9d14e833853f58e1ac20cfffd9118bf4138351ec31e20f"
+    },
+    {
+      "path": "orchestrator-evidence.ts",
+      "sha256": "6ad02e98d7db242183278727a5cb5dd7232a120b3a67b882587d67f723aa9e60"
     },
     {
       "path": "orchestrator-mission.ts",
-      "sha256": "a198651f160583958b3f5e54c8d5608e5238c77dcbd88cb5c1a10a55a59fcb70"
+      "sha256": "affb7e69aca42b1263cede1e04617d5c9cbad2c7e5f3ee7c97fb1d61fc1f5ed8"
     },
     {
       "path": "orchestrator-model-plan.ts",
@@ -165,27 +193,35 @@
     },
     {
       "path": "orchestrator-operator.ts",
-      "sha256": "44dac2a529683250cb8b8b2c4eb66f836411fc1e85eb1c33573df4ac676ce007"
+      "sha256": "cb1b4667a5529828d4a99ed53a323af3476d660bb03c78d3d1d590e56aba274e"
     },
     {
       "path": "orchestrator-report.ts",
-      "sha256": "225a9a58cc71c9bded9ff346e54b47374dde624c5788e9f445a4b1fee37bfa73"
+      "sha256": "18dd1cd7fd05d23a5c70b8c82f4b19a9929c12a88a6fca6806dae0026c6005cf"
     },
     {
       "path": "orchestrator-run.ts",
-      "sha256": "eb35a2e6b931d407f97de7617c9c1185fbe709eef7cb6d8f99d4e2adf72ecd20"
+      "sha256": "d2b342338a6b83c941a246e7df054614b4aa1917606ba2363d2133bf68489686"
     },
     {
       "path": "orchestrator-stats-clock.ts",
       "sha256": "eb0fb7554bc2e3c56d03d5f33b46c18a7055f919999a1bc39c5b3695ddbbb460"
     },
     {
+      "path": "orchestrator-status.ts",
+      "sha256": "4fa82bbf8ec8d649bb64a4aba7d66ad131dac4fabee5ad18eac29c516c6d02c7"
+    },
+    {
+      "path": "orchestrator-todo-guard.ts",
+      "sha256": "458459c9554c9dce33d27c16a675cce662167cf07e9a56e3f7522b0d97841a0e"
+    },
+    {
       "path": "orchestrator-tool-runtime.ts",
-      "sha256": "e88310ab1bf7c37c50819d8010ef153e8f3543dbc4a8db7ec9c5b9be58bf26ca"
+      "sha256": "095c3932a41c739e4dfffcaf64972c71b921c4983816c0cc8708b2c6510025da"
     },
     {
       "path": "orchestrator-tools.ts",
-      "sha256": "93e391bd0aa193b4e9632301f0c45736b6f5601f4c620ed4d93095d7163f6a97"
+      "sha256": "ce3dde5a3b4accb1109b0e7b37210d9c7363b2c5a788beb03cd1a831500795f0"
     },
     {
       "path": "orchestrator-workspace-set.ts",
@@ -197,15 +233,15 @@
     },
     {
       "path": "package.json",
-      "sha256": "f8ed4794591d234c2766954fb71a37ddaa05814656232ea070d9ea4f317eabdd"
+      "sha256": "fe925c3fe6a60a22f0f22a43bf5abfbe14d6dcd36ed40ef5be3e10f70b640819"
     },
     {
       "path": "parent-exclusion.ts",
-      "sha256": "d28cb36085eda5ba3bca370aa92310c4eb120fa3c4949e0479c64fb33d3516a4"
+      "sha256": "455e2e83b785fd433f82e867856036834d1ffc31d2d42cb295452ea94085a68b"
     },
     {
       "path": "permissions.ts",
-      "sha256": "594a641c8dac8e90819cc3b532b8d659ef365917fca43e51322d5969acbbc3d7"
+      "sha256": "0e98305df73227e6e99228edeea6d904b74fcdaaf85d01f46796776bafd3d89b"
     },
     {
       "path": "picker.ts",
@@ -221,7 +257,7 @@
     },
     {
       "path": "policy-runtime.ts",
-      "sha256": "8919923a3561639e3fc07e7fd2de075f16dc3c0535621b17fa27c19c44a78d59"
+      "sha256": "c9a1b7d28da403ae274e39d97fd62bac1a882ab0e942cc0b7d6672987e51fbdd"
     },
     {
       "path": "ports.ts",
@@ -233,7 +269,7 @@
     },
     {
       "path": "prompt-refinement-command.ts",
-      "sha256": "187b497b31eb5b16636ff80527776704ae6d03560d5f4b3396b23b8bb0ed0e70"
+      "sha256": "3f5519b461cfc937578c0626c3396f40ee3d252305ef97f413b01158e1c38d8e"
     },
     {
       "path": "prompt-refinement-config.ts",
@@ -309,7 +345,7 @@
     },
     {
       "path": "review-policy.ts",
-      "sha256": "6ca644ebab62050b2a017a76435c97ffacbe88ecbdc7ea9b08b5653be2f54c16"
+      "sha256": "5bdac180fb20176c346244d1c2c15d0975b93cd69cfc01daeb17b5d4774be5b5"
     },
     {
       "path": "review-providers.ts",
@@ -401,7 +437,7 @@
     },
     {
       "path": "workflow-contributions.ts",
-      "sha256": "05431495bb9595bf8dd5afa6a1528547dad16c4db360797d74233721a03bebd6"
+      "sha256": "c989c55f5a41337138b440b5937f5a181ce5971907e5a262d46471c5a0b9b62c"
     },
     {
       "path": "workflow-mode.ts",
@@ -409,7 +445,7 @@
     },
     {
       "path": "workflow-status.ts",
-      "sha256": "f74513048892929ea487b7fd702ef4348da348d0b505b322e75c5b44db0a89b9"
+      "sha256": "23e0add6508d7e44915fffd26f84c3d1735cf5c5ec24d59d334a2aeb6717fe6b"
     },
     {
       "path": "workspace-node.ts",

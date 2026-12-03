@@ -144,7 +144,7 @@ export function planComposerCommandTransform(
     };
   }
 
-  if (operation.isRunning || operation.isAwaitingInput || operation.hasCandidate) {
+  if (operation.isRunning || operation.isAwaitingInput) {
     return {
       kind: "refuse",
       reason: "active-operation",

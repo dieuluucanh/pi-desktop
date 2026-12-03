@@ -81,7 +81,6 @@ export const REQUIRED_REFINEMENT_COMMANDS = Object.freeze([
   "prompt",
   "prompt-model",
   "prompt-refine-companion",
-  "prompt-refine",
 ]);
 
 /** A representative slice of the full-parity surface (verification matrix). */

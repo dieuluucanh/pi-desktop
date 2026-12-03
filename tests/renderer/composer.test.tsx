@@ -1674,3 +1674,72 @@ describe("workspace drops", () => {
     expect(onMentionHandled).toHaveBeenCalledWith(4);
   });
 });
+
+describe("the composer Refine button", () => {
+  it("is one icon-only button immediately before Send, outside the generic strip", async () => {
+    const user = userEvent.setup();
+    const onActivate = vi.fn();
+    renderComposer({
+      draft: "make this clearer",
+      refineButton: {
+        available: true,
+        disabledReason: null,
+        busy: false,
+        onActivate,
+      },
+      composerControls: [
+        {
+          ownerId: "other.ext",
+          id: "other-toggle",
+          label: "Other control",
+          tone: "neutral",
+          checked: false,
+          enabled: true,
+          behavior: "one-shot-return",
+          actionRef: "other-toggle-action",
+          transformActionRef: "other-transform-action",
+          descriptorGeneration: { ownerId: "other.ext", epoch: 0, revision: 1 },
+        },
+      ],
+      onActivateComposerControl: () => true,
+    });
+
+    const refine = screen.getByTestId("composer-refine");
+    // Icon-only: the accessible name and hover text carry the meaning.
+    expect(refine).toHaveAccessibleName("Refine prompt");
+    expect(refine).toHaveAttribute("title", "Refine prompt");
+    expect(refine).not.toHaveAttribute("aria-pressed");
+    // Exactly one, and not a generic control row entry.
+    expect(screen.getAllByTestId("composer-refine")).toHaveLength(1);
+    expect(
+      within(screen.getByTestId("composer-controls")).queryByTestId("composer-refine"),
+    ).toBeNull();
+    // Inside the prompt box, bottom-right; Send keeps the toolbar edge.
+    expect(refine.closest('[data-testid="composer-input"]')).not.toBeNull();
+    const send = screen.getByRole("button", { name: "Send" });
+    expect(refine).not.toBe(send);
+
+    await user.click(refine);
+    expect(onActivate).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the prompt's caret and selection on a pointer click", () => {
+    renderComposer({
+      draft: "keep my caret",
+      refineButton: { available: true, disabledReason: null, busy: false, onActivate: vi.fn() },
+    });
+
+    const refine = screen.getByTestId("composer-refine");
+    const pointerDown = new MouseEvent("pointerdown", { bubbles: true, cancelable: true });
+    refine.dispatchEvent(pointerDown);
+    expect(pointerDown.defaultPrevented).toBe(true);
+  });
+
+  it("is disabled with its reason while busy or unavailable", () => {
+    renderComposer({
+      draft: "text",
+      refineButton: { available: true, disabledReason: null, busy: true, onActivate: vi.fn() },
+    });
+    expect(screen.getByTestId("composer-refine")).toBeDisabled();
+  });
+});

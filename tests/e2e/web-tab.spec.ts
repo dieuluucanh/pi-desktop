@@ -105,7 +105,9 @@ async function newSession(target: FakeApp, expectedSessions: number): Promise<st
     .getByRole("button", { name: /new session/i })
     .first()
     .click();
-  await expect(target.window.getByLabel("Prompt")).toBeVisible({ timeout: 30_000 });
+  await expect(target.window.getByLabel("Prompt", { exact: true })).toBeVisible({
+    timeout: 30_000,
+  });
   await expect
     .poll(
       async () => (await listTabs(target)).tabs.filter((tab) => tab.kind === "session").length,

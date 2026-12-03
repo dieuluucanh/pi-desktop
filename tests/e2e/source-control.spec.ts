@@ -96,7 +96,7 @@ test.describe("source control", () => {
       .getByRole("button", { name: /new session/i })
       .first()
       .click();
-    await expect(app.window.getByLabel("Prompt")).toBeVisible({ timeout: 30_000 });
+    await expect(app.window.getByLabel("Prompt", { exact: true })).toBeVisible({ timeout: 30_000 });
 
     // The header no longer carries a Panel button (it used to be gated on the
     // Office bridge, so it came and went); the strip is the entry point.
@@ -168,7 +168,7 @@ test.describe("source control", () => {
       .getByRole("button", { name: /new session/i })
       .first()
       .click();
-    await expect(app.window.getByLabel("Prompt")).toBeVisible({ timeout: 30_000 });
+    await expect(app.window.getByLabel("Prompt", { exact: true })).toBeVisible({ timeout: 30_000 });
     await openRail(app, "source-control");
 
     // The two controls sit inside the commit box: the sparkle generates, the
@@ -207,7 +207,7 @@ test.describe("source control", () => {
       .getByRole("button", { name: /new session/i })
       .first()
       .click();
-    await expect(app.window.getByLabel("Prompt")).toBeVisible({ timeout: 30_000 });
+    await expect(app.window.getByLabel("Prompt", { exact: true })).toBeVisible({ timeout: 30_000 });
     await openRail(app, "source-control");
 
     await expect(app.window.getByTestId("change-row-README.md")).toBeVisible({ timeout: 20_000 });
@@ -286,7 +286,7 @@ test.describe("source control", () => {
       .getByRole("button", { name: /new session/i })
       .first()
       .click();
-    await expect(app.window.getByLabel("Prompt")).toBeVisible({ timeout: 30_000 });
+    await expect(app.window.getByLabel("Prompt", { exact: true })).toBeVisible({ timeout: 30_000 });
     await openRail(app, "source-control");
 
     const row = app.window.getByTestId("change-row-scratch.txt");
@@ -340,7 +340,7 @@ test.describe("source control", () => {
       .getByRole("button", { name: /new session/i })
       .first()
       .click();
-    await expect(app.window.getByLabel("Prompt")).toBeVisible({ timeout: 30_000 });
+    await expect(app.window.getByLabel("Prompt", { exact: true })).toBeVisible({ timeout: 30_000 });
     await openRail(app, "source-control");
 
     // Create the folder *after* the rail has settled, so the poll is what finds
@@ -401,7 +401,7 @@ test.describe("folder checkpoints", () => {
       .getByRole("button", { name: /new session/i })
       .first()
       .click();
-    await expect(app.window.getByLabel("Prompt")).toBeVisible({ timeout: 30_000 });
+    await expect(app.window.getByLabel("Prompt", { exact: true })).toBeVisible({ timeout: 30_000 });
     await openRail(app, "checkpoints");
 
     await app.window.getByTestId("checkpoint-create").click();
@@ -441,7 +441,7 @@ test.describe("folder checkpoints", () => {
       .getByRole("button", { name: /new session/i })
       .first()
       .click();
-    await expect(app.window.getByLabel("Prompt")).toBeVisible({ timeout: 30_000 });
+    await expect(app.window.getByLabel("Prompt", { exact: true })).toBeVisible({ timeout: 30_000 });
     await openRail(app, "checkpoints");
 
     await app.window.getByTestId("checkpoint-create").click();
@@ -472,7 +472,7 @@ test.describe("git missing (R1)", () => {
       .getByRole("button", { name: /new session/i })
       .first()
       .click();
-    await expect(app.window.getByLabel("Prompt")).toBeVisible({ timeout: 30_000 });
+    await expect(app.window.getByLabel("Prompt", { exact: true })).toBeVisible({ timeout: 30_000 });
     await openRail(app, "checkpoints");
 
     // The explicit state, with its instruction — not an empty timeline.

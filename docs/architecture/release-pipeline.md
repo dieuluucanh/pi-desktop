@@ -75,7 +75,7 @@ before their build step and rejects a development pin:
   and must not carry a local repo-relative path.
 
 The repository currently pins a **repository-tracked development tarball**
-(`resources/workflow/dieulc-workflow-0.17.7-dev.0.tgz`, the single `.gitignore`
+(`resources/workflow/dieulc-workflow-0.17.10-dev.0.tgz`, the single `.gitignore`
 exception) so a clean checkout and CI can stage offline. That pin is for
 development and private E2E only: the gate intentionally fails, so no `v*`
 release is permitted until a separate, authorized release-preparation changeset

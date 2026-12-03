@@ -32,6 +32,8 @@ import {
 
 export interface ExtensionDialogDockProps {
   dialog: ExtensionDialogRequest;
+  /** The tab owning this dialog, used to cancel a refinement question. */
+  tabId: string;
   /** The session viewport's height in pixels. */
   maxHeight: number;
   /** Bumped when the session view reclaims the keyboard for this dock. */
@@ -45,11 +47,15 @@ export interface ExtensionDialogDockProps {
 
 export function ExtensionDialogDock({
   dialog,
+  tabId,
   maxHeight,
   focusToken = 0,
   active = true,
 }: ExtensionDialogDockProps) {
   const answer = useAppStore((state) => state.answerExtensionDialog);
+  const cancelComposerQuestion = useAppStore(
+    (state) => state.cancelComposerOperationForQuestionnaire,
+  );
   const effectiveKeys = useAppStore((state) => state.keybindings?.effective ?? null);
   const keybindingsLoaded = useAppStore((state) => state.keybindingsLoaded);
   const loadKeybindings = useAppStore((state) => state.loadKeybindings);
@@ -84,8 +90,12 @@ export function ExtensionDialogDock({
   const cancelOnce = useCallback((): void => {
     if (settledRef.current === dialog.id) return;
     settledRef.current = dialog.id;
+    // A refinement question is a composer-transform awaiting-input operation.
+    // Cancel the whole refinement, not only the dialog, so the operation does
+    // not continue in the background and later produce a result.
+    void cancelComposerQuestion(tabId);
     void answer(dialog, { cancelled: true });
-  }, [answer, dialog]);
+  }, [answer, cancelComposerQuestion, dialog, tabId]);
 
   useEffect(() => {
     if (!active) return;

@@ -136,7 +136,7 @@ export function planComposerSend(input: ComposerSendRouteInput): ComposerSendRou
     };
   }
 
-  if (operation.isRunning || operation.isAwaitingInput || operation.hasCandidate) {
+  if (operation.isRunning || operation.isAwaitingInput) {
     return {
       kind: "refuse",
       reason: "active-operation",
@@ -289,7 +289,7 @@ export function buildComposerTransformStart(
       requestId,
       ownerId: control.ownerId,
       controlId: control.id,
-      actionId: control.actionRef,
+      ...(control.actionRef === undefined ? {} : { actionId: control.actionRef }),
       transformActionId: control.transformActionRef,
       contributionRevision: control.descriptorGeneration.revision,
       binding,

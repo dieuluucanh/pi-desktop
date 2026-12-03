@@ -83,6 +83,10 @@ import {
 } from "./composer-transform";
 import { COMPOSER_CONTROL_KIND as COMPOSER_CONTROL_CONTRIBUTION_KIND } from "../shared/composer-transform";
 import {
+  resolveComposerControlTargets,
+  resolveComposerOperationCommands,
+} from "../shared/composer-transform";
+import {
   WORKFLOW_OWNER_ID,
   WORKFLOW_PUBLIC_COMMAND,
   resolveWorkflowRefinementSource,
@@ -1576,10 +1580,10 @@ export function createSessionCore(deps: SessionCoreDeps): SessionCore {
     rebindCount += 1;
     attach(runtime.session);
     settingsManager = runtime.services?.settingsManager ?? settingsManager;
+    bindContributions();
     const bindStartedAt = clock();
     await deps.bindSession?.(runtime.session, runtime);
     if (activeOpen) activeOpen.bindMs = clock() - bindStartedAt;
-    bindContributions();
     bindRelatedSessions();
     scopeFingerprint = null;
     const reconcileStartedAt = clock();
@@ -1587,6 +1591,7 @@ export function createSessionCore(deps: SessionCoreDeps): SessionCore {
     if (activeOpen) activeOpen.reconcileMs = clock() - reconcileStartedAt;
     deps.emit("session_replaced", snapshot(), runtime.session.sessionId ?? undefined);
     emitState();
+    contributionHost.republish();
   };
 
   /**
@@ -1666,22 +1671,106 @@ export function createSessionCore(deps: SessionCoreDeps): SessionCore {
    */
   const workflowRefinementProvenance = (): WorkflowRefinementProvenance => {
     const registrations = session?.extensionRunner?.getRegisteredCommands?.() ?? [];
-    const registration = registrations
-      .map((entry) => asRecord(entry))
-      .find((entry) => entry.name === WORKFLOW_PUBLIC_COMMAND);
+    /** One live registration, normalized without ever inventing a source. */
+    const known = registrations.map((entry) => {
+      const record = asRecord(entry);
+      const name = typeof record.name === "string" ? record.name : "";
+      const raw = asRecord(record.sourceInfo);
+      return {
+        name,
+        invocation:
+          typeof record.invocationName === "string" && record.invocationName.length > 0
+            ? record.invocationName
+            : name,
+        rawSourceInfo: typeof record.sourceInfo === "object" ? record.sourceInfo : undefined,
+        path: typeof raw.path === "string" ? raw.path : null,
+        source: typeof raw.source === "string" ? raw.source : null,
+        scope: typeof raw.scope === "string" ? raw.scope : null,
+      };
+    });
+    // The typed entrance is the INVOCATION the renderer resolves. Two
+    // registrations claiming the same invocation is ambiguous, never guessed.
+    const typed = known.filter((entry) => entry.invocation === WORKFLOW_PUBLIC_COMMAND);
+    const publicEntry = typed.length === 1 ? typed[0] : undefined;
     const bound = resolveWorkflowRefinementSource({
-      sourceInfo: registration?.sourceInfo,
+      sourceInfo: publicEntry?.rawSourceInfo,
       stagedEntryPath: deps.workflowBuiltin?.entryPath ?? null,
     });
     const block = composerTransform?.sessionBlock();
+    const ownerEntry = contributionHost.entry(WORKFLOW_OWNER_ID);
+    const control = ownerEntry?.contributions.find(
+      (contribution) => contribution.kind === COMPOSER_CONTROL_CONTRIBUTION_KIND,
+    );
+
+    // A routing verdict only: `composer.transform` re-resolves every fact.
+    let compatible = false;
+    let incompatibleReason: string | null = null;
+    if (!publicEntry) {
+      incompatibleReason = "the Workflow /prompt command is not registered";
+    } else if (!ownerEntry) {
+      incompatibleReason = "the Workflow publisher has not published any contributions yet";
+    } else if (!control || control.kind !== COMPOSER_CONTROL_CONTRIBUTION_KIND) {
+      incompatibleReason = "the Workflow publisher has no composer control";
+    } else if (!block) {
+      incompatibleReason = "this host did not negotiate a composer binding";
+    } else {
+      const actions = ownerEntry.contributions.flatMap((contribution) =>
+        contribution.kind === "action"
+          ? [
+              {
+                ownerId: WORKFLOW_OWNER_ID,
+                id: contribution.id,
+                kind: contribution.kind,
+                label: contribution.label,
+                command: contribution.command,
+              },
+            ]
+          : [],
+      );
+      const targets = resolveComposerControlTargets(WORKFLOW_OWNER_ID, control, actions);
+      if (!targets.ok) {
+        incompatibleReason = targets.error.message;
+      } else {
+        const commands = resolveComposerOperationCommands(
+          targets.value.operation,
+          known.map((entry) => ({
+            name: entry.name,
+            sourceInfo: {
+              ...(entry.path === null ? {} : { path: entry.path }),
+              ...(entry.source === null ? {} : { source: entry.source }),
+              ...(entry.scope === null ? {} : { scope: entry.scope }),
+            },
+          })),
+        );
+        if (!commands.ok) {
+          incompatibleReason = commands.error.message;
+        } else if (commands.value.publicCommand.name !== publicEntry.name) {
+          incompatibleReason = "the typed /prompt command is not the advertised transform";
+        } else if (
+          commands.value.publicCommand.sourceInfo?.path !== publicEntry.path ||
+          commands.value.publicCommand.sourceInfo?.source !== publicEntry.source
+        ) {
+          incompatibleReason = "the typed /prompt command comes from another extension";
+        } else {
+          compatible = true;
+        }
+      }
+    }
+
     return {
       ownerId: WORKFLOW_OWNER_ID,
-      command: registration ? WORKFLOW_PUBLIC_COMMAND : null,
+      command: publicEntry ? WORKFLOW_PUBLIC_COMMAND : null,
       builtin: bound.builtin,
-      source: registration ? (bound.builtin ? "builtin" : "installed") : "absent",
+      source: publicEntry ? (bound.builtin ? "builtin" : "installed") : "absent",
       version: bound.builtin ? (deps.workflowBuiltin?.version ?? null) : null,
       identity: bound.identity,
       ready: block !== undefined,
+      publicInvocation: publicEntry?.invocation ?? null,
+      publicSource: publicEntry
+        ? { path: publicEntry.path, source: publicEntry.source, scope: publicEntry.scope }
+        : null,
+      compatible,
+      incompatibleReason,
     };
   };
 
@@ -1787,9 +1876,9 @@ export function createSessionCore(deps: SessionCoreDeps): SessionCore {
       created.session.setThinkingLevel?.(options.thinking, { persist: false });
     }
     const bindStartedAt = clock();
+    bindContributions();
     await deps.bindSession?.(created.session, created.runtime);
     if (activeOpen) activeOpen.bindMs = clock() - bindStartedAt;
-    bindContributions();
     bindRelatedSessions();
     scopeFingerprint = null;
     const reconcileStartedAt = clock();
@@ -1813,6 +1902,7 @@ export function createSessionCore(deps: SessionCoreDeps): SessionCore {
       created.session.sessionId ?? undefined,
     );
     emitState();
+    contributionHost.republish();
     return snapshot();
   };
 

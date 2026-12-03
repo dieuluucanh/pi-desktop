@@ -631,12 +631,22 @@ export function createComposerTransformHost(
         },
       };
     }
-    if (targets.value.toggle.id !== request.actionId) {
+    if (targets.value.toggle) {
+      if (targets.value.toggle.id !== request.actionId) {
+        return {
+          ok: false,
+          error: {
+            code: "invalid-reference",
+            message: "actionId does not name the declared toggle action",
+          },
+        };
+      }
+    } else if (request.actionId !== undefined) {
       return {
         ok: false,
         error: {
           code: "invalid-reference",
-          message: "actionId does not name the declared toggle action",
+          message: "a toggle-less control must not send an actionId",
         },
       };
     }
