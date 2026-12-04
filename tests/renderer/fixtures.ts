@@ -24,6 +24,8 @@ import {
   type GitCommitContext,
   type GitCommitEntry,
   type GitDiff,
+  type GitLogResult,
+  type GitLogTracking,
   type GitSnapshot,
 } from "../../src/shared/git";
 import {
@@ -157,6 +159,10 @@ export interface BridgeOptions {
   gitRefresh?: GitSnapshot | (() => GitSnapshot);
   gitDiff?: GitDiff;
   gitLog?: GitCommitEntry[];
+  /** A full log result, for changed/error/restart tests. */
+  gitLogResult?: GitLogResult;
+  /** Tracking facts the page reports; defaults derive from the snapshot. */
+  gitLogTracking?: GitLogTracking;
   gitAction?: GitActionResult | ((action: GitAction) => Promise<GitActionResult>);
   /** HEAD's commit message the amend box prefills from. */
   headMessage?: string | null;
@@ -262,6 +268,19 @@ export function installBridge(options: BridgeOptions = {}): BridgeHandles {
     truncated: false,
   };
   const gitLogValue: GitCommitEntry[] = options.gitLog ?? [];
+  const gitLogTracking: GitLogTracking = options.gitLogTracking ?? {
+    headSha: null,
+    branchRef: gitSnapshotValue.repo?.branch ? `refs/heads/${gitSnapshotValue.repo.branch}` : null,
+    upstream: gitSnapshotValue.repo?.upstream
+      ? {
+          state: "resolved",
+          refname: gitSnapshotValue.repo.upstream.startsWith("refs/")
+            ? gitSnapshotValue.repo.upstream
+            : `refs/remotes/${gitSnapshotValue.repo.upstream}`,
+          sha: "",
+        }
+      : { state: "none" },
+  };
   const gitActionResult: GitActionResult | ((action: GitAction) => Promise<GitActionResult>) =
     options.gitAction ?? { ok: true };
   const gitHeadMessage: string | null = options.headMessage ?? null;
@@ -591,7 +610,15 @@ export function installBridge(options: BridgeOptions = {}): BridgeHandles {
       },
       log: async (projectPath, request) => {
         gitCalls.push({ kind: "log", projectPath, payload: request });
-        return gitLogValue;
+        return (
+          options.gitLogResult ?? {
+            kind: "page" as const,
+            entries: gitLogValue,
+            hasMore: gitLogValue.length >= 30,
+            revision: "a".repeat(32),
+            tracking: gitLogTracking,
+          }
+        );
       },
       headMessage: async (projectPath) => {
         gitCalls.push({ kind: "head-message", projectPath });

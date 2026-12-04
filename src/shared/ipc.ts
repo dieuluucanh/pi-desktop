@@ -25,10 +25,10 @@ import type {
   GitAction,
   GitActionResult,
   GitCommitContext,
-  GitCommitEntry,
   GitDiff,
   GitDiffRequest,
   GitLogRequest,
+  GitLogResult,
   GitSnapshot,
 } from "./git";
 import type { CheckpointAction, CheckpointActionResult, CheckpointState } from "./checkpoints";
@@ -811,7 +811,7 @@ export interface GitBridge {
   /** One diff side, for the viewer. */
   diff(projectPath: string, request: GitDiffRequest): Promise<GitDiff>;
   /** One page of the commit log. */
-  log(projectPath: string, request?: GitLogRequest): Promise<GitCommitEntry[]>;
+  log(projectPath: string, request?: GitLogRequest): Promise<GitLogResult>;
   /**
    * HEAD's complete commit message, or null when there is no commit yet. Used to
    * prefill the amend box: a subject-only prefill would drop the body.

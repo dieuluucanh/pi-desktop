@@ -372,6 +372,7 @@ import {
   type GitCommitEntry,
   type GitDiff,
   type GitDiffRequest,
+  type GitLogTracking,
   type GitSnapshot,
 } from "../../../shared/git";
 import {
@@ -895,7 +896,7 @@ export interface TrustPrompt {
   status: ProjectTrustStatus;
 }
 
-/** One folder's commit-log page (git-checkpoint plan step 9). */
+/** One folder's commit-log page (commit-graph plan). */
 export interface GitLogPage {
   entries: GitCommitEntry[];
   loading: boolean;
@@ -903,11 +904,23 @@ export interface GitLogPage {
   hasMore: boolean;
   /**
    * The repo state (`historyKey`) this page was read for. A different live key
-   * invalidates the page: the branch tip, the upstream or the divergence moved.
+   * invalidates the page and starts page one again at the same depth.
    */
   key: string | null;
   /** Request sequence, so a superseded read cannot overwrite a newer one. */
   seq: number;
+  /** The server's opaque token for this ref state and log scope. */
+  revision: string | null;
+  /** The last loaded full sha, checked by the reader's one-row overlap. */
+  anchor: string | null;
+  /** HEAD and its configured upstream for the loaded page. */
+  tracking: GitLogTracking | null;
+  /** True when a failed read left the previous rows on screen. */
+  stale: boolean;
+  /** True when an automatic reset discarded older pages. */
+  restarted: boolean;
+  /** A read failure, cleared by a successful page-one read. */
+  error: string | null;
 }
 
 /** The phase of the last network action in one folder. */
@@ -1027,6 +1040,12 @@ const EMPTY_GIT_LOG_PAGE: GitLogPage = {
   hasMore: false,
   key: null,
   seq: 0,
+  revision: null,
+  anchor: null,
+  tracking: null,
+  stale: false,
+  restarted: false,
+  error: null,
 };
 
 /**
@@ -1942,7 +1961,7 @@ export interface AppStateShape {
   /** Loads (or appends to) a folder's commit log. */
   loadGitLog: (
     projectPath: string,
-    options?: { more?: boolean; key?: string | null },
+    options?: { more?: boolean; key?: string | null; auto?: boolean },
   ) => Promise<void>;
   /**
    * HEAD's complete commit message, for the amend box. Resolves null when there
@@ -9151,32 +9170,120 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
     // re-render start a second read for the same state.
     const key = options.key !== undefined ? options.key : page.key;
     const seq = page.seq + 1;
-    set({ gitLog: { ...get().gitLog, [projectPath]: { ...page, loading: true, key, seq } } });
+    set({
+      gitLog: {
+        ...get().gitLog,
+        [projectPath]: { ...page, loading: true, key, seq, error: null },
+      },
+    });
+
+    const read = (request: Parameters<typeof api.log>[1]) => api.log(projectPath, request);
+
     try {
-      const entries = await api.log(projectPath, {
-        limit: GIT_LOG_PAGE_SIZE,
-        ...(more ? { skip: page.entries.length } : {}),
-      });
-      // A newer state (or a newer manual refresh) has already replaced this
-      // request; its response would have the wrong offsets or decorations.
+      let result = await read(
+        more
+          ? {
+              limit: GIT_LOG_PAGE_SIZE,
+              skip: page.entries.length,
+              ...(page.revision === null ? {} : { revision: page.revision }),
+              ...(page.anchor === null ? {} : { anchor: page.anchor }),
+            }
+          : { limit: GIT_LOG_PAGE_SIZE },
+      );
+
+      // A ref moved while the client held the older pages. Re-read page one
+      // once rather than stitching a page from two histories; a second change
+      // is surfaced as a retry instead of looping.
+      let restarted = false;
+      let appended = more;
+      if (result.kind === "changed") {
+        restarted = more && page.entries.length > GIT_LOG_PAGE_SIZE;
+        appended = false;
+        result = await read({ limit: GIT_LOG_PAGE_SIZE });
+        if (result.kind === "changed") {
+          const current = get().gitLog[projectPath];
+          if (!current || current.seq !== seq) return;
+          set({
+            gitLog: {
+              ...get().gitLog,
+              [projectPath]: {
+                ...page,
+                loading: false,
+                key,
+                seq,
+                stale: page.entries.length > 0,
+                restarted,
+                error: "History kept changing while it was read. Refresh to continue.",
+              },
+            },
+          });
+          return;
+        }
+      }
+
       const current = get().gitLog[projectPath];
       if (!current || current.seq !== seq) return;
+
+      if (result.kind === "error") {
+        set({
+          gitLog: {
+            ...get().gitLog,
+            [projectPath]: {
+              ...page,
+              loading: false,
+              key,
+              seq,
+              stale: page.entries.length > 0,
+              error: result.message,
+            },
+          },
+        });
+        return;
+      }
+      if (result.kind !== "page") return;
+
+      const entries = appended ? [...page.entries, ...result.entries] : result.entries;
+      const lostOlderPages =
+        !appended && options.auto === true && page.entries.length > GIT_LOG_PAGE_SIZE;
+      const restartedNotice = appended
+        ? false
+        : options.auto === true
+          ? restarted || lostOlderPages || page.restarted
+          : false;
       set({
         gitLog: {
           ...get().gitLog,
           [projectPath]: {
-            entries: more ? [...page.entries, ...entries] : entries,
+            entries,
             loading: false,
-            hasMore: entries.length >= GIT_LOG_PAGE_SIZE,
+            hasMore: result.hasMore,
             key,
             seq,
+            revision: result.revision,
+            anchor: entries.at(-1)?.sha ?? null,
+            tracking: result.tracking,
+            stale: false,
+            restarted: restartedNotice,
+            error: null,
           },
         },
       });
     } catch (error) {
       const current = get().gitLog[projectPath];
       if (current?.seq === seq) {
-        set({ gitLog: { ...get().gitLog, [projectPath]: { ...page, loading: false, key, seq } } });
+        set({
+          gitLog: {
+            ...get().gitLog,
+            [projectPath]: {
+              ...page,
+              loading: false,
+              key,
+              seq,
+              stale: page.entries.length > 0,
+              error: error instanceof Error ? error.message : String(error),
+            },
+          },
+        });
       }
       get().noteFailure(error);
     }

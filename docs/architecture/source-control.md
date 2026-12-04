@@ -418,20 +418,75 @@ deleting the entry; a branch switch with a dirty tree asks first; and the
 identity form keeps its explicit `.git/config` checkbox. Network verbs were
 already outside the old gate and remain explicit, target-named buttons.
 
-## History freshness
+## History freshness and paging
 
-A log page is keyed to the repo state it was read for:
-`historyKey = branch|head|upstream|ahead|behind`. The History section compares
-that key with `GitLogPage.key` and reloads page one when it differs; `seq`
-increments per request and a response whose `seq` was superseded is dropped, so a
-slow read cannot overwrite a newer state or a manual refresh. The key excludes
-`fetchedAt` and the stash list, so ordinary polls do not refetch the log. The row
-folds a local branch and its matching remote-tracking refs into one chip
+A log page is keyed to the repository's whole ref state, not just HEAD:
+`historyKey = repo.historyRefsKey`, an opaque digest over every name, tip and
+symbolic target under `refs/heads`, `refs/remotes` and `refs/tags`, plus HEAD's
+exact identity and the active branch's configured upstream. `readHistoryRefs`
+(`src/git/history-refs.ts`) produces it during a snapshot; it is `null` when the
+inventory is inconclusive (timeout, failure or a truncated buffer), and History
+renders that as a retry state rather than "no commits". The ref probe uses the
+same 10 s status-read budget and the runner's 16 MiB cap, with compact records.
+The field is optional on `GitRepoInfo`; the sanitizer normalizes an absent or
+invalid key to `null`, and the push signature includes it so a ref-only move
+reaches the renderer. `historyKey()` in `history-view.ts` reads that field.
+
+The History section compares that key with `GitLogPage.key` and reloads page one
+when it differs; `seq` increments per request and a response whose `seq` was
+superseded is dropped, so a slow read cannot overwrite a newer state or a manual
+refresh. The key excludes `fetchedAt` and the stash list, so ordinary polls do
+not refetch the log.
+
+Paging is revision-checked. `readGraphLog` (`src/git/graph-log.ts`) walks every
+non-symbolic local and remote branch tip plus a detached HEAD, deduplicated and
+fed to `git log --stdin` in `--topo-order`. A page carries an opaque `revision`
+(a digest over the ref key, canonical root, work-tree Git directory and optional
+path). A continuation sends `skip`, `revision` and the last loaded `anchor`; the
+reader re-reads refs before and after the log, verifies the anchor row with a
+one-row overlap, and returns `{ kind: "changed" }` rather than mixing two
+histories. A page also returns `hasMore` from a one-row lookahead and the exact
+`tracking` pair (HEAD, branch ref, upstream as `none`/`gone`/`resolved`). A
+verified empty tip set returns a successful empty page without invoking
+`git log`, because empty stdin falls back to HEAD. Timeouts, truncation and
+malformed output are retryable errors, never end-of-history.
+
+On `changed`, the store retries page one once inside the same sequence fence and
+sets `restarted` when older pages were discarded; a second change becomes a
+retryable error. A failed read keeps the last good rows, marks them `stale`, and
+disables continuity. An unknown `historyRefsKey` clears the attempted-key marker
+so the next verified poll reloads automatically, even if the recovered key
+equals the old one.
+
+## History graph and tracking cues
+
+The graph gutter is pure layout (`src/renderer/src/rail/history-graph.ts`): rows
+arrive in Git's order, lanes wait for a target sha, the first parent continues in
+place, extra parents fan out, and lanes only join when the target is the same.
+It reserves four visible lanes plus one overflow rail so resizing or paging does
+not move the commit column; lanes past the budget collapse onto the overflow
+rail as a dotted indicator and are named in the row's accessible text and the
+hover card. Because layout is recomputed from the accumulated rows, appending a
+page reproduces every earlier dot, track and edge exactly; only the boundary
+flags (`continuesBelow`, `parentBelow`) can resolve.
+
+`CommitGraphCell.tsx` renders one 24 px SVG cell with token-based stroke/fill
+classes; it is `aria-hidden` and not focusable, so the row button remains the one
+focus target. The row prioritizes two text labels: `HEAD` on the commit HEAD
+points at and the exact configured upstream on its resolved tip (a gone upstream
+stays in the tracking summary). A local branch + remote fold into one chip by
+label, but chips and tones use the reader's typed `refname`, never a name that
+merely looks like a branch. The hover card lists every typed ref with its kind
+and the ordered parent shas. The tracking summary and the restart notice are
+plain, non-sticky lines between the pinned header and the list, so the rail keeps
+its three blocks, three scrollers and two splitters.
+
+The row folds a local branch and its matching remote-tracking refs into one chip
 (`main`, plus a cloud when `origin/main` or another remote points there); a
-remote-only ref reads as a cloud plus the leaf (`☁ main`). Every raw `%D` name
-(minus symbolic remote-HEAD aliases) is listed in the hover card. `origin/main`
-appears on a commit only when git decorates it there, which is what stops an
-unpushed tip from being labelled as pushed.
+remote-only ref reads as a cloud plus the leaf (`☁ main`). Every raw ref name
+(minus symbolic remote aliases) is listed in the hover card. `origin/main`
+appears on a commit only when the typed remote ref is decorated there, which is
+what stops an unpushed tip from being labelled as pushed.
 
 ## Scope: folder, session, app
 

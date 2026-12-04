@@ -106,10 +106,10 @@ import type {
   GitAction,
   GitActionResult,
   GitCommitContext,
-  GitCommitEntry,
   GitDiff,
   GitDiffRequest,
   GitLogRequest,
+  GitLogResult,
   GitSnapshot,
 } from "../shared/git";
 import type {
@@ -337,7 +337,7 @@ const git: GitBridge = {
   diff: (projectPath: string, request: GitDiffRequest) =>
     ipcRenderer.invoke(IPC.gitDiff, projectPath, request) as Promise<GitDiff>,
   log: (projectPath: string, request?: GitLogRequest) =>
-    ipcRenderer.invoke(IPC.gitLog, projectPath, request) as Promise<GitCommitEntry[]>,
+    ipcRenderer.invoke(IPC.gitLog, projectPath, request) as Promise<GitLogResult>,
   headMessage: (projectPath: string) =>
     ipcRenderer.invoke(IPC.gitHeadMessage, projectPath) as Promise<string | null>,
   branches: (projectPath: string) =>

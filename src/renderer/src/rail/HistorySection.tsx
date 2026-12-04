@@ -1,16 +1,18 @@
 /**
- * The History section (git-checkpoint plan step 15).
+ * The History section (commit-graph plan step 3).
  *
- * One page of commits (30, the same window main defaults to), a *Load more*
- * cursor, and a click that opens the commit's diff in the shared viewer. Each
- * row is one line — subject and refs — while the hover card carries the author,
- * time, full sha and the whole message.
+ * One revision-checked page of the graph history (30 rows), a *Load more* cursor
+ * that appends only a matching revision, and a click that opens the commit's
+ * diff in the shared viewer. A ref change while older pages are loaded restarts
+ * at page one and says so; an inconclusive ref read is its own retry state,
+ * never "no commits".
  */
 
-import { useEffect, useState } from "react";
-import { gitUnavailableMessage } from "../../../shared/git";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { gitUnavailableMessage, type GitLogTracking } from "../../../shared/git";
 import { useAppStore } from "../state/app-store";
 import { CommitRow } from "./CommitRow";
+import { graphRows } from "./history-graph";
 import { historyKey } from "./history-view";
 import { readFailureCopy } from "./changes-view";
 import { RailBlockHeader } from "./RailBlockHeader";
@@ -21,6 +23,25 @@ export interface HistorySectionProps {
 
 /** How many commits the section loads per page (matches main's default). */
 export const HISTORY_PAGE_SIZE = 30;
+
+/** `refs/remotes/origin/main` → `origin/main`. */
+function shortRef(refname: string): string {
+  return refname.replace(/^refs\/(?:heads|remotes|tags)\//, "");
+}
+
+/** The tracking pair shown under the header, from exact ref identities. */
+function trackingSummary(tracking: GitLogTracking): string {
+  const branch = tracking.branchRef
+    ? shortRef(tracking.branchRef)
+    : tracking.headSha
+      ? `detached at ${tracking.headSha.slice(0, 7)}`
+      : "no commits";
+  if (tracking.upstream.state === "none") return `${branch} · no upstream`;
+  if (tracking.upstream.state === "gone") {
+    return `${branch} → ${shortRef(tracking.upstream.refname)} (gone)`;
+  }
+  return `${branch} → ${shortRef(tracking.upstream.refname)}`;
+}
 
 export function HistorySection({ projectPath }: HistorySectionProps) {
   const snapshot = useAppStore((state) => state.git[projectPath]);
@@ -34,36 +55,55 @@ export function HistorySection({ projectPath }: HistorySectionProps) {
   // relative times should not jitter on every unrelated re-render. It sits above
   // the early returns so the hook order never changes.
   const [now] = useState(() => Date.now());
+  // The watcher key whose page-one read this mount already asked for. It is a
+  // ref (not state) so recording it does not schedule a second render; it is
+  // written when the request starts and survives the one-shot restart and a
+  // terminal failure, so the effect cannot relaunch it in a loop. Seeding it
+  // from the stored page keeps a remount from re-reading a page it already has.
+  const attemptedKey = useRef<string | null>(page?.key ?? null);
 
-  // The section only mounts while it is expanded, so mounting is the signal to
-  // load the first page. The page is keyed to the repo state it was read for:
-  // a new commit, fetch, push or branch switch changes the key and the list
-  // reloads itself, including after the section was unmounted.
   const repo = snapshot?.repo;
   const key = historyKey(repo);
-  const loadedKey = page?.key ?? null;
-  useEffect(() => {
-    if (snapshot?.available !== true || key === null || loadedKey === key) return;
-    void loadGitLog(projectPath, { key });
-  }, [snapshot?.available, key, loadedKey, projectPath, loadGitLog]);
-
   const available = snapshot?.available === true;
-  const entries = page?.entries ?? [];
-  // A read failure is retriable even though the snapshot is unavailable: the
-  // repository exists, so the header must keep a way to ask git again. Asking
-  // for the log again would read the same (still unavailable) snapshot and
-  // leave a null key; refresh the Git status first, then the recovery effect
-  // above loads the log with the recovered repository's key.
+  const entries = page?.entries;
+  const graph = useMemo(() => graphRows(entries ?? []), [entries]);
+
+  useEffect(() => {
+    if (snapshot?.available !== true) return;
+    if (key === null) {
+      // An unknown revision must recover on the next verified poll even when the
+      // recovered key equals the last good one, so forget the attempt here.
+      attemptedKey.current = null;
+      return;
+    }
+    if (attemptedKey.current === key) return;
+    attemptedKey.current = key;
+    void loadGitLog(projectPath, { key, auto: true });
+  }, [snapshot?.available, key, projectPath, loadGitLog]);
+
+  const unknownRefs = available && key === null;
   const retriableRead =
     snapshot !== undefined &&
     (snapshot.reason === "status_failed" || snapshot.reason === "timeout");
   const failure = readFailureCopy(snapshot, snapshot?.available ? undefined : snapshot?.reason);
 
-  // The header is pinned and always present: the rail's third block must not
-  // become an unlabelled void when git is unavailable (2026-10-30 rail-headers
-  // plan). Only the reason for the empty log changes.
+  const retry = () => {
+    if (available && key !== null) void loadGitLog(projectPath, { key });
+    else void refreshGit(projectPath);
+  };
+
+  const rows = entries ?? [];
   const count =
-    available && entries.length > 0 ? `${entries.length}${page?.hasMore ? "+" : ""}` : undefined;
+    available && !unknownRefs && rows.length > 0
+      ? `${rows.length}${page?.hasMore ? "+" : ""}`
+      : undefined;
+  const canLoadMore =
+    available &&
+    !unknownRefs &&
+    page?.hasMore === true &&
+    !page.loading &&
+    !page.stale &&
+    page.error === null;
 
   return (
     <div className="flex flex-col pb-2" data-testid="history-section">
@@ -73,14 +113,58 @@ export function HistorySection({ projectPath }: HistorySectionProps) {
         {...(count === undefined ? {} : { count, countTestId: "history-count" })}
         {...(available || retriableRead
           ? {
-              // While unavailable, refresh the Git state; loading the log would
-              // re-read the same failed snapshot and could keep a null key.
-              onRefresh: () =>
-                available ? void loadGitLog(projectPath, { key }) : void refreshGit(projectPath),
+              onRefresh: retry,
               refreshLabel: "Refresh commit history",
             }
           : {})}
       />
+
+      {page?.tracking ? (
+        <p
+          className="px-3 pt-1 text-[10px] text-ink-faint"
+          data-testid="history-tracking"
+          title={trackingSummary(page.tracking)}
+        >
+          {trackingSummary(page.tracking)}
+        </p>
+      ) : null}
+
+      {page?.restarted ? (
+        <p
+          className="px-3 pt-1 text-[10px] text-warn"
+          data-testid="history-restarted"
+          role="status"
+        >
+          History restarted after refs changed
+        </p>
+      ) : null}
+
+      {unknownRefs ? (
+        <div className="px-3 py-2 text-[11px] text-ink-faint" data-testid="history-unknown">
+          <p>Could not verify history refs. The commit list may be unchanged.</p>
+          <button type="button" className="mt-1 underline hover:text-ink" onClick={retry}>
+            Try again
+          </button>
+        </div>
+      ) : null}
+
+      {page?.stale ? (
+        <p className="px-3 py-1 text-[11px] text-warn" data-testid="history-stale" role="status">
+          History may be out of date.{" "}
+          <button type="button" className="underline hover:text-ink" onClick={retry}>
+            Retry
+          </button>
+        </p>
+      ) : null}
+
+      {page?.error && rows.length > 0 ? (
+        <p className="px-3 py-1 text-[11px] text-warn" data-testid="history-error" role="status">
+          {page.error}{" "}
+          <button type="button" className="underline hover:text-ink" onClick={retry}>
+            Retry
+          </button>
+        </p>
+      ) : null}
 
       {snapshot === undefined ? (
         <p className="px-3 py-2 text-[11px] text-ink-faint" data-testid="history-empty">
@@ -101,22 +185,23 @@ export function HistorySection({ projectPath }: HistorySectionProps) {
             </button>
           ) : null}
         </div>
-      ) : snapshot.repo?.empty ? (
-        <p className="px-3 py-2 text-[11px] text-ink-faint" data-testid="history-empty">
-          No commits yet.
-        </p>
-      ) : entries.length === 0 ? (
-        <p className="px-3 py-2 text-[11px] text-ink-faint" data-testid="history-empty">
-          {page?.loading ? "Loading commits…" : "No commits to show."}
-        </p>
+      ) : rows.length === 0 ? (
+        unknownRefs ? null : (
+          <p className="px-3 py-2 text-[11px] text-ink-faint" data-testid="history-empty">
+            {page === undefined || page.loading
+              ? "Loading commits…"
+              : (page.error ?? "No commits yet.")}
+          </p>
+        )
       ) : (
         <ul className="flex flex-col">
-          {entries.map((entry) => (
+          {rows.map((entry, index) => (
             <CommitRow
               key={entry.sha}
               entry={entry}
-              branch={repo?.branch ?? null}
+              tracking={page?.tracking ?? null}
               remotes={repo?.remotes ?? []}
+              graph={graph[index]!}
               now={now}
               onOpen={(sha) => void openGitDiff(projectPath, { commit: sha })}
             />
@@ -124,14 +209,14 @@ export function HistorySection({ projectPath }: HistorySectionProps) {
         </ul>
       )}
 
-      {available && page?.hasMore ? (
+      {canLoadMore ? (
         <button
           type="button"
           className="mx-3 mt-1 self-start text-[11px] text-ink-faint underline hover:text-ink"
-          disabled={page.loading}
+          disabled={page?.loading}
           onClick={() => void loadGitLog(projectPath, { more: true })}
         >
-          {page.loading ? "Loading…" : `Load ${HISTORY_PAGE_SIZE} more`}
+          {page?.loading ? "Loading…" : `Load ${HISTORY_PAGE_SIZE} more`}
         </button>
       ) : null}
     </div>

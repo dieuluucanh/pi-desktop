@@ -48,7 +48,7 @@ export interface RepoReadResult {
    * absent: discovery never reads markers (row 1), so the caller publishes it
    * after its own separate probe.
    */
-  repo?: Omit<GitRepoInfo, "operation">;
+  repo?: Omit<GitRepoInfo, "operation" | "historyRefsKey">;
   /** A raw git message for Diagnostics; the rail uses `reason` instead. */
   detail?: string;
   /** The work-tree root, even when a confirmed operation made the repo unavailable. */

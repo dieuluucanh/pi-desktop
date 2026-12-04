@@ -5,7 +5,6 @@ import {
   createGitService,
   probeUnmergedPaths,
   probeUnmergedTargets,
-  readLog,
   type GitService,
 } from "../../src/git/service";
 import { createFakeGitRunner, createNodeGitRunner, type FakeGitSpec } from "../../src/git/runner";
@@ -2103,63 +2102,6 @@ describe("safety and ordering", () => {
   });
 });
 
-describe("readLog", () => {
-  it("parses records, decorations, the body and HEAD", async () => {
-    const record = (sha: string, subject: string, body: string, refs: string, seconds: string) =>
-      `${sha}\u0000${sha.slice(0, 7)}\u0000${subject}\u0000Ada\u0000${seconds}\u0000${refs}\u0000${body}\u001e`;
-    const stdout = [
-      record(
-        "a".repeat(40),
-        "feat: newest",
-        "Body line one\nBody line two\n",
-        "HEAD -> main, origin/main, tag: v1",
-        "1700000000",
-      ),
-      record("b".repeat(40), "fix: older", "", "", "1600000000"),
-    ].join("\n");
-    const runner = createFakeGitRunner([{ args: ["log"], stdout }]);
-    const entries = await readLog(runner, ROOT, { limit: 30, skip: 0 });
-    expect(entries).toHaveLength(2);
-    expect(entries[0]).toEqual({
-      sha: "a".repeat(40),
-      shortSha: "aaaaaaa",
-      subject: "feat: newest",
-      body: "Body line one\nBody line two",
-      author: "Ada",
-      at: 1_700_000_000_000,
-      refs: ["main", "origin/main", "v1"],
-      head: true,
-    });
-    expect(entries[1]?.head).toBe(false);
-    expect(entries[1]?.refs).toEqual([]);
-    expect(entries[1]?.body).toBe("");
-  });
-
-  it("passes the page window and the path to git", async () => {
-    const runner = createFakeGitRunner([{ args: ["log"], stdout: "" }]);
-    await readLog(runner, ROOT, { limit: 30, skip: 60, path: "src/a.ts" });
-    const args = runner.calls[0]?.args ?? [];
-    expect(args).toContain("--max-count=30");
-    expect(args).toContain("--skip=60");
-    expect(args).toContain("--");
-    expect(args).toContain("src/a.ts");
-  });
-
-  it("skips a malformed record instead of failing the page", async () => {
-    const runner = createFakeGitRunner([
-      { args: ["log"], stdout: "not-a-sha\u0000\u0000\u0000\u0000\u0000\u001e" },
-    ]);
-    expect(await readLog(runner, ROOT, { limit: 30, skip: 0 })).toEqual([]);
-  });
-
-  it("returns nothing when git fails", async () => {
-    const runner = createFakeGitRunner([
-      { args: ["log"], code: 128, stderr: "fatal: bad revision" },
-    ]);
-    expect(await readLog(runner, ROOT, { limit: 30, skip: 0 })).toEqual([]);
-  });
-});
-
 describe("branches", () => {
   it("lists local branches sorted, with the current one", async () => {
     const { service } = serviceWith(
@@ -2231,7 +2173,8 @@ describe("against a real repository", () => {
     expect(afterCommit.changed.map((entry) => entry.path)).toEqual(["notes.txt"]);
 
     const log = await service.log(fixture.root, { limit: 5 });
-    expect(log[0]?.subject).toBe("docs: edit the readme");
+    expect(log.kind).toBe("page");
+    if (log.kind === "page") expect(log.entries[0]?.subject).toBe("docs: edit the readme");
 
     // Stage the untracked file, then unstage it again.
     await service.action(fixture.root, { kind: "stage", paths: ["notes.txt"] });
@@ -2649,7 +2592,7 @@ describe("active operations against a real repository", () => {
       // Every read stays honest and none of them touches HEAD, the index or
       // the marker: the app is not resolving anything behind the user's back.
       const indexBefore = await local.git(["ls-files", "-s"]);
-      expect((await service.log(local.root, { limit: 5 })).length).toBeGreaterThan(0);
+      expect((await service.log(local.root, { limit: 5 })).kind).toBe("page");
       const stagedDiff = await service.diff(local.root, { path: "side.txt", staged: true });
       expect(stagedDiff.files.map((file) => file.path)).toEqual(["side.txt"]);
       await service.snapshot(local.root, { fresh: true });
@@ -2725,7 +2668,7 @@ describe("active operations against a real repository", () => {
       // marker, no HEAD move. The targeted conflict is a typed notice; the
       // same path read from a commit is still an ordinary diff.
       const indexBefore = await local.git(["ls-files", "-s"]);
-      expect((await service.log(local.root, { limit: 5 })).length).toBeGreaterThan(0);
+      expect((await service.log(local.root, { limit: 5 })).kind).toBe("page");
       const conflictDiff = await service.diff(local.root, { path: "README.md" });
       expect(conflictDiff.conflicted).toBe(true);
       expect(conflictDiff.files).toEqual([]);

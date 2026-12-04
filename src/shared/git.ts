@@ -94,6 +94,12 @@ export interface GitRepoInfo {
    * but every write fails closed without claiming a merge.
    */
   operation: GitRepoOperation | null;
+  /**
+   * Opaque revision key over HEAD, the active upstream and every observed ref.
+   * Absent or `null` means the ref inventory could not be verified (a timeout, a
+   * failed read or a truncated buffer), so History must not claim "no commits".
+   */
+  historyRefsKey?: string | null;
 }
 
 /** The commit account, and where git read it from. */
@@ -141,6 +147,18 @@ export interface GitFileEntry {
   worktreeMissing?: boolean;
 }
 
+/** The namespace a decoration belongs to. */
+export type GitRefKind = "local" | "remote" | "tag";
+
+/** One decoration on a commit, typed by the ref namespace it came from. */
+export interface GitCommitRef {
+  kind: GitRefKind;
+  /** Full refname (`refs/heads/main`, `refs/remotes/origin/main`, `refs/tags/v1`). */
+  refname: string;
+  /** Display label (`main`, `origin/main`, `v1`). */
+  label: string;
+}
+
 /** One page of the commit log. */
 export interface GitCommitEntry {
   /** Full sha. */
@@ -155,11 +173,41 @@ export interface GitCommitEntry {
   author: string;
   /** Author time, epoch milliseconds. */
   at: number;
-  /** Branch/tag decoration names, without `HEAD ->` noise. */
-  refs: string[];
+  /** Ordered parent shas (`%P`), in git's order. */
+  parents: string[];
+  /** Branch/tag decorations, namespace-typed. */
+  refs: GitCommitRef[];
   /** True for the commit HEAD points at. */
   head: boolean;
 }
+
+/** The exact upstream state for the checked-out branch. */
+export type GitUpstreamState =
+  | { state: "none" }
+  | { state: "gone"; refname: string }
+  | { state: "resolved"; refname: string; sha: string };
+
+/** HEAD identity and the configured upstream of the loaded history page. */
+export interface GitLogTracking {
+  /** Full HEAD commit id, or null on an unborn HEAD. */
+  headSha: string | null;
+  /** Exact `refs/heads/...` when attached, null when detached or unborn. */
+  branchRef: string | null;
+  upstream: GitUpstreamState;
+}
+
+/** The History block's log read outcome, never a bare array on failure. */
+export type GitLogResult =
+  | {
+      kind: "page";
+      entries: GitCommitEntry[];
+      hasMore: boolean;
+      /** Opaque revision token to echo on the next continuation. */
+      revision: string;
+      tracking: GitLogTracking;
+    }
+  | { kind: "changed" }
+  | { kind: "error"; message: string; retryable: true };
 
 /** A stash entry, for the Git section's stash list. */
 export interface GitStashEntry {
@@ -346,6 +394,10 @@ export interface GitLogRequest {
   limit?: number;
   skip?: number;
   path?: string;
+  /** The previous page's opaque revision token; required for a continuation. */
+  revision?: string;
+  /** The last loaded full sha; checked with a one-row overlap. */
+  anchor?: string;
 }
 
 /** The outcome of a git action, including a classified failure. */
@@ -977,6 +1029,18 @@ export function parseGitLogRequest(value: unknown): GitLogRequest {
     if (!isSafeRepoPath(record.path)) throw new Error("git: invalid log path");
     request.path = record.path;
   }
+  if (record.revision !== undefined) {
+    if (typeof record.revision !== "string" || !/^[0-9a-f]{16,64}$/.test(record.revision)) {
+      throw new Error("git: invalid log revision");
+    }
+    request.revision = record.revision;
+  }
+  if (record.anchor !== undefined) {
+    if (typeof record.anchor !== "string" || !/^[0-9a-f]{40,64}$/.test(record.anchor)) {
+      throw new Error("git: invalid log anchor");
+    }
+    request.anchor = record.anchor;
+  }
   return request;
 }
 
@@ -1089,6 +1153,10 @@ function sanitizeRepoInfo(value: unknown): GitRepoInfo | null {
       : [],
     identity: sanitizeIdentity(record.identity),
     operation: sanitizeRepoOperation(record.operation),
+    historyRefsKey:
+      typeof record.historyRefsKey === "string" && /^[0-9a-f]{16,64}$/.test(record.historyRefsKey)
+        ? record.historyRefsKey
+        : null,
   };
 }
 

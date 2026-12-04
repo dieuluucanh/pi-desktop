@@ -22,10 +22,10 @@ import type {
   GitAction,
   GitActionResult,
   GitCommitContext,
-  GitCommitEntry,
   GitDiff,
   GitDiffRequest,
   GitLogRequest,
+  GitLogResult,
   GitSnapshot,
 } from "../shared/git";
 
@@ -57,7 +57,7 @@ export interface GitPushService {
   /** Runs an action, then refreshes and pushes. */
   action(projectPath: string, action: GitAction): Promise<GitActionResult>;
   diff(projectPath: string, request: GitDiffRequest): Promise<GitDiff>;
-  log(projectPath: string, request: GitLogRequest): Promise<GitCommitEntry[]>;
+  log(projectPath: string, request: GitLogRequest): Promise<GitLogResult>;
   /** HEAD's full commit message, for the amend box. */
   headMessage(projectPath: string): Promise<string | null>;
   /** Local branch names, for the checkout menu. */
@@ -101,6 +101,7 @@ function signatureOf(snapshot: GitSnapshot): string {
           behind: snapshot.repo.behind,
           identity: snapshot.repo.identity,
           operation: snapshot.repo.operation,
+          historyRefsKey: snapshot.repo.historyRefsKey ?? null,
         }
       : null,
     staged: snapshot.staged,

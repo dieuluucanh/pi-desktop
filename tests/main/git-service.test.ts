@@ -58,7 +58,17 @@ function fakeEngine() {
       return { scope: "working", files: [], tooLarge: false, truncated: false };
     },
     async log() {
-      return [];
+      return {
+        kind: "page" as const,
+        entries: [],
+        hasMore: false,
+        revision: "a".repeat(32),
+        tracking: {
+          headSha: null,
+          branchRef: null,
+          upstream: { state: "none" as const },
+        },
+      };
     },
     async headMessage() {
       return null;

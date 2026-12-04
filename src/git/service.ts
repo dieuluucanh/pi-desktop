@@ -28,9 +28,9 @@ import {
   type GitAction,
   type GitActionResult,
   type GitCommitContext,
-  type GitCommitEntry,
   type GitDiff,
   type GitLogRequest,
+  type GitLogResult,
   type GitOperationError,
   type GitRepoInfo,
   type GitSnapshot,
@@ -43,6 +43,8 @@ import {
   readDiff,
   type DiffRequest,
 } from "./diff";
+import { readHistoryRefs } from "./history-refs";
+import { readGraphLog } from "./graph-log";
 import {
   gitOperationLabel,
   initRepository,
@@ -124,7 +126,7 @@ export interface GitService {
   /** One diff side, for the viewer. */
   diff(projectPath: string, request: DiffRequest): Promise<GitDiff>;
   /** One page of the commit log. */
-  log(projectPath: string, options?: GitLogOptions): Promise<GitCommitEntry[]>;
+  log(projectPath: string, options?: GitLogOptions): Promise<GitLogResult>;
   /**
    * HEAD's full commit message, for the amend box. Null when there is no commit
    * yet (or the folder is not a repository).
@@ -374,12 +376,24 @@ export function createGitService(deps: GitServiceDeps): GitService {
 
     const stashes = await readStashes(deps.runner, root, { timeoutMs: GIT_STATUS_TIMEOUT_MS });
 
+    // The history ref inventory is an invalidation hint only: every branch,
+    // remote-tracking ref and tag can move independently of HEAD. A failed probe
+    // is `null` (unknown), never an empty inventory, and never makes the status
+    // snapshot unavailable.
+    const historyRefs = await readHistoryRefs(deps.runner, root, {
+      timeoutMs: GIT_STATUS_READ_TIMEOUT_MS,
+    });
+    const repoWithHistory: GitRepoInfo = {
+      ...repoWithOperation,
+      historyRefsKey: historyRefs.ok ? historyRefs.refs.key : null,
+    };
+
     // `branch.ab` is only present when the branch has an upstream; prefer it
     // over the `rev-list` probe because it is the same answer for free.
     const repoWithCounts =
       status.branch && status.branch.head === repo.repo.branch
-        ? { ...repoWithOperation, ahead: status.branch.ahead, behind: status.branch.behind }
-        : repoWithOperation;
+        ? { ...repoWithHistory, ahead: status.branch.ahead, behind: status.branch.behind }
+        : repoWithHistory;
 
     return {
       projectPath,
@@ -994,10 +1008,24 @@ export function createGitService(deps: GitServiceDeps): GitService {
 
     async log(projectPath, options = {}) {
       const repo = await readRepo(deps.runner, projectPath, repoOptions());
-      if (!repo.available || !repo.repo) return [];
+      if (!repo.available || !repo.repo) {
+        return {
+          kind: "error" as const,
+          message: gitUnavailableMessage(repo.reason ?? "not_a_repo"),
+          retryable: true as const,
+        };
+      }
       const limit = Math.max(1, Math.min(100, Math.floor(options.limit ?? 30)));
       const skip = Math.max(0, Math.floor(options.skip ?? 0));
-      return readLog(deps.runner, repo.repo.root, { limit, skip, path: options.path });
+      return readGraphLog(deps.runner, {
+        root: repo.repo.root,
+        gitDir: repo.repo.gitDir,
+        limit,
+        skip,
+        ...(options.path === undefined ? {} : { path: options.path }),
+        ...(options.revision === undefined ? {} : { revision: options.revision }),
+        ...(options.anchor === undefined ? {} : { anchor: options.anchor }),
+      });
     },
 
     async headMessage(projectPath) {
@@ -1139,68 +1167,3 @@ export async function readHeadMessage(runner: GitRunner, root: string): Promise<
 }
 
 /** `git log` in a format the parser can trust, bounded and path-aware. */
-export async function readLog(
-  runner: GitRunner,
-  root: string,
-  options: { limit: number; skip: number; path?: string },
-): Promise<GitCommitEntry[]> {
-  // `%x00` between fields, `%x1e` between records: neither can occur in a
-  // subject or a body, and both survive a subject that contains a pipe or a tab.
-  // `%b` is last so an unexpected NUL in a body can only truncate that body, not
-  // shift the fields before it.
-  const format = "%H%x00%h%x00%s%x00%an%x00%ct%x00%D%x00%b";
-  const args = [
-    "log",
-    `--max-count=${options.limit}`,
-    `--skip=${options.skip}`,
-    "--no-color",
-    `--format=${format}%x1e`,
-  ];
-  if (options.path) args.push("--", options.path);
-  const result = await runner.run(root, args, { timeoutMs: GIT_STATUS_TIMEOUT_MS });
-  if (result.code !== 0 || result.missing) return [];
-
-  const entries: GitCommitEntry[] = [];
-  for (const record of result.stdout.split("\u001e")) {
-    const trimmed = record.replace(/^\r?\n/, "");
-    if (trimmed.length === 0) continue;
-    const [sha = "", shortSha = "", subject = "", author = "", seconds = "", refs = "", body = ""] =
-      trimmed.split("\u0000");
-    if (!/^[0-9a-f]{40}$/.test(sha)) continue;
-    const at = Number.parseInt(seconds, 10);
-    entries.push({
-      sha,
-      shortSha,
-      subject,
-      body: body.replace(/\s+$/, ""),
-      author,
-      at: Number.isFinite(at) ? at * 1000 : 0,
-      refs: parseRefs(refs),
-      head: isHeadDecoration(refs),
-    });
-  }
-  return entries;
-}
-
-/**
- * `%D` gives `HEAD -> main, origin/main, tag: v1.0`. The rail only needs the
- * branch/tag names, and `HEAD ->` is noise it reconstructs from `head`.
- */
-function parseRefs(value: string): string[] {
-  if (value.trim().length === 0) return [];
-  return value
-    .split(",")
-    .map((entry) => entry.trim())
-    .filter((entry) => entry.length > 0 && entry !== "HEAD")
-    .map((entry) => entry.replace(/^HEAD -> /, ""))
-    .map((entry) => entry.replace(/^tag: /, ""))
-    .slice(0, 12);
-}
-
-/**
- * True when `%D` marks this commit as HEAD. Both forms occur: `HEAD` alone on an
- * unborn branch's tip-less log, and `HEAD -> main` when the branch is emitted.
- */
-function isHeadDecoration(value: string): boolean {
-  return /(?:^|,\s*)HEAD(?:\s*->|,|$)/.test(value);
-}

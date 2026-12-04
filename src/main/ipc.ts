@@ -110,10 +110,10 @@ import {
   type GitAction,
   type GitActionResult,
   type GitCommitContext,
-  type GitCommitEntry,
   type GitDiff,
   type GitDiffRequest,
   type GitLogRequest,
+  type GitLogResult,
   type GitSnapshot,
 } from "../shared/git";
 import {
@@ -365,7 +365,7 @@ export interface IpcDependencies {
     watch(projectPath: string, enabled: boolean): boolean;
     action(projectPath: string, action: GitAction): Promise<GitActionResult>;
     diff(projectPath: string, request: GitDiffRequest): Promise<GitDiff>;
-    log(projectPath: string, request: GitLogRequest): Promise<GitCommitEntry[]>;
+    log(projectPath: string, request: GitLogRequest): Promise<GitLogResult>;
     headMessage(projectPath: string): Promise<string | null>;
     branches(projectPath: string): Promise<string[]>;
     commitContext(projectPath: string): Promise<GitCommitContext>;

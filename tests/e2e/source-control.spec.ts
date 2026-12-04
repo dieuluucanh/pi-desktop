@@ -222,6 +222,87 @@ test.describe("source control", () => {
     ).toBeVisible({ timeout: 20_000 });
   });
 
+  test("draws the graph, tracks HEAD/upstream and pages through every branch", async () => {
+    app = await launchFakeApp();
+    const dir = app.projectDir;
+    initRepo(dir);
+
+    // A merged side branch, an unrelated branch, and a configured upstream that
+    // resolves locally (no network) so the graph has real lanes and a tracking
+    // pair to label.
+    git(dir, ["checkout", "-b", "side"]);
+    writeFileSync(join(dir, "side.txt"), "side\n");
+    git(dir, ["add", "-A"]);
+    git(dir, ["commit", "-m", "feat: side work"]);
+    git(dir, ["checkout", "main"]);
+    writeFileSync(join(dir, "main.txt"), "main\n");
+    git(dir, ["add", "-A"]);
+    git(dir, ["commit", "-m", "feat: main work"]);
+    git(dir, ["merge", "--no-ff", "side", "-m", "merge: side"]);
+    git(dir, ["branch", "other", "HEAD~2"]);
+    git(dir, ["checkout", "other"]);
+    git(dir, ["commit", "--allow-empty", "-m", "feat: unrelated work"]);
+    git(dir, ["checkout", "main"]);
+    git(dir, ["remote", "add", "origin", "https://example.invalid/repo.git"]);
+    git(dir, ["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    git(dir, ["config", "branch.main.remote", "origin"]);
+    git(dir, ["config", "branch.main.merge", "refs/heads/main"]);
+    for (let index = 0; index < 31; index += 1) {
+      git(dir, ["commit", "--allow-empty", "-m", `chore: page ${index}`]);
+    }
+
+    await app.window
+      .getByRole("button", { name: /new session/i })
+      .first()
+      .click();
+    await expect(app.window.getByLabel("Prompt", { exact: true })).toBeVisible({ timeout: 30_000 });
+    await openRail(app, "source-control");
+
+    const history = app.window.getByTestId("history-block");
+    await expect(app.window.getByTestId("history-tracking")).toHaveText("main → origin/main", {
+      timeout: 20_000,
+    });
+    await expect(history.locator('[data-testid^="commit-graph-"]').first()).toBeVisible({
+      timeout: 20_000,
+    });
+
+    const rows = history.locator('button[data-testid^="commit-"]');
+    const total = Number(git(dir, ["rev-list", "--count", "--branches"]).trim());
+    expect(total).toBe(36);
+    await expect(rows).toHaveCount(30, { timeout: 20_000 });
+    const firstPage = await rows.evaluateAll((elements) =>
+      elements.map((element) => element.getAttribute("data-testid")),
+    );
+
+    await history.getByRole("button", { name: "Load 30 more" }).click();
+    await expect(rows).toHaveCount(total, { timeout: 20_000 });
+    const allRows = await rows.evaluateAll((elements) =>
+      elements.map((element) => element.getAttribute("data-testid")),
+    );
+    expect(new Set(allRows).size).toBe(allRows.length);
+    expect(allRows.slice(0, 30)).toEqual(firstPage);
+    await expect(history.getByText("feat: unrelated work").first()).toBeVisible({
+      timeout: 20_000,
+    });
+
+    // A ref-only change reaches the renderer through the existing poll and
+    // reloads the graph: the tag was not in the first page's decorations, and
+    // the reset is announced instead of silently dropping the older pages.
+    git(dir, ["tag", "v2"]);
+    await expect(history.getByTestId("commit-ref-v2")).toBeVisible({ timeout: 20_000 });
+    await expect(app.window.getByTestId("history-restarted")).toBeVisible();
+
+    // The graph cell must not create horizontal overflow at the rail width.
+    expect(
+      await rows.first().evaluate((element) => element.scrollWidth <= element.clientWidth + 1),
+    ).toBe(true);
+
+    // Keyboard opening still uses the single row button.
+    await rows.first().focus();
+    await app.window.keyboard.press("Enter");
+    await expect(app.window.getByTestId("diff-dialog")).toBeVisible({ timeout: 20_000 });
+  });
+
   test("offers the AI commit controls and opens the model picker", async () => {
     app = await launchFakeApp();
     initRepo(app.projectDir);

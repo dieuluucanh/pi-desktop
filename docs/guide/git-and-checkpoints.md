@@ -134,18 +134,37 @@ checkout --`; a discard of an **untracked** file moves it to the OS trash, not
   — an unreadable index, a held lock it cannot bypass — the panel shows git's own
   words and offers _Try again_ / _Refresh_, never _Initialize repository_ for a
   folder that already is one.
-- **History** lists commits, newest first, with _Load more_. Each commit is one
-  line: its message, then the refs it carries at the right. A local branch and
-  its matching remote-tracking branch fold into one chip — `main` with a cloud —
-  and a ref that exists only on a remote reads as a cloud plus the branch name,
-  in cyan; tags stay neutral. Hover a row for the whole message (subject and
-  body), every raw ref, the author, the absolute and relative date and the full
-  sha, with _Copy hash_ and _Copy message_; the message is selectable, so
-  <kbd>Ctrl/Cmd</kbd>+<kbd>C</kbd> works too. Clicking a row opens its diff. The
-  list reloads itself when the repository moves — a new commit, a fetch, a push or
-  a branch switch — so _Refresh_ is only for forcing a re-read. `origin/main`
-  appears on a commit only when the upstream actually points at it, never on an
-  unpushed tip.
+- **History** draws the commit graph inline, newest first, with _Load more_. The
+  log walks **every local branch and every remote-tracking ref the clone already
+  knows**, plus a detached HEAD, so commits that exist only on the configured
+  upstream are visible before a merge. It never fetches: remote-tracking rows
+  show what the last fetch learned. Tags decorate reachable commits but are not
+  walked on their own, and stashes stay in their own block.
+- Each commit is one line: a graph gutter, the message, then the refs it carries
+  at the right. The gutter keeps four visible lanes and one overflow rail; it
+  joins lanes at a shared parent, continues a lane below the page boundary, and
+  shows `+N` when more than four branches are live at once. Under the header a
+  tracking line names the checked-out branch and its **configured** upstream
+  (`main → origin/main`), including `(gone)` when the upstream record remains but
+  the ref does not. The tip rows carry `HEAD` and upstream labels; a tag or an
+  unrelated remote with a similar name is never labelled as the upstream.
+- A local branch and its matching remote-tracking branch fold into one chip —
+  `main` with a cloud — and a ref that exists only on a remote reads as a cloud
+  plus the branch name, in cyan; tags stay neutral. Hover a row for the whole
+  message (subject and body), every typed ref, the ordered parent shas, the
+  author, the absolute and relative date and the full sha, with _Copy hash_ and
+  _Copy message_; the message is selectable, so <kbd>Ctrl/Cmd</kbd>+<kbd>C</kbd>
+  works too. Clicking a row opens its diff.
+- The list reloads itself when **any** branch, remote-tracking ref, tag or HEAD
+  moves — a new commit, a fetch, a push, a branch switch or a tag edit — so
+  _Refresh_ is only for forcing a re-read. _Load more_ appends only a page read
+  against the same ref state; if a ref moved while older pages were loaded, the
+  list restarts at page one and says _History restarted after refs changed_.
+  While the ref inventory cannot be verified, the block says so and offers
+  _Try again_ instead of claiming there are no commits.
+  Every navigation gesture is still keyboard-only safe: each row is one button,
+  the graph SVG is decorative, and the accessible row text names the commit,
+  HEAD/upstream tips and any hidden lanes.
 - **Stashes** (collapsed until you open it, or until you use _Stash changes_)
   lists what is parked, with _Restore_ and _Drop_.
   **Hunk staging.** The diff viewer renders each hunk with _Stage hunk_ (for a
