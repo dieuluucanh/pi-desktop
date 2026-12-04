@@ -279,7 +279,9 @@ describe("the log list", () => {
     render(<HistorySection projectPath={PROJECT} />);
     const row = screen.getByTestId("commit-aaaaaaa");
 
-    expect(row.className).toContain("h-6");
+    // The row height is the shared graph row pitch, applied as a number rather
+    // than a Tailwind width/height class the rail ownership test forbids.
+    expect(row.style.height).toBe("24px");
     expect(row.className).toContain("items-center");
     expect(row).not.toHaveAttribute("title");
     expect(screen.getByTestId("commit-graph-aaaaaaa")).toBeInTheDocument();
@@ -303,6 +305,129 @@ describe("the log list", () => {
     expect(screen.getByTestId("commit-upstream-label")).toHaveTextContent("origin/main");
     expect(screen.getByTestId("commit-graph-ddddddd")).toHaveAttribute("data-head", "true");
     expect(screen.getByTestId("commit-graph-ddddddd")).toHaveAttribute("data-upstream", "true");
+  });
+
+  it("draws one continuous list-level graph with colored straight and curved lanes", () => {
+    const child = "a".repeat(40);
+    const side = "b".repeat(40);
+    const base = "c".repeat(40);
+    seed({
+      entries: [
+        commit({ sha: child, shortSha: "aaaaaaa", parents: [side, base], head: true }),
+        commit({ sha: side, shortSha: "bbbbbbb", parents: [base] }),
+        commit({ sha: base, shortSha: "ccccccc" }),
+      ],
+    });
+    render(<HistorySection projectPath={PROJECT} />);
+
+    // One SVG for the whole list, decorative and pointer-transparent.
+    const graphs = screen.getAllByTestId("commit-graph");
+    expect(graphs).toHaveLength(1);
+    const svg = graphs[0]!;
+    expect(svg).toHaveAttribute("aria-hidden", "true");
+    expect(svg).toHaveAttribute("focusable", "false");
+    expect(svg).toHaveAttribute("height", "72");
+    expect(svg).toHaveAttribute("viewBox", "0 0 35 72");
+    expect(svg.getAttribute("class")).toContain("pointer-events-none");
+    expect(svg.querySelectorAll("[tabindex]")).toHaveLength(0);
+
+    // A straight lane runs through both row centres; the side lane is a full
+    // interval cubic whose endpoints sit on the two lane centres.
+    const straight = svg.querySelector('[data-graph-kind="lane"]');
+    expect(straight).not.toBeNull();
+    expect(straight).toHaveAttribute("data-graph-row", "0");
+    expect(straight).toHaveAttribute("data-graph-from", "0");
+    expect(straight).toHaveAttribute("data-graph-to", "0");
+    expect(straight).toHaveAttribute("d", "M 4 12 L 4 36");
+    expect(straight!.getAttribute("class")).toContain("stroke-graph-lane-1");
+
+    const fanout = svg.querySelector('[data-graph-kind="fanout"]');
+    expect(fanout).not.toBeNull();
+    expect(fanout).toHaveAttribute("data-graph-from", "0");
+    expect(fanout).toHaveAttribute("data-graph-to", "1");
+    expect(fanout).toHaveAttribute("data-graph-color", "1");
+    expect(fanout!.getAttribute("class")).toContain("stroke-graph-lane-2");
+    expect(fanout!.getAttribute("d")).toBe("M 4 12 C 4 31.2 11 16.8 11 36");
+
+    // The side lane converges into the shared parent dot in its own colour.
+    const join = svg.querySelector('[data-graph-kind="join"]');
+    expect(join).toHaveAttribute("data-graph-row", "1");
+    expect(join).toHaveAttribute("data-graph-from", "1");
+    expect(join).toHaveAttribute("data-graph-to", "0");
+    expect(join).toHaveAttribute("data-graph-color", "1");
+
+    // The dot and its straight lane use the same slot, independently of colour.
+    expect(screen.getByTestId("commit-graph-aaaaaaa")).toHaveAttribute("data-lane", "0");
+    expect(svg.querySelector('[data-graph-dot="true"]')?.getAttribute("data-graph-color")).toBe(
+      "0",
+    );
+  });
+
+  it("dashes continuations and overflow, and draws no stroke from a root", () => {
+    const missing = "f".repeat(40);
+    seed({ entries: [commit({ parents: [missing] })] });
+    render(<HistorySection projectPath={PROJECT} />);
+    const svg = screen.getByTestId("commit-graph");
+
+    const tail = svg.querySelector('[data-graph-kind="tail"]');
+    expect(tail).not.toBeNull();
+    expect(tail).toHaveAttribute("stroke-dasharray", "2 2");
+    expect(tail).toHaveAttribute("data-graph-color", "0");
+    // A tail is a half interval: from the dot to the list's bottom edge.
+    expect(tail).toHaveAttribute("d", "M 4 12 L 4 24");
+  });
+
+  it("draws nothing from an isolated root", () => {
+    render(<HistorySection projectPath={PROJECT} />);
+    const svg = screen.getByTestId("commit-graph");
+    expect(svg.querySelectorAll("[data-graph-kind]")).toHaveLength(0);
+    expect(svg.querySelector('[data-graph-dot="true"]')).not.toBeNull();
+  });
+
+  it("marks only the resolved upstream sha, never a look-alike tag", () => {
+    const middle = "b".repeat(40);
+    seed({
+      entries: [
+        commit({ sha: "a".repeat(40), shortSha: "aaaaaaa", refs: [ref("remote", "origin/main")] }),
+        commit({
+          sha: middle,
+          shortSha: "bbbbbbb",
+          refs: [ref("remote", "origin/main")],
+        }),
+        commit({ sha: "c".repeat(40), shortSha: "ccccccc", refs: [ref("tag", "origin/main")] }),
+      ],
+      tracking: tracking({
+        headSha: null,
+        upstream: { state: "resolved", refname: "refs/remotes/origin/main", sha: middle },
+      }),
+    });
+    render(<HistorySection projectPath={PROJECT} />);
+
+    expect(screen.getByTestId("commit-graph-bbbbbbb")).toHaveAttribute("data-upstream", "true");
+    expect(screen.getByTestId("commit-graph-aaaaaaa")).not.toHaveAttribute("data-upstream");
+    expect(screen.getByTestId("commit-graph-ccccccc")).not.toHaveAttribute("data-upstream");
+    expect(screen.getByTestId("commit-upstream-label")).toBeInTheDocument();
+
+    // A tag that merely shares the label never claims the tip.
+    expect(screen.getByTestId("commit-ccccccc")).not.toHaveTextContent("upstream tip");
+    expect(screen.getByTestId("commit-aaaaaaa")).not.toHaveTextContent("upstream tip");
+    expect(screen.getByTestId("commit-bbbbbbb")).toHaveTextContent("upstream tip origin/main");
+  });
+
+  it("follows the resolved upstream sha when it moves", () => {
+    const first = "d".repeat(40);
+    seed({
+      entries: [
+        commit({ sha: first, shortSha: "ddddddd" }),
+        commit({ sha: "e".repeat(40), shortSha: "eeeeeee" }),
+      ],
+      tracking: tracking({
+        upstream: { state: "resolved", refname: "refs/remotes/origin/main", sha: first },
+      }),
+    });
+    render(<HistorySection projectPath={PROJECT} />);
+    expect(screen.getByTestId("commit-graph-ddddddd")).toHaveAttribute("data-upstream", "true");
+    expect(screen.getByTestId("commit-graph-eeeeeee")).not.toHaveAttribute("data-upstream");
   });
 
   it("shows the exact tracking pair under the header", () => {

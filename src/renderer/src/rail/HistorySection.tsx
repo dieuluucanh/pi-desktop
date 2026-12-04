@@ -11,6 +11,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { gitUnavailableMessage, type GitLogTracking } from "../../../shared/git";
 import { useAppStore } from "../state/app-store";
+import { CommitHistoryGraph } from "./CommitHistoryGraph";
 import { CommitRow } from "./CommitRow";
 import { graphRows } from "./history-graph";
 import { historyKey } from "./history-view";
@@ -194,19 +195,28 @@ export function HistorySection({ projectPath }: HistorySectionProps) {
           </p>
         )
       ) : (
-        <ul className="flex flex-col">
-          {rows.map((entry, index) => (
-            <CommitRow
-              key={entry.sha}
-              entry={entry}
-              tracking={page?.tracking ?? null}
-              remotes={repo?.remotes ?? []}
-              graph={graph[index]!}
-              now={now}
-              onOpen={(sha) => void openGitDiff(projectPath, { commit: sha })}
-            />
-          ))}
-        </ul>
+        <div className="relative" data-testid="history-graph-layer">
+          <ul className="flex flex-col">
+            {rows.map((entry, index) => (
+              <CommitRow
+                key={entry.sha}
+                entry={entry}
+                tracking={page?.tracking ?? null}
+                remotes={repo?.remotes ?? []}
+                graph={graph[index]!}
+                now={now}
+                onOpen={(sha) => void openGitDiff(projectPath, { commit: sha })}
+              />
+            ))}
+          </ul>
+          {/* One SVG for the whole list, painted after the rows so it stays
+              visible over their hover background. It is absolutely positioned
+              and pointer-transparent, so the gutter is a hit-test hole and the
+              row stays the only focus target. It must stay a *sibling* of the
+              list: a positioned list would make every `sr-only` chip label a
+              scroll-overflow contributor at the narrow rail floor. */}
+          <CommitHistoryGraph rows={graph} entries={rows} tracking={page?.tracking ?? null} />
+        </div>
       )}
 
       {canLoadMore ? (

@@ -13,10 +13,10 @@ import { useState } from "react";
 import type { GitCommitEntry, GitLogTracking } from "../../../shared/git";
 import { Badge } from "../ui/badge";
 import { HoverCard, HoverCardContent, HoverCardTrigger } from "../ui/hover-card";
-import { CommitGraphCell } from "./CommitGraphCell";
 import { CommitHoverCard } from "./CommitHoverCard";
+import { GRAPH_GUTTER_WIDTH, GRAPH_ROW_HEIGHT, GRAPH_ROW_INSET } from "./history-graph";
 import type { GraphRow } from "./history-graph";
-import { absoluteTime, commitRowChips } from "./history-view";
+import { absoluteTime, commitRowChips, isUpstreamTip } from "./history-view";
 
 /** Long enough not to flash while the pointer crosses the list, short enough to feel live. */
 const HOVER_OPEN_MS = 400;
@@ -44,12 +44,11 @@ export function CommitRow({ entry, tracking, remotes, graph, now, onOpen }: Comm
   const [open, setOpen] = useState(false);
   const { chips, hidden } = commitRowChips(entry, tracking ?? undefined, remotes);
   const upstream = upstreamLabel(tracking);
-  const isUpstreamTip =
-    tracking?.upstream.state === "resolved" && tracking.upstream.sha === entry.sha;
+  const upstreamTip = isUpstreamTip(tracking, entry.sha);
   const accessible = [
     `Commit ${entry.shortSha} by ${entry.author}, ${absoluteTime(entry.at)}`,
     entry.head ? "HEAD tip" : null,
-    isUpstreamTip && upstream ? `upstream tip ${upstream}` : null,
+    upstreamTip && upstream ? `upstream tip ${upstream}` : null,
     graph.hidden ? "commit on a hidden branch lane" : null,
     graph.hiddenTracks > 0 ? `${graph.hiddenTracks} hidden branch lanes` : null,
     graph.parentBelow ? "parent outside the loaded window" : null,
@@ -68,7 +67,12 @@ export function CommitRow({ entry, tracking, remotes, graph, now, onOpen }: Comm
         <HoverCardTrigger asChild>
           <button
             type="button"
-            className="flex h-6 w-full min-w-0 items-center gap-1 px-3 text-left text-[11px] hover:bg-raised/50"
+            className="flex w-full min-w-0 items-center gap-1 text-left text-[11px] hover:bg-raised/50"
+            style={{
+              height: GRAPH_ROW_HEIGHT,
+              paddingLeft: GRAPH_ROW_INSET,
+              paddingRight: GRAPH_ROW_INSET,
+            }}
             data-testid={`commit-${entry.shortSha}`}
             onClick={(event) => {
               setOpen(false);
@@ -78,12 +82,9 @@ export function CommitRow({ entry, tracking, remotes, graph, now, onOpen }: Comm
               onOpen(entry.sha);
             }}
           >
-            <CommitGraphCell
-              row={graph}
-              head={entry.head}
-              upstream={isUpstreamTip}
-              shortSha={entry.shortSha}
-            />
+            {/* The list-level SVG draws the gutter; the row only reserves its
+                width, so the graph overlay never competes with row text. */}
+            <span aria-hidden="true" className="shrink-0" style={{ width: GRAPH_GUTTER_WIDTH }} />
             <span className="min-w-0 flex-1 truncate text-ink" data-testid="commit-subject">
               {entry.subject || "(no message)"}
             </span>
@@ -96,7 +97,7 @@ export function CommitRow({ entry, tracking, remotes, graph, now, onOpen }: Comm
                   HEAD
                 </Badge>
               ) : null}
-              {isUpstreamTip && upstream ? (
+              {upstreamTip && upstream ? (
                 <Badge tone="info" data-testid="commit-upstream-label">
                   <CloudUpload className="size-3 shrink-0" aria-hidden />↑ {upstream}
                 </Badge>
@@ -105,7 +106,10 @@ export function CommitRow({ entry, tracking, remotes, graph, now, onOpen }: Comm
                 <Badge
                   key={chip.key}
                   tone={chip.tone}
-                  className="min-w-0 max-w-24 overflow-hidden"
+                  // `relative` keeps the sr-only remote/current text inside this
+                  // chip's own clip, so a narrow rail does not grow the list's
+                  // horizontal scroll area.
+                  className="relative min-w-0 max-w-24 overflow-hidden"
                   data-testid={`commit-ref-${chip.label}`}
                   data-current={chip.current ? "true" : undefined}
                   data-upstream={chip.upstream ? "true" : undefined}

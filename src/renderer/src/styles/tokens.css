@@ -26,6 +26,16 @@
   --color-ok: #9ece6a;
   --color-info: #7dcfff;
   /*
+   * Commit-graph lanes (2026-12-04 graph-continuity plan). One hue per visible
+   * lane, chosen to stay clear of the accent-blue HEAD fill and the cyan-blue
+   * upstream ring. They are deliberately not user-themable swatches: a lane
+   * colour carries no ref identity, it only keeps two drawn lanes apart.
+   */
+  --color-graph-lane-1: #b39dfa;
+  --color-graph-lane-2: #f0788c;
+  --color-graph-lane-3: #6ecf8f;
+  --color-graph-lane-4: #d9a441;
+  /*
    * The selection surface. An extension-drawn component marks its selected
    * element with a background fill (Pi's `selectedBg`), and the app re-paints
    * that fill with this token (plan step 2). It is derived from the accent and
@@ -107,6 +117,10 @@
   --color-warn: #9a6700;
   --color-ok: #3f7d2c;
   --color-info: #16689b;
+  --color-graph-lane-1: #6f42c1;
+  --color-graph-lane-2: #b3264a;
+  --color-graph-lane-3: #2e7d32;
+  --color-graph-lane-4: #8a5a00;
   --terminal-bg: #ffffff;
   --terminal-fg: #1c2128;
   --terminal-cursor: #1c2128;

@@ -463,23 +463,47 @@ equals the old one.
 The graph gutter is pure layout (`src/renderer/src/rail/history-graph.ts`): rows
 arrive in Git's order, lanes wait for a target sha, the first parent continues in
 place, extra parents fan out, and lanes only join when the target is the same.
-It reserves four visible lanes plus one overflow rail so resizing or paging does
-not move the commit column; lanes past the budget collapse onto the overflow
-rail as a dotted indicator and are named in the row's accessible text and the
-hover card. Because layout is recomputed from the accumulated rows, appending a
-page reproduces every earlier dot, track and edge exactly; only the boundary
-flags (`continuesBelow`, `parentBelow`) can resolve.
+Every row reports the segments that leave its centre for the next row's centre,
+so a lane that does not change slot is one straight stroke through both row
+centres instead of two half-cells. A fan-out/join is a single full-interval cubic
+with vertical endpoint tangents; coincident endpoints are continuous, and
+disconnected runs are never bridged while grouping paths. It reserves four
+visible lanes plus one overflow rail so resizing or paging does not move the
+commit column; lanes past the budget collapse onto the overflow rail as a dashed
+neutral indicator and are named in the row's accessible text and the hover card.
+The open end below the last loaded row is a short dashed tail, not a line into an
+invented parent. Because layout is recomputed from the accumulated rows,
+appending a page leaves every earlier dot, colour and completed interval
+byte-identical; only the old bottom tails resolve into full intervals and
+`continuesBelow`/`parentBelow` can settle.
 
-`CommitGraphCell.tsx` renders one 24 px SVG cell with token-based stroke/fill
-classes; it is `aria-hidden` and not focusable, so the row button remains the one
-focus target. The row prioritizes two text labels: `HEAD` on the commit HEAD
+`CommitHistoryGraph.tsx` draws one SVG for the whole list, sized from the shared
+geometry exports (`GRAPH_ROW_HEIGHT`, `GRAPH_GUTTER_WIDTH`, `GRAPH_ROW_INSET`,
+`laneX`) that the row uses for its height, padding and gutter spacer, so the
+viewBox is never rescaled and dots stay on row centres at any zoom. Paths paint
+before markers. Four lane tokens in `tokens.css` (`--color-graph-lane-1..4`) give
+each visible lane its own hue; an ordinary dot shares its lane's colour, and the
+`HEAD` dot keeps the accent fill while the resolved upstream tip keeps the info
+ring, so a lane hue never stands in for a tip. The tokens are deliberately not
+`THEME_CHROME_VARIABLES` swatches: a lane colour identifies a drawn slot for the
+loaded rows, not a branch or remote ref, and may be reused once that lane ends.
+The SVG is `aria-hidden`, not focusable and pointer-transparent, and it is a
+sibling of the list rather than inside a positioned list, so `sr-only` chip text
+cannot grow the scroller at the 200 px rail floor. Each segment carries
+`data-graph-row`/`from`/`to`/`kind`/`color` and each dot group keeps
+`commit-graph-<shortSha>` plus `data-head`/`data-upstream`/`data-lane`, which is
+the contract the Electron E2E measures with SVG geometry APIs.
+
+The row prioritizes two text labels: `HEAD` on the commit HEAD
 points at and the exact configured upstream on its resolved tip (a gone upstream
-stays in the tracking summary). A local branch + remote fold into one chip by
-label, but chips and tones use the reader's typed `refname`, never a name that
-merely looks like a branch. The hover card lists every typed ref with its kind
-and the ordered parent shas. The tracking summary and the restart notice are
-plain, non-sticky lines between the pinned header and the list, so the rail keeps
-its three blocks, three scrollers and two splitters.
+stays in the tracking summary). The upstream-tip rule lives in one place
+(`isUpstreamTip`), so a tag that merely shares a label never claims the tip. A
+local branch + remote fold into one chip by label, but chips and tones use the
+reader's typed `refname`, never a name that merely looks like a branch. The hover
+card lists every typed ref with its kind and the ordered parent shas. The
+tracking summary and the restart notice are plain, non-sticky lines between the
+pinned header and the list, so the rail keeps its three blocks, three scrollers
+and two splitters.
 
 The row folds a local branch and its matching remote-tracking refs into one chip
 (`main`, plus a cloud when `origin/main` or another remote points there); a

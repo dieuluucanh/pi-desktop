@@ -141,9 +141,15 @@ checkout --`; a discard of an **untracked** file moves it to the OS trash, not
   show what the last fetch learned. Tags decorate reachable commits but are not
   walked on their own, and stashes stay in their own block.
 - Each commit is one line: a graph gutter, the message, then the refs it carries
-  at the right. The gutter keeps four visible lanes and one overflow rail; it
-  joins lanes at a shared parent, continues a lane below the page boundary, and
-  shows `+N` when more than four branches are live at once. Under the header a
+  at the right. The gutter keeps four visible lanes and one overflow rail. Lines
+  run continuously from dot to dot — a lane that keeps its column is a straight
+  line, a fork or merge is one rounded curve — and each visible lane has its own
+  colour, which an ordinary dot shares. Colour only tells drawn lanes apart for
+  the loaded rows: it does not name a branch, and it can be reused once a lane
+  ends. The `HEAD` dot keeps its accent fill and the configured upstream tip its
+  ring, so the actual tips never depend on a lane colour. It joins lanes at a
+  shared parent, continues a lane below the page boundary with a dashed tail,
+  and shows `+N` when more than four branches are live at once. Under the header a
   tracking line names the checked-out branch and its **configured** upstream
   (`main → origin/main`), including `(gone)` when the upstream record remains but
   the ref does not. The tip rows carry `HEAD` and upstream labels; a tag or an

@@ -59,6 +59,18 @@ export function commitChipTone(
 }
 
 /**
+ * True only when the configured upstream resolves to exactly this commit.
+ *
+ * The rule is stated once because two places need it: the row badge/accessible
+ * text and the graph's tip marker. A tag or a remote branch that merely shares
+ * a label is not the upstream.
+ */
+export function isUpstreamTip(tracking: GitLogTracking | null | undefined, sha: string): boolean {
+  if (!tracking || tracking.upstream.state !== "resolved") return false;
+  return tracking.upstream.sha === sha;
+}
+
+/**
  * A one-line row chip after folding a local branch and its remote-tracking refs.
  * `main` + `origin/main` is one `local:main` chip carrying the remote; a
  * remote-only ref is a `remote:main` chip. The card still shows the raw refs.

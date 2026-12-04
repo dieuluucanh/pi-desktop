@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { delimiter, dirname, join } from "node:path";
-import { expect, test } from "@playwright/test";
+import { expect, test, type Locator, type Page } from "@playwright/test";
 import { launchFakeApp, type FakeApp } from "./fixtures/fake-app";
 import { removeTempDirs } from "./fixtures/app";
 
@@ -40,6 +40,167 @@ test.afterEach(async () => {
   removeTempDirs(app.paths);
   app = undefined;
 });
+
+/**
+ * Reads the list-level commit graph out of the DOM.
+ *
+ * Everything is measured with SVG geometry APIs and layout rectangles rather
+ * than by parsing `d`: the assertions are about where the drawn endpoints and
+ * dots actually are, and about the data contract the renderer advertises.
+ */
+interface GraphReading {
+  width: number;
+  height: number;
+  rowCount: number;
+  rowHeight: number;
+  pointerEvents: string;
+  paths: Array<{
+    row: number;
+    from: number;
+    to: number;
+    kind: string;
+    color: string;
+    start: { x: number; y: number };
+    end: { x: number; y: number };
+    stroke: string;
+    dashed: string | null;
+  }>;
+  dots: Array<{
+    lane: number;
+    head: string | null;
+    upstream: string | null;
+    cx: number;
+    cy: number;
+    rowCenter: number;
+    fill: string;
+    color: string | null;
+  }>;
+  hitInsideRow: boolean;
+}
+
+async function readGraph(history: Locator): Promise<GraphReading | null> {
+  return history.evaluate((block: HTMLElement): GraphReading | null => {
+    const svg = block.querySelector<SVGSVGElement>('[data-testid="commit-graph"]');
+    if (svg === null) return null;
+    const svgBox = svg.getBoundingClientRect();
+    const rows = [...block.querySelectorAll<HTMLButtonElement>('button[data-testid^="commit-"]')];
+    const markers = [...svg.querySelectorAll<SVGGElement>('[data-testid^="commit-graph-"]')];
+    const paths = [...svg.querySelectorAll<SVGPathElement>("path[data-graph-kind]")].map((path) => {
+      const start = path.getPointAtLength(0);
+      const end = path.getPointAtLength(path.getTotalLength());
+      return {
+        row: Number(path.dataset.graphRow),
+        from: Number(path.dataset.graphFrom),
+        to: Number(path.dataset.graphTo),
+        kind: path.dataset.graphKind ?? "",
+        color: path.dataset.graphColor ?? "",
+        start: { x: start.x, y: start.y },
+        end: { x: end.x, y: end.y },
+        stroke: getComputedStyle(path).stroke,
+        dashed: path.getAttribute("stroke-dasharray"),
+      };
+    });
+    const dots = markers.map((marker, index) => {
+      const dot = marker.querySelector<SVGCircleElement>('[data-graph-dot="true"]');
+      const row = rows[index]?.getBoundingClientRect();
+      return {
+        lane: Number(marker.dataset.lane),
+        head: marker.dataset.head ?? null,
+        upstream: marker.dataset.upstream ?? null,
+        cx: dot === null ? Number.NaN : Number(dot.getAttribute("cx")),
+        cy: dot === null ? Number.NaN : Number(dot.getAttribute("cy")),
+        rowCenter: row === undefined ? Number.NaN : row.top + row.height / 2 - svgBox.top,
+        fill: dot === null ? "" : getComputedStyle(dot).fill,
+        color: dot?.dataset.graphColor ?? null,
+      };
+    });
+
+    const firstRow = rows[0]?.getBoundingClientRect();
+    const gutterPoint =
+      firstRow === undefined
+        ? null
+        : document.elementFromPoint(
+            svgBox.left + svgBox.width / 2,
+            firstRow.top + firstRow.height / 2,
+          );
+
+    return {
+      width: Number(svg.getAttribute("width")),
+      height: Number(svg.getAttribute("height")),
+      rowCount: rows.length,
+      rowHeight: rows[0]?.getBoundingClientRect().height ?? 0,
+      pointerEvents: getComputedStyle(svg).pointerEvents,
+      paths,
+      dots,
+      hitInsideRow:
+        gutterPoint !== null && rows[0] !== undefined
+          ? gutterPoint === rows[0] || rows[0].contains(gutterPoint)
+          : false,
+    };
+  });
+}
+
+/**
+ * Waits until a diff has actually rendered inside the dialog.
+ *
+ * Closing while the read is still in flight is not safe: the dialog is mounted
+ * while loading, and the late result would reopen it over the list.
+ */
+async function waitForDiffContent(window: Page): Promise<void> {
+  await expect(
+    window
+      .locator(
+        '[data-testid^="diff-file-"], [data-testid="diff-empty"], ' +
+          '[data-testid^="binary-"], [data-testid="diff-too-large"]',
+      )
+      .first(),
+  ).toBeVisible({ timeout: 20_000 });
+}
+
+/**
+ * The geometry of every completed interval, as a stable string. Rows above the
+ * last loaded row must not change when the next page is appended.
+ */
+function completedGeometry(reading: GraphReading, beforeLastRow: number): string[] {
+  return reading.paths
+    .filter((path) => path.row < beforeLastRow)
+    .map(
+      (path) =>
+        `${path.row}:${path.from}:${path.to}:${path.kind}:${path.color}:${path.stroke}:` +
+        `${path.start.x},${path.start.y}-${path.end.x},${path.end.y}`,
+    );
+}
+
+/**
+ * Seeds a repository whose first graph page carries a real merge.
+ *
+ * Older trunk first, so the merge and both of its branches sit on page one
+ * (where the fan-out and join can be measured) while older commits stay beyond
+ * the Load more cursor. Two side branches merged in one octopus at the tip also
+ * guarantee a fan-out that keeps running, not only an immediate join, plus a
+ * configured upstream that resolves locally (no network).
+ */
+function seedGraphRepo(dir: string): void {
+  for (let index = 0; index < 31; index += 1) {
+    git(dir, ["commit", "--allow-empty", "-m", `chore: page ${index}`]);
+  }
+  git(dir, ["checkout", "-b", "side"]);
+  writeFileSync(join(dir, "side.txt"), "side\n");
+  git(dir, ["add", "-A"]);
+  git(dir, ["commit", "-m", "feat: side work"]);
+  git(dir, ["checkout", "main"]);
+  git(dir, ["checkout", "-b", "other"]);
+  git(dir, ["commit", "--allow-empty", "-m", "feat: other work"]);
+  git(dir, ["checkout", "main"]);
+  writeFileSync(join(dir, "main.txt"), "main\n");
+  git(dir, ["add", "-A"]);
+  git(dir, ["commit", "-m", "feat: main work"]);
+  git(dir, ["merge", "--no-ff", "side", "other", "-m", "merge: side and other"]);
+  git(dir, ["remote", "add", "origin", "https://example.invalid/repo.git"]);
+  git(dir, ["update-ref", "refs/remotes/origin/main", "HEAD"]);
+  git(dir, ["config", "branch.main.remote", "origin"]);
+  git(dir, ["config", "branch.main.merge", "refs/heads/main"]);
+}
 
 /** Runs git in the project with the env a CI box needs (no prompts, no hooks). */
 function git(projectDir: string, args: readonly string[]): string {
@@ -227,29 +388,7 @@ test.describe("source control", () => {
     const dir = app.projectDir;
     initRepo(dir);
 
-    // A merged side branch, an unrelated branch, and a configured upstream that
-    // resolves locally (no network) so the graph has real lanes and a tracking
-    // pair to label.
-    git(dir, ["checkout", "-b", "side"]);
-    writeFileSync(join(dir, "side.txt"), "side\n");
-    git(dir, ["add", "-A"]);
-    git(dir, ["commit", "-m", "feat: side work"]);
-    git(dir, ["checkout", "main"]);
-    writeFileSync(join(dir, "main.txt"), "main\n");
-    git(dir, ["add", "-A"]);
-    git(dir, ["commit", "-m", "feat: main work"]);
-    git(dir, ["merge", "--no-ff", "side", "-m", "merge: side"]);
-    git(dir, ["branch", "other", "HEAD~2"]);
-    git(dir, ["checkout", "other"]);
-    git(dir, ["commit", "--allow-empty", "-m", "feat: unrelated work"]);
-    git(dir, ["checkout", "main"]);
-    git(dir, ["remote", "add", "origin", "https://example.invalid/repo.git"]);
-    git(dir, ["update-ref", "refs/remotes/origin/main", "HEAD"]);
-    git(dir, ["config", "branch.main.remote", "origin"]);
-    git(dir, ["config", "branch.main.merge", "refs/heads/main"]);
-    for (let index = 0; index < 31; index += 1) {
-      git(dir, ["commit", "--allow-empty", "-m", `chore: page ${index}`]);
-    }
+    seedGraphRepo(dir);
 
     await app.window
       .getByRole("button", { name: /new session/i })
@@ -274,6 +413,57 @@ test.describe("source control", () => {
       elements.map((element) => element.getAttribute("data-testid")),
     );
 
+    // The graph is one pointer-transparent SVG for the whole list, sized by the
+    // shared row pitch, with a stable data contract on every path and marker.
+    const graphBox = await readGraph(history);
+    expect(graphBox).not.toBeNull();
+    const pageOne = graphBox!;
+    expect(pageOne.pointerEvents).toBe("none");
+    expect(pageOne.rowCount).toBe(30);
+    expect(pageOne.rowHeight).toBe(24);
+    expect(pageOne.width).toBe(35);
+    expect(pageOne.height).toBe(pageOne.rowCount * 24);
+    expect(pageOne.paths.length).toBeGreaterThan(0);
+    expect(pageOne.paths.some((path) => path.kind === "fanout")).toBe(true);
+    expect(pageOne.paths.some((path) => path.kind === "join")).toBe(true);
+    expect(pageOne.paths.some((path) => path.kind === "lane")).toBe(true);
+
+    // Endpoints sit on the advertised lane centres and row centres, and a
+    // straight lane keeps one x for the whole interval.
+    for (const path of pageOne.paths) {
+      expect(Math.abs(path.start.x - (4 + path.from * 7))).toBeLessThan(0.5);
+      expect(Math.abs(path.end.x - (4 + path.to * 7))).toBeLessThan(0.5);
+      expect(Math.abs(path.start.y - (path.row * 24 + 12))).toBeLessThan(0.5);
+      const endY = path.kind === "tail" ? (path.row + 1) * 24 : path.row * 24 + 36;
+      expect(Math.abs(path.end.y - endY)).toBeLessThan(0.5);
+      if (path.kind === "lane") expect(path.start.x).toBe(path.end.x);
+      if (path.kind === "tail" || path.kind === "overflow") expect(path.dashed).not.toBeNull();
+    }
+
+    // Dots sit on the same lane centre and the same row centre as the row.
+    expect(pageOne.dots).toHaveLength(30);
+    for (const dot of pageOne.dots) {
+      expect(Math.abs(dot.cx - (4 + dot.lane * 7))).toBeLessThan(0.5);
+      expect(Math.abs(dot.cy - dot.rowCenter)).toBeLessThan(1);
+    }
+
+    // Each lane colour is one resolved theme colour, and two lanes differ.
+    const strokeByColor = new Map<string, string>();
+    for (const path of pageOne.paths) {
+      const known = strokeByColor.get(path.color);
+      if (known === undefined) strokeByColor.set(path.color, path.stroke);
+      else expect(path.stroke).toBe(known);
+    }
+    expect(strokeByColor.get("0")).not.toBe(strokeByColor.get("1"));
+    const laneOneDot = pageOne.dots.find((dot) => dot.color === "1");
+    expect(laneOneDot?.fill).toBe(strokeByColor.get("1"));
+
+    // The gutter is a hit-test hole: the row button still owns every pointer.
+    expect(pageOne.hitInsideRow).toBe(true);
+
+    // Completed geometry and colours must survive appending the next page.
+    const beforeAppend = completedGeometry(pageOne, pageOne.rowCount - 1);
+
     await history.getByRole("button", { name: "Load 30 more" }).click();
     await expect(rows).toHaveCount(total, { timeout: 20_000 });
     const allRows = await rows.evaluateAll((elements) =>
@@ -281,26 +471,117 @@ test.describe("source control", () => {
     );
     expect(new Set(allRows).size).toBe(allRows.length);
     expect(allRows.slice(0, 30)).toEqual(firstPage);
-    await expect(history.getByText("feat: unrelated work").first()).toBeVisible({
+    await expect(history.getByText("feat: other work").first()).toBeVisible({
       timeout: 20_000,
     });
+
+    // Intervals completed before the append are unchanged; only the old bottom
+    // tails resolved into full intervals.
+    const appended = await readGraph(history);
+    expect(appended).not.toBeNull();
+    expect(appended!.rowCount).toBe(total);
+    expect(completedGeometry(appended!, pageOne.rowCount - 1)).toEqual(beforeAppend);
 
     // A ref-only change reaches the renderer through the existing poll and
     // reloads the graph: the tag was not in the first page's decorations, and
     // the reset is announced instead of silently dropping the older pages.
+    // Loading another page scrolls the block to the bottom, so wait for the
+    // decoration to exist first and only then scroll the header into view.
+    // Polling is suspended for an unfocused window, and a previous test's
+    // shutdown can leave this one in the background: focus it before waiting
+    // for the ref poll to deliver the new tag.
+    await app.window.bringToFront();
     git(dir, ["tag", "v2"]);
-    await expect(history.getByTestId("commit-ref-v2")).toBeVisible({ timeout: 20_000 });
+    await expect(history.getByTestId("commit-ref-v2")).toHaveCount(1, { timeout: 30_000 });
+    await history.evaluate((element) => element.scrollTo({ top: 0 }));
+    await expect(history.getByTestId("commit-ref-v2")).toBeVisible();
     await expect(app.window.getByTestId("history-restarted")).toBeVisible();
 
-    // The graph cell must not create horizontal overflow at the rail width.
-    expect(
-      await rows.first().evaluate((element) => element.scrollWidth <= element.clientWidth + 1),
-    ).toBe(true);
+    // No horizontal overflow at the default width, the 200 px floor and the
+    // 560 px ceiling; the keyboard still opens a commit at the floor.
+    const overflowAt = async (): Promise<boolean> =>
+      history.evaluate((element) => element.scrollWidth <= element.clientWidth + 1);
+    expect(await overflowAt()).toBe(true);
 
-    // Keyboard opening still uses the single row button.
+    const resize = app.window.getByTestId("right-rail-resize");
+    await resize.focus();
+    for (let step = 0; step < 6; step += 1) await resize.press("ArrowRight");
+    await expect(resize).toHaveAttribute("aria-valuenow", "200");
+    expect(await overflowAt()).toBe(true);
     await rows.first().focus();
     await app.window.keyboard.press("Enter");
     await expect(app.window.getByTestId("diff-dialog")).toBeVisible({ timeout: 20_000 });
+    await waitForDiffContent(app.window);
+    await app.window.keyboard.press("Escape");
+    await expect(app.window.getByTestId("diff-dialog")).toHaveCount(0);
+
+    for (let step = 0; step < 18; step += 1) await resize.press("ArrowLeft");
+    await expect(resize).toHaveAttribute("aria-valuenow", "560");
+    expect(await overflowAt()).toBe(true);
+
+    // Back to the default width, where the keyboard must open a commit too.
+    for (let step = 0; step < 12; step += 1) await resize.press("ArrowRight");
+    await expect(resize).toHaveAttribute("aria-valuenow", "320");
+    await rows.first().focus();
+    await app.window.keyboard.press("Enter");
+    await expect(app.window.getByTestId("diff-dialog")).toBeVisible({ timeout: 20_000 });
+    await waitForDiffContent(app.window);
+    await app.window.keyboard.press("Escape");
+    await expect(app.window.getByTestId("diff-dialog")).toHaveCount(0);
+  });
+
+  test("resolves graph lane colours from the active light theme", async () => {
+    app = await launchFakeApp({ settings: { theme: "light" } });
+    initRepo(app.projectDir);
+    seedGraphRepo(app.projectDir);
+
+    await app.window
+      .getByRole("button", { name: /new session/i })
+      .first()
+      .click();
+    await expect(app.window.getByLabel("Prompt", { exact: true })).toBeVisible({ timeout: 30_000 });
+    await openRail(app, "source-control");
+    await expect(app.window.locator("html")).toHaveAttribute("data-theme", "light", {
+      timeout: 20_000,
+    });
+
+    const history = app.window.getByTestId("history-block");
+    await expect(history.getByTestId("commit-graph")).toBeVisible({ timeout: 20_000 });
+    const reading = await readGraph(history);
+    expect(reading).not.toBeNull();
+
+    // Every drawn lane resolves the light token for its slot.
+    const tokens = await app.window.evaluate(() => {
+      const resolve = (name: string): string => {
+        const probe = document.createElement("span");
+        probe.style.color = `var(${name})`;
+        document.body.appendChild(probe);
+        const value = getComputedStyle(probe).color;
+        probe.remove();
+        return value;
+      };
+      return {
+        lanes: [1, 2, 3, 4].map((index) => resolve(`--color-graph-lane-${index}`)),
+        accent: resolve("--color-accent"),
+        info: resolve("--color-info"),
+      };
+    });
+    expect(new Set(tokens.lanes).size).toBe(4);
+    // Lane hues must stay clear of the HEAD fill and the upstream ring.
+    expect(tokens.lanes).not.toContain(tokens.accent);
+    expect(tokens.lanes).not.toContain(tokens.info);
+
+    const strokeByColor = new Map<string, string>();
+    for (const path of reading!.paths) {
+      const known = strokeByColor.get(path.color);
+      if (known === undefined) strokeByColor.set(path.color, path.stroke);
+      else expect(path.stroke).toBe(known);
+    }
+    for (const [color, stroke] of strokeByColor) {
+      if (color === "neutral") continue;
+      expect(stroke).toBe(tokens.lanes[Number(color)]);
+    }
+    expect(reading!.hitInsideRow).toBe(true);
   });
 
   test("offers the AI commit controls and opens the model picker", async () => {
