@@ -107,6 +107,21 @@ describe("createNodeGitRunner", () => {
     );
     expect(result.stdout.length).toBeLessThanOrEqual(1000);
     expect(result.code).toBe(0);
+    // The overflow is reported, not silently presented as a complete read.
+    expect(result.stdoutTruncated).toBe(true);
+  });
+
+  it("reports no truncation for a stream that fits the cap", async () => {
+    const runner = createNodeGitRunner({
+      executable: NODE,
+      baseArgs: [],
+      maxBufferBytes: 1000,
+    });
+    const result = await runner.run(process.cwd(), ["-e", "process.stdout.write('small')"], {
+      timeoutMs: 10_000,
+    });
+    expect(result.stdout).toBe("small");
+    expect(result.stdoutTruncated).toBe(false);
   });
 });
 

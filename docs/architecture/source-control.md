@@ -6,15 +6,18 @@ both. The user-facing guide is [`../guide/git-and-checkpoints.md`](../guide/git-
 
 ## The two engines
 
-| Module               | Job                                                                                                       | Depends on                                                     |
-| -------------------- | --------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- |
-| `src/git/**`         | Read a repository (`repo`, `status`, `diff`) and run one validated action from a closed union (`service`) | an injected `GitRunner`; nothing else                          |
-| `src/checkpoints/**` | Snapshot an arbitrary folder into a **shadow** repository, list/restore/prune it                          | an injected `GitRunner`, a `CheckpointFs`, a `CheckpointTrash` |
+| Module               | Job                                                                                                       | Depends on                                                                                          |
+| -------------------- | --------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| `src/git/**`         | Read a repository (`repo`, `status`, `diff`) and run one validated action from a closed union (`service`) | an injected `GitRunner`, a per-work-tree `GitMetadataProbe`, a trash port, an untracked-file reader |
+| `src/checkpoints/**` | Snapshot an arbitrary folder into a **shadow** repository, list/restore/prune it                          | an injected `GitRunner`, a `CheckpointFs`, a `CheckpointTrash`                                      |
 
 Neither imports `electron` (`tests/architecture/no-electron-in-core.test.ts` adds
 both to `CORE_DIRS`), neither reads `node:fs` directly (the Node adapters live in
 `src/git/runner.ts` and `src/checkpoints/fs.ts`), and neither is allowed to throw
 across the IPC boundary: a failure is a **value** with a code and a fix sentence.
+The per-work-tree metadata probe is a port in exactly that sense: `probeOperation`
+asks only for `"file" | "directory" | "other" | null`, and `src/main/index.ts`
+implements it with `stat`. The engine itself still never reads the filesystem.
 
 Two services sit above them in main and are equally Electron-free, because
 everything platform-shaped arrives as a port:
@@ -62,10 +65,93 @@ state, so staging is whole-file from the Changes row. The engine only sees the
 read through the injected `readUntrackedFile` port (`src/main/index.ts` wires the
 shared `createNodeWorkspaceIo`), so `src/git/**` stays filesystem-free.
 
-The two groups are rendered in **path order** (`orderFiles` in
-`rail/changes-view.ts`), not git's order. Sorting is a view decision: the engine
-stays faithful to git's output, while the rail matches VS Code's SCM list and
-stops untracked files from being appended below a long list of modifications.
+The staged, changed and conflict groups are each rendered in **path order**
+(`orderFiles` in `rail/changes-view.ts`), not git's order. Sorting is a view
+decision: the engine stays faithful to git's output, while the rail matches
+VS Code's SCM list and stops untracked files from being appended below a long
+list of modifications.
+
+## Reading during an operation
+
+Repository discovery and operation detection are separate. `readRepo()` resolves
+the layout and identity unconditionally; it no longer rejects a repository
+because a marker exists. The per-work-tree Git directory comes from
+`git rev-parse --absolute-git-dir` (with a checked `--git-dir` fallback resolved
+against the invocation directory for an old binary). Pi Desktop never guesses
+`<root>/.git` and never reads markers from the common Git directory, because a
+linked worktree keeps its markers elsewhere.
+
+`probeOperation()` then stats the fixed per-work-tree markers through the
+injected `GitMetadataProbe` — one `stat` each, no git subprocesses — in this
+precedence order:
+
+| Marker             | `GitRepoOperation` | Why it is checked there                                      |
+| ------------------ | ------------------ | ------------------------------------------------------------ |
+| `rebase-merge/`    | `rebase`           | a rebase may also leave a nested MERGE_HEAD/CHERRY_PICK_HEAD |
+| `rebase-apply/`    | `rebase-apply`     | also covers `git am`                                         |
+| `MERGE_HEAD`       | `merge`            |                                                              |
+| `CHERRY_PICK_HEAD` | `cherry-pick`      |                                                              |
+| `REVERT_HEAD`      | `revert`           |                                                              |
+| `sequencer/todo`   | `sequencer`        | a multi-commit pick/revert between individual commits        |
+
+A bare `sequencer/` directory, `AUTO_MERGE`, `REBASE_HEAD`, bisect files and
+lock files are **not** operations. `null` is verified absence; `unknown` means
+the Git directory or a marker could not be checked, and is never reported as a
+merge. The snapshot carries `repo.operation` (`GitRepoOperation | null`), and
+`sanitizeRepoInfo` keeps a valid enum value or explicit `null`, mapping anything
+else to `unknown`.
+
+**Reads stay independent of the markers.** Status, stashes, branch, log, normal
+diffs, HEAD message and commit context do not consult `repo.operation`; a merge,
+rebase, cherry-pick or revert therefore shows a readable rail. A repository that
+is discoverable but whose `git status` fails for another reason gets
+`reason: "status_failed"` with the classified `statusError` — never
+`not_a_repo`, and never an Init button.
+
+**Writes are refused by one engine guard.** `service.action()` probes operation
+state freshly _inside_ the canonical repo-root write queue, before dispatch and
+before any checkpoint/trash hook, and refuses the whole action union with
+`operation_in_progress` (a confirmed marker) or `operation_check_failed`
+(`unknown`). Both are recoverable: finish or abort in a terminal, or check
+repository access and refresh. Destructive actions that separate the guard from
+the write (safety snapshot, membership preflight, the push retry, each trash
+move) recheck before proceeding. The renderer disables the same entry points,
+but the engine guard is authoritative for a stale view or a direct IPC request.
+This orders Pi Desktop's own writes only: Git's required locks still apply, and
+the app does not claim to eliminate a race with a terminal process.
+
+**Optional locks are off.** The runner exports `GIT_OPTIONAL_LOCKS=0`, so a read
+normally does not need `index.lock`; on Git 2.15+ a status read stays usable
+while another process holds one. A read that genuinely fails is still reported
+as `status_failed` (with `index_locked` when Git says so), never as a clean
+tree. A mutation that needs the lock fails with `index_locked`, and the app
+never removes a lock it did not create.
+
+## Unmerged paths and their diffs
+
+`git status --porcelain=v2` reports an unmerged path as a `u` record. `parseStatus`
+routes those records out of `staged`/`changed` into `conflicts: GitFileEntry[]`
+and counts each one once in `totalChanged`; `conflictCount` is the
+pre-truncation count, so a conflict beyond the display cap still blocks a commit
+and never reads as clean. `worktreeMissing` comes from the `<mW>` field
+(`000000`), which suppresses _Open file_ for a deletion. `sanitizeGitSnapshot`
+caps and re-sanitizes the list and keeps `conflictCount >= conflicts.length`.
+
+Conflicts are not ordinary stage targets. `stage-conflict` is a separate action
+with one path, validated by `isSafeRepoPath`; the renderer asks for confirmation
+that it stages the file's current contents **or records its deletion**, and the
+service re-reads `git ls-files --unmerged` for that exact literal path and
+verifies operation absence before `git add`. Ordinary stage/unstage/discard,
+hunks and commits refuse an unmerged target. There is no ours/theirs control and
+no merge editor.
+
+`git diff` has no ordinary unified output for an unmerged path (it prints a
+combined `diff --cc` section or a `* Unmerged path` line). The service probes the
+live unmerged index for staged/working reads and answers with
+`conflicted: true`, `conflictedPaths` (bounded, display-safe) and a fixed
+`conflictMessage`; a targeted conflict has no hunks, and an aggregate read keeps
+every readable regular file and names the paths it could not show. Historical
+diffs are not probed, so the same path read from a commit stays ordinary.
 
 ## Never touch the project's `.git`
 

@@ -37,6 +37,7 @@ function snapshot(overrides: Partial<GitSnapshot> = {}): GitSnapshot {
       behind: 0,
       remotes: [],
       identity: { name: "Ada", email: "ada@example.com", source: "global" },
+      operation: null,
     },
     ...overrides,
   };
@@ -119,6 +120,77 @@ describe("loading snapshots", () => {
   it("ignores a payload without a project path", () => {
     useAppStore.getState().applyGitSnapshot({ available: true });
     expect(Object.keys(useAppStore.getState().git)).toEqual([]);
+  });
+
+  it("round-trips a repo operation through sanitization", () => {
+    useAppStore
+      .getState()
+      .applyGitSnapshot(snapshot({ repo: { ...snapshot().repo!, operation: "rebase" } }));
+    expect(useAppStore.getState().git[PROJECT]?.repo?.operation).toBe("rebase");
+
+    // A pushed payload goes through the same sanitizer; the enum survives.
+    useAppStore.getState().applyGitSnapshot({
+      ...snapshot(),
+      repo: { ...snapshot().repo!, operation: "not-a-real-operation" },
+    });
+    expect(useAppStore.getState().git[PROJECT]?.repo?.operation).toBe("unknown");
+  });
+
+  it("round-trips conflicts, their pre-cap count, a deletion signal and the operation", () => {
+    const conflicted = snapshot({
+      repo: { ...snapshot().repo!, operation: "merge" },
+      conflicts: [
+        {
+          path: "src/a.ts",
+          origPath: null,
+          status: "conflicted",
+          staged: false,
+          unstaged: false,
+          worktreeMissing: true,
+        },
+      ],
+      conflictCount: 4,
+      totalChanged: 4,
+    });
+    useAppStore.getState().applyGitSnapshot(conflicted);
+
+    const applied = useAppStore.getState().git[PROJECT];
+    expect(applied?.conflicts).toHaveLength(1);
+    expect(applied?.conflicts[0]?.worktreeMissing).toBe(true);
+    expect(applied?.conflictCount).toBe(4);
+    expect(applied?.totalChanged).toBe(4);
+    expect(applied?.repo?.operation).toBe("merge");
+
+    // Re-applying the store's own sanitized value is lossless for all four.
+    useAppStore.getState().applyGitSnapshot(applied);
+    const again = useAppStore.getState().git[PROJECT];
+    expect(again?.conflicts).toEqual(applied?.conflicts);
+    expect(again?.conflictCount).toBe(4);
+    expect(again?.totalChanged).toBe(4);
+    expect(again?.repo?.operation).toBe("merge");
+  });
+
+  it("round-trips a status failure and clears it on a successful read", () => {
+    const statusError = {
+      code: "index_locked" as const,
+      message: "fatal: Unable to create index.lock: File exists.",
+      fix: "Close the other git process.",
+      recoverable: true,
+    };
+    useAppStore.getState().applyGitSnapshot({
+      ...emptyGitSnapshot(PROJECT, "status_failed"),
+      statusError,
+    });
+    expect(useAppStore.getState().git[PROJECT]?.reason).toBe("status_failed");
+    expect(useAppStore.getState().git[PROJECT]?.statusError).toEqual(statusError);
+
+    // Re-applying the sanitized value is lossless.
+    useAppStore.getState().applyGitSnapshot(useAppStore.getState().git[PROJECT]);
+    expect(useAppStore.getState().git[PROJECT]?.statusError).toEqual(statusError);
+
+    useAppStore.getState().applyGitSnapshot(snapshot());
+    expect(useAppStore.getState().git[PROJECT]?.available).toBe(true);
+    expect(useAppStore.getState().git[PROJECT]?.statusError).toBeUndefined();
   });
 
   it("surfaces an operation error carried by a snapshot", () => {

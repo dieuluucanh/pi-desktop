@@ -77,13 +77,18 @@ export interface GitPushService {
  * Everything that means something to the rail, and nothing that does not:
  * `fetchedAt` is excluded on purpose (it changes on every read), and the
  * operation `error` is excluded too, because a failure already pushed its own
- * result and re-pushing it would resurrect a dismissed banner.
+ * result and re-pushing it would resurrect a dismissed banner. `statusError` is
+ * included: a read that starts or stops failing is a state the rail must hear,
+ * and a successful read must clear the old one. `repo.operation` is included so
+ * a marker appearing or clearing with an otherwise identical status still
+ * reaches the renderer.
  */
 function signatureOf(snapshot: GitSnapshot): string {
   return JSON.stringify({
     available: snapshot.available,
     reason: snapshot.reason ?? null,
     message: snapshot.message ?? null,
+    statusError: snapshot.statusError ?? null,
     repo: snapshot.repo
       ? {
           root: snapshot.repo.root,
@@ -95,10 +100,13 @@ function signatureOf(snapshot: GitSnapshot): string {
           ahead: snapshot.repo.ahead,
           behind: snapshot.repo.behind,
           identity: snapshot.repo.identity,
+          operation: snapshot.repo.operation,
         }
       : null,
     staged: snapshot.staged,
     changed: snapshot.changed,
+    conflicts: snapshot.conflicts,
+    conflictCount: snapshot.conflictCount,
     truncated: snapshot.truncated,
     totalChanged: snapshot.totalChanged,
     stashes: snapshot.stashes,

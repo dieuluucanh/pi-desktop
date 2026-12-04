@@ -45,6 +45,7 @@ import { DEFAULT_RAIL_SPLIT, type RailSplitPrefs } from "../../../shared/rail";
 import { useAppStore } from "../state/app-store";
 import { BlockSplitter } from "./BlockSplitter";
 import { ChangesSection } from "./ChangesSection";
+import { operationNotice } from "./changes-view";
 import { CommitBox } from "./CommitBox";
 import { GitBranchRow, GitSyncNote, GitSyncStatus, StashList } from "./GitSection";
 import { HistorySection } from "./HistorySection";
@@ -63,6 +64,10 @@ export function SourceControlPanel({ projectPath }: SourceControlPanelProps) {
   // re-render this panel, and `undefined` is the one true "loading" state.
   const snapshot = useAppStore((state) => state.git[projectPath]);
   const logPage = useAppStore((state) => state.gitLog[projectPath]);
+  // One notice for the displayed project, above the branch row. Healthy
+  // snapshots have `operation: null` and render nothing at all.
+  const operation = snapshot?.available ? (snapshot.repo?.operation ?? null) : null;
+  const notice = operationNotice(operation);
 
   const sourceControlScroll = useScrollMemory({
     key: `source-control:${projectPath}`,
@@ -94,6 +99,16 @@ export function SourceControlPanel({ projectPath }: SourceControlPanelProps) {
         style={{ flex: flex[0] }}
         data-testid={blockTestId("source-control")}
       >
+        {notice ? (
+          <div
+            className="mx-3 mt-2 rounded-sm border border-warn/40 bg-warn/10 px-2 py-1 text-[11px] text-warn"
+            role="status"
+            data-testid="git-operation-notice"
+          >
+            <p className="font-medium">{notice.title}</p>
+            <p className="mt-0.5 text-ink-muted">{notice.body}</p>
+          </div>
+        ) : null}
         <GitBranchRow projectPath={projectPath} />
         <GitSyncStatus projectPath={projectPath} />
         <GitSyncNote projectPath={projectPath} />

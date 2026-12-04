@@ -58,6 +58,73 @@ function git(projectDir: string, args: readonly string[]): string {
   });
 }
 
+/**
+ * Runs git and keeps a non-zero exit (a conflicted merge is an expected one).
+ * A command that could not run at all (missing binary, spawn failure) is not a
+ * git failure and is re-thrown, so `code !== 0` always means git ran.
+ */
+function gitTry(
+  projectDir: string,
+  args: readonly string[],
+): { code: number; stdout: string; stderr: string } {
+  try {
+    return { code: 0, stdout: git(projectDir, args), stderr: "" };
+  } catch (error) {
+    const failure = error as { status?: number; stdout?: string; stderr?: string };
+    if (typeof failure.status !== "number") throw error;
+    return {
+      code: failure.status,
+      stdout: failure.stdout ?? "",
+      stderr: failure.stderr ?? "",
+    };
+  }
+}
+
+/**
+ * Performs the expected conflicting merge and proves it really conflicted:
+ * git ran and failed with a CONFLICT, `MERGE_HEAD` exists and the index has
+ * unmerged stages. A spawn failure or an unrelated git error cannot pass.
+ */
+function conflictingMerge(projectDir: string): void {
+  const result = gitTry(projectDir, ["merge", "side"]);
+  expect(result.code).not.toBe(0);
+  expect(result.stdout).toMatch(/CONFLICT/);
+  expect(existsSync(join(projectDir, ".git", "MERGE_HEAD"))).toBe(true);
+  expect(git(projectDir, ["ls-files", "-u"]).trim().length).toBeGreaterThan(0);
+}
+
+interface RepoBytes {
+  head: string;
+  headRef: string;
+  refs: string;
+  index: string | null;
+  mergeHead: string | null;
+  mergeMsg: string | null;
+  unmerged: string;
+  worktreeReadme: string | null;
+}
+
+/**
+ * The raw repository bytes an app read must never change: HEAD/ref identity,
+ * the index and operation-marker files byte-for-byte, the unmerged stages and
+ * the work-tree file (whose conflict markers must survive too).
+ */
+function repoBytes(projectDir: string): RepoBytes {
+  const gitDir = join(projectDir, ".git");
+  const rawOrNull = (path: string): string | null =>
+    existsSync(path) ? readFileSync(path).toString("base64") : null;
+  return {
+    head: git(projectDir, ["rev-parse", "HEAD"]).trim(),
+    headRef: git(projectDir, ["rev-parse", "--symbolic-full-name", "HEAD"]).trim(),
+    refs: git(projectDir, ["for-each-ref", "--format=%(refname) %(objectname)"]),
+    index: rawOrNull(join(gitDir, "index")),
+    mergeHead: rawOrNull(join(gitDir, "MERGE_HEAD")),
+    mergeMsg: rawOrNull(join(gitDir, "MERGE_MSG")),
+    unmerged: git(projectDir, ["ls-files", "-u"]),
+    worktreeReadme: rawOrNull(join(projectDir, "README.md")),
+  };
+}
+
 /** Turns the seeded project into a repository with one commit. */
 function initRepo(projectDir: string): void {
   git(projectDir, ["init", "-b", "main"]);
@@ -386,6 +453,169 @@ test.describe("source control", () => {
     expect(git(app.projectDir, ["ls-files", "--error-unmatch", "feature/new/deep.ts"])).toContain(
       "feature/new/deep.ts",
     );
+  });
+
+  test("reads a conflicted merge without mutating it and recovers in the open panel", async () => {
+    app = await launchFakeApp();
+    initRepo(app.projectDir);
+
+    // One regular file, committed before the operation: its later edit is an
+    // ordinary work-tree diff that must stay readable *beside* the conflict.
+    writeFileSync(join(app.projectDir, "notes.txt"), "one\n", "utf8");
+    git(app.projectDir, ["add", "notes.txt"]);
+    git(app.projectDir, ["commit", "-m", "chore: notes"]);
+
+    // A real conflicting merge, with both sides moving README.
+    git(app.projectDir, ["checkout", "-b", "side"]);
+    writeFileSync(join(app.projectDir, "README.md"), "# E2E project\n\nside\n", "utf8");
+    git(app.projectDir, ["commit", "-am", "feat: side"]);
+    git(app.projectDir, ["checkout", "main"]);
+    writeFileSync(join(app.projectDir, "README.md"), "# E2E project\n\nmain\n", "utf8");
+    git(app.projectDir, ["commit", "-am", "feat: main"]);
+    conflictingMerge(app.projectDir);
+    // An unrelated work-tree edit, not part of the merge.
+    writeFileSync(join(app.projectDir, "notes.txt"), "two\n", "utf8");
+    // The repository exactly as the conflict left it, before the app opens the
+    // panel: raw index/MERGE_HEAD bytes, HEAD/refs and the work-tree markers.
+    const pristine = repoBytes(app.projectDir);
+    expect(pristine.mergeHead).not.toBeNull();
+    expect(pristine.unmerged.trim().length).toBeGreaterThan(0);
+    expect(Buffer.from(pristine.worktreeReadme ?? "", "base64").toString("utf8")).toContain(
+      "<<<<<<<",
+    );
+
+    await app.window
+      .getByRole("button", { name: /new session/i })
+      .first()
+      .click();
+    await expect(app.window.getByLabel("Prompt", { exact: true })).toBeVisible({ timeout: 30_000 });
+    // Creating the session must not have touched the repository either.
+    const beforeOpen = repoBytes(app.projectDir);
+    expect(beforeOpen).toEqual(pristine);
+    await openRail(app, "source-control");
+
+    // The branch is still named, the operation is explained in one sentence,
+    // and the old "Git is busy"/unavailable placeholder is gone.
+    await expect(app.window.getByTestId("git-branch")).toContainText("main", { timeout: 20_000 });
+    const notice = app.window.getByTestId("git-operation-notice");
+    await expect(notice).toBeVisible({ timeout: 20_000 });
+    await expect(notice).toHaveAttribute("role", "status");
+    await expect(notice).toContainText(/merge in progress/i);
+    await expect(notice).toContainText(/read-only until you finish or abort it in a terminal/i);
+    await expect(app.window.getByText(/git is busy/i)).toHaveCount(0);
+    await expect(app.window.getByTestId("changes-empty")).toHaveCount(0);
+    await expect(app.window.getByTestId("history-empty")).toHaveCount(0);
+
+    // One conflict row (grouped, not duplicated into staged/changed) and the
+    // ordinary change are both readable.
+    const conflicts = app.window.getByTestId("changes-group-conflicts");
+    await expect(conflicts).toBeVisible({ timeout: 20_000 });
+    const conflictRow = conflicts.getByTestId("change-row-README.md");
+    await expect(conflictRow).toBeVisible();
+    // The conflict row carries the conflict tone (`!`), not the untracked `U`.
+    await expect(app.window.getByTestId("status-README.md")).toHaveText("!");
+    await expect(app.window.getByTestId("status-README.md")).toHaveAttribute("title", "conflicted");
+    const regularRow = app.window.getByTestId("change-row-notes.txt");
+    await expect(regularRow).toBeVisible();
+    const rendered = await app.window.locator('[data-testid^="change-row-"]').count();
+    expect(rendered).toBeGreaterThanOrEqual(2);
+    await expect(app.window.getByTestId("changes-count")).toHaveText(String(rendered));
+
+    // Actual history, read while the merge is paused.
+    const history = app.window.getByTestId("history-block");
+    await expect(history.getByText(/chore: seed/).first()).toBeVisible({ timeout: 20_000 });
+    await expect(history.getByText(/chore: notes/).first()).toBeVisible();
+    await expect(history.getByText(/feat: main/).first()).toBeVisible();
+
+    // Every write entry point the rail offers is disabled: row stage, the
+    // deliberate conflict stage, sync, and the commit button's aria state.
+    await expect(regularRow.getByRole("button", { name: "Stage notes.txt" })).toBeDisabled();
+    await expect(
+      conflictRow.getByRole("button", { name: "Stage conflict in README.md" }),
+    ).toBeDisabled();
+    await expect(app.window.getByRole("button", { name: /^fetch/i })).toBeDisabled();
+    // The tooltip proves the *operation* is why sync is blocked, not a missing
+    // remote or an absent upstream.
+    await expect(app.window.getByRole("button", { name: /^fetch/i })).toHaveAttribute(
+      "title",
+      /read-only until you finish or abort/i,
+    );
+    await expect(app.window.getByRole("button", { name: /^pull/i })).toBeDisabled();
+    await expect(app.window.getByRole("button", { name: /^push/i })).toBeDisabled();
+    await expect(
+      app.window.getByRole("button", { name: /commit (all|staged)|^commit$/i }).first(),
+    ).toHaveAttribute("aria-disabled", "true");
+
+    // App reads must not touch the index, HEAD, refs or the marker. `beforeOpen`
+    // was captured before the panel opened; compare raw bytes after the reads.
+
+    // A regular file diff alongside the conflict.
+    await app.window.getByTestId("change-path-notes.txt").click();
+    const regularDiff = app.window.getByTestId("diff-file-notes.txt");
+    await expect(regularDiff).toBeVisible({ timeout: 15_000 });
+    await expect(regularDiff).toContainText("two");
+    await expect(app.window.getByRole("button", { name: /stage hunk/i })).toHaveCount(0);
+    await app.window.getByRole("button", { name: "Close diff" }).click();
+
+    // The targeted conflict is a typed notice, never a fake unified patch.
+    await app.window.getByTestId("change-path-README.md").click();
+    const conflictNotice = app.window.getByTestId("diff-conflicts");
+    await expect(conflictNotice).toBeVisible({ timeout: 15_000 });
+    await expect(conflictNotice).toContainText(/unresolved conflicts/i);
+    await expect(conflictNotice).toContainText(/editor or a terminal/i);
+    await expect(app.window.getByTestId("diff-conflict-paths")).toContainText("README.md");
+    await expect(app.window.getByRole("button", { name: /stage hunk/i })).toHaveCount(0);
+    await app.window.getByRole("button", { name: "Close diff" }).click();
+
+    // Byte-for-byte: the index, MERGE_HEAD/MERGE_MSG, HEAD/refs, unmerged stages
+    // and the work-tree conflict markers all survive status, history and diffs.
+    expect(repoBytes(app.projectDir)).toEqual(beforeOpen);
+    expect(readFileSync(join(app.projectDir, "README.md"), "utf8")).toContain("<<<<<<<");
+
+    // Finish it outside the app; the *same open panel* must recover through its
+    // watched poll, with no restart and no click.
+    git(app.projectDir, ["merge", "--abort"]);
+    await expect(notice).toHaveCount(0, { timeout: 30_000 });
+    await expect(conflicts).toHaveCount(0, { timeout: 30_000 });
+    await expect(regularRow).toBeVisible();
+    await expect(app.window.getByTestId("git-branch")).toContainText("main");
+
+    // Re-enter the same conflict externally, then prove the panel's own Refresh
+    // control — not the 5 s poll — is what observes it. Stop main's poll for this
+    // folder through the product's own watch IPC, so with polling genuinely off
+    // only the panel's Refresh control can make the change visible.
+    await app.window.evaluate(
+      (projectPath) =>
+        (
+          window as unknown as {
+            pi: { git: { watch: (path: string, enabled: boolean) => Promise<boolean> } };
+          }
+        ).pi.git.watch(projectPath, false),
+      app.projectDir,
+    );
+    // Longer than one poll interval: a stopped poll cannot deliver anything.
+    await app.window.waitForTimeout(6_000);
+    conflictingMerge(app.projectDir);
+    await app.window.waitForTimeout(6_000);
+    await expect(notice).toHaveCount(0);
+    await expect(conflicts).toHaveCount(0);
+    await app.window.getByRole("button", { name: "Refresh changes" }).click();
+    await expect(notice).toBeVisible({ timeout: 15_000 });
+    await expect(conflicts).toBeVisible({ timeout: 15_000 });
+
+    // And a manual refresh observes the second recovery as well.
+    git(app.projectDir, ["merge", "--abort"]);
+    await app.window.getByRole("button", { name: "Refresh changes" }).click();
+    await expect(notice).toHaveCount(0, { timeout: 15_000 });
+    await expect(conflicts).toHaveCount(0, { timeout: 15_000 });
+
+    // Writes are enabled again in the same panel: the ordinary stage reaches
+    // the real index.
+    await regularRow.getByRole("button", { name: "Stage notes.txt" }).click();
+    await expect(
+      app.window.getByTestId("changes-group-staged").getByTestId("change-row-notes.txt"),
+    ).toBeVisible({ timeout: 15_000 });
+    expect(git(app.projectDir, ["diff", "--cached", "--name-only"]).trim()).toBe("notes.txt");
   });
 });
 

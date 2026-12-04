@@ -44,6 +44,7 @@ import { COMMIT_MESSAGE_MAX_HEIGHT_PX, useAutoGrowTextarea } from "../ui/auto-gr
 import { CommitModelMenu } from "./CommitModelMenu";
 import { RailMenuItem } from "./RailMenuItem";
 import { useAppStore } from "../state/app-store";
+import { gitWriteBlockReason, gitWritesBlocked } from "./changes-view";
 import {
   commitBlockedNotice,
   commitReadiness,
@@ -102,6 +103,18 @@ export function CommitBox({ projectPath }: CommitBoxProps) {
   // Nothing to commit from a folder git cannot serve.
   if (!snapshot?.available) return null;
 
+  // An active (or unverifiable) operation blocks every write here: committing,
+  // amending, auto-staging and saving identity. The draft and a running
+  // generation survive; the generation can still be cancelled.
+  const blocked = gitWritesBlocked(snapshot);
+  const blockReason = gitWriteBlockReason(snapshot);
+
+  /** The live reason a write is blocked, or null when it may proceed. */
+  const liveBlockReason = (): string | null => {
+    const live = useAppStore.getState().git[projectPath];
+    return gitWritesBlocked(live) ? gitWriteBlockReason(live) : null;
+  };
+
   const identity = snapshot.repo?.identity ?? null;
   const readiness = commitReadiness(snapshot, message, identity);
   const count = messageCount(message);
@@ -132,6 +145,10 @@ export function CommitBox({ projectPath }: CommitBoxProps) {
     }
     // A commit in flight owns the box; generating into it would race the click.
     if (busy) return;
+    if (blocked) {
+      toast.warning(liveBlockReason() ?? blockReason);
+      return;
+    }
     if (snapshot.staged.length === 0) {
       // Staged-only, like `/commit` and unlike `/commit -a`: never stage here.
       toast.warning("Stage the changes you want to commit first.");
@@ -147,6 +164,13 @@ export function CommitBox({ projectPath }: CommitBoxProps) {
 
   const submit = async (): Promise<void> => {
     if (busy) return;
+    const blockedReason = liveBlockReason();
+    if (blockedReason) {
+      // The operation notice above is the explanation; the click gets the same
+      // truthful sentence so a keyboard commit is not silently ignored.
+      toast.warning(blockedReason);
+      return;
+    }
     if (!readiness.canCommit) {
       // The box spends no row on advice (2026-10-30 project-scoped rail plan): a
       // permanent "Write a commit message" beside an empty textarea is noise in a
@@ -182,6 +206,11 @@ export function CommitBox({ projectPath }: CommitBoxProps) {
   };
 
   const onAmendChange = async (next: boolean): Promise<void> => {
+    const blockedReason = liveBlockReason();
+    if (blockedReason) {
+      toast.warning(blockedReason);
+      return;
+    }
     setAmend(next);
     setOptionsOpen(false);
     if (!next) return;
@@ -191,6 +220,11 @@ export function CommitBox({ projectPath }: CommitBoxProps) {
 
   const saveIdentity = async (): Promise<void> => {
     if (!consent || busy) return;
+    const blockedReason = liveBlockReason();
+    if (blockedReason) {
+      toast.warning(blockedReason);
+      return;
+    }
     setBusy(true);
     try {
       const result = await runGitAction(projectPath, {
@@ -238,14 +272,17 @@ export function CommitBox({ projectPath }: CommitBoxProps) {
             variant="ghost"
             data-testid="commit-generate"
             aria-label={generating ? "Cancel commit message generation" : "Generate commit message"}
+            // A commit in flight owns the box, and a cancellable run is never
+            // disabled: the second click is the abort. Without a live run, an
+            // operation blocks starting a new generation.
+            disabled={busy || (blocked && !generating)}
             title={
               generating
                 ? "Cancel the generation that is running"
-                : `Generate from staged changes (${modelLabel})`
+                : blocked
+                  ? blockReason
+                  : `Generate from staged changes (${modelLabel})`
             }
-            // A commit in flight owns the box, and a cancellable run is never
-            // disabled: the second click is the abort.
-            disabled={busy}
             onClick={startGeneration}
           >
             {generating ? (
@@ -335,6 +372,11 @@ export function CommitBox({ projectPath }: CommitBoxProps) {
           <RailMenuItem
             ariaLabel={identity ? "Change identity" : "Set identity"}
             onSelect={() => {
+              const blockedReason = liveBlockReason();
+              if (blockedReason) {
+                toast.warning(blockedReason);
+                return;
+              }
               setOptionsOpen(false);
               setIdentityOpen(true);
             }}
@@ -413,7 +455,9 @@ export function CommitBox({ projectPath }: CommitBoxProps) {
               size="sm"
               variant="secondary"
               type="submit"
-              disabled={!consent || name.trim().length === 0 || email.trim().length === 0 || busy}
+              disabled={
+                !consent || name.trim().length === 0 || email.trim().length === 0 || busy || blocked
+              }
             >
               Save identity
             </Button>

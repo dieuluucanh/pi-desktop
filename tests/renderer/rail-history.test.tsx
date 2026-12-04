@@ -59,6 +59,7 @@ function snapshot(overrides: Partial<GitSnapshot> = {}): GitSnapshot {
       behind: 0,
       remotes: ["origin"],
       identity: { name: "Ada", email: "ada@example.com", source: "global" },
+      operation: null,
     },
     ...overrides,
   };
@@ -571,5 +572,109 @@ describe("empty states", () => {
     expect(
       screen.queryByRole("button", { name: "Refresh commit history" }),
     ).not.toBeInTheDocument();
+  });
+});
+
+describe("read failures", () => {
+  it("refreshes Git status on retry, then loads the recovered history", async () => {
+    const failed: GitSnapshot = {
+      ...emptyGitSnapshot(PROJECT, "status_failed"),
+      statusError: {
+        code: "index_locked",
+        message: "fatal: Unable to create index.lock: File exists.",
+        fix: "Close the other git process.",
+        recoverable: true,
+      },
+    };
+    handles = installBridge({
+      git: failed,
+      gitRefresh: snapshot(),
+      gitLog: [commit()],
+    });
+    useAppStore.setState({
+      prefs: { ...DEFAULT_PREFS, drafts: {} },
+      git: { [PROJECT]: failed },
+      gitLog: {},
+      gitErrors: {},
+    });
+    render(<HistorySection projectPath={PROJECT} />);
+
+    const empty = screen.getByTestId("history-empty");
+    expect(empty).toHaveTextContent(/index\.lock/);
+    expect(empty).toHaveTextContent(/Close the other git process/);
+    // A log read while unavailable would use a null key and change nothing.
+    expect(handles.gitCalls.some((call) => call.kind === "log")).toBe(false);
+
+    await userEvent.click(screen.getByTestId("history-retry"));
+
+    await waitFor(() =>
+      expect(handles.gitCalls.some((call) => call.kind === "refresh")).toBe(true),
+    );
+    await waitFor(() => expect(useAppStore.getState().git[PROJECT]?.available).toBe(true));
+    // The recovery effect then loads the first page with the real key.
+    await waitFor(() =>
+      expect(handles.gitCalls.find((call) => call.kind === "log")?.payload).toEqual({
+        limit: HISTORY_PAGE_SIZE,
+      }),
+    );
+    expect(await screen.findByText("feat: add the rail")).toBeInTheDocument();
+  });
+
+  it("refreshes Git status from the header while unavailable", async () => {
+    const failed: GitSnapshot = {
+      ...emptyGitSnapshot(PROJECT, "status_failed"),
+      statusError: {
+        code: "index_locked",
+        message: "fatal: Unable to create index.lock: File exists.",
+        fix: "Close the other git process.",
+        recoverable: true,
+      },
+    };
+    handles = installBridge({ git: failed, gitRefresh: snapshot(), gitLog: [commit()] });
+    useAppStore.setState({
+      prefs: { ...DEFAULT_PREFS, drafts: {} },
+      git: { [PROJECT]: failed },
+      gitLog: {},
+      gitErrors: {},
+    });
+    render(<HistorySection projectPath={PROJECT} />);
+
+    // Nothing was read from the log while the snapshot was unavailable.
+    expect(handles.gitCalls.filter((call) => call.kind === "log")).toHaveLength(0);
+    await userEvent.click(screen.getByRole("button", { name: "Refresh commit history" }));
+    await waitFor(() =>
+      expect(handles.gitCalls.some((call) => call.kind === "refresh")).toBe(true),
+    );
+
+    // Recovery loads the log with the recovered repository's key, after the
+    // status refresh, not before it.
+    await waitFor(() => expect(useAppStore.getState().gitLog[PROJECT]?.entries).toHaveLength(1));
+    expect(useAppStore.getState().gitLog[PROJECT]?.key).toBe(historyKey(snapshot().repo));
+    const order = handles.gitCalls.map((call) => call.kind);
+    expect(order.indexOf("refresh")).toBeLessThan(order.lastIndexOf("log"));
+  });
+
+  it("uses local timeout guidance, never network or credential advice", () => {
+    seed({
+      snapshot: {
+        ...emptyGitSnapshot(PROJECT, "timeout"),
+        message:
+          "git did not answer within 10 s. The folder may be very large, or another git process may be holding the index. Try again, or use a terminal for this repository.",
+        statusError: {
+          code: "timeout",
+          message: "git timed out after 10 s.",
+          fix: "Git did not answer in time. Check the network connection and the credential helper, then retry. A push or fetch that needs an interactive prompt cannot complete here.",
+          recoverable: true,
+        },
+      },
+    });
+    render(<HistorySection projectPath={PROJECT} />);
+
+    const empty = screen.getByTestId("history-empty");
+    expect(empty).toHaveTextContent(/may be very large|holding the index|terminal/i);
+    expect(empty).not.toHaveTextContent(/network|credential|token|authenticat/i);
+    // It is still retriable, and the retry refreshes the Git state.
+    expect(screen.getByTestId("history-retry")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Refresh commit history" })).toBeInTheDocument();
   });
 });

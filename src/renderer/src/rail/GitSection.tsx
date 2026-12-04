@@ -39,6 +39,13 @@ import { Button } from "../ui/button";
 import { ConfirmDialog } from "../ui/confirm-dialog";
 import { useAppStore } from "../state/app-store";
 import {
+  gitWriteBlockReason,
+  gitWritesBlocked,
+  confirmationStamp,
+  confirmationStillValid,
+  type ConfirmationStamp,
+} from "./changes-view";
+import {
   GIT_SYNC_SUCCESS_HIDE_MS,
   branchView,
   needsDirtyConfirmation,
@@ -68,22 +75,32 @@ export function GitBranchRow({ projectPath }: GitPartProps) {
   const loadGitBranches = useAppStore((state) => state.loadGitBranches);
   const runGitAction = useAppStore((state) => state.runGitAction);
 
-  const [pendingBranch, setPendingBranch] = useState<string | null>(null);
+  const [pendingBranch, setPendingBranch] = useState<{
+    branch: string;
+    stamp: ConfirmationStamp;
+  } | null>(null);
   const [branchesOpen, setBranchesOpen] = useState(false);
   const [creating, setCreating] = useState(false);
   const [newBranch, setNewBranch] = useState("");
 
   const repo = snapshot?.repo;
   const view = branchView(repo);
+  // Branch switching and creation are writes: an active or unverifiable
+  // operation disables them while the branch reads stay visible.
+  const blocked = gitWritesBlocked(snapshot);
+  const blockReason = gitWriteBlockReason(snapshot);
   if (!snapshot?.available || !view || !repo) return null;
 
   const dirty = needsDirtyConfirmation(snapshot);
 
   const switchTo = (branch: string): void => {
     if (branch === repo.branch) return;
+    if (gitWritesBlocked(useAppStore.getState().git[projectPath])) return;
     // A dirty tree means the switch can rewrite local edits; ask first.
     if (dirty) {
-      setPendingBranch(branch);
+      const stamp = confirmationStamp(projectPath, snapshot);
+      if (!stamp) return;
+      setPendingBranch({ branch, stamp });
       return;
     }
     void runGitAction(projectPath, { kind: "checkout-branch", branch });
@@ -92,6 +109,7 @@ export function GitBranchRow({ projectPath }: GitPartProps) {
   const createBranch = (): void => {
     const branch = newBranch.trim();
     if (branch.length === 0) return;
+    if (gitWritesBlocked(useAppStore.getState().git[projectPath])) return;
     setCreating(false);
     setNewBranch("");
     void runGitAction(projectPath, { kind: "create-branch", branch });
@@ -150,8 +168,9 @@ export function GitBranchRow({ projectPath }: GitPartProps) {
               <button
                 key={branch}
                 type="button"
-                disabled={branch === repo.branch}
+                disabled={branch === repo.branch || blocked}
                 aria-label={`Switch to ${branch}`}
+                title={blocked ? blockReason : `Switch to ${branch}`}
                 className="truncate rounded-xs px-1 text-left font-mono text-[11px] hover:bg-raised disabled:opacity-50"
                 onClick={() => switchTo(branch)}
               >
@@ -162,7 +181,9 @@ export function GitBranchRow({ projectPath }: GitPartProps) {
           )}
           <button
             type="button"
-            className="rounded-xs px-1 text-left text-[11px] hover:bg-raised"
+            className="rounded-xs px-1 text-left text-[11px] hover:bg-raised disabled:opacity-50"
+            disabled={blocked}
+            title={blocked ? blockReason : "Create branch"}
             onClick={() => setCreating(true)}
           >
             Create branch…
@@ -170,7 +191,7 @@ export function GitBranchRow({ projectPath }: GitPartProps) {
         </div>
       ) : null}
 
-      {creating ? (
+      {creating && !blocked ? (
         <form
           className="flex items-center gap-1"
           onSubmit={(event) => {
@@ -196,15 +217,21 @@ export function GitBranchRow({ projectPath }: GitPartProps) {
         </form>
       ) : null}
 
-      {pendingBranch ? (
+      {pendingBranch && confirmationStillValid(pendingBranch.stamp, projectPath, snapshot) ? (
         <ConfirmDialog
           open
-          title={`Switch to ${pendingBranch} with uncommitted changes?`}
+          title={`Switch to ${pendingBranch.branch} with uncommitted changes?`}
           description="Git may refuse, or carry your edits across. Commit or stash them first to be sure nothing is lost."
           confirmLabel="Switch anyway"
           onConfirm={() => {
-            const branch = pendingBranch;
+            const { branch, stamp } = pendingBranch;
             setPendingBranch(null);
+            // Revalidate the project and the exact snapshot against live state.
+            if (
+              !confirmationStillValid(stamp, projectPath, useAppStore.getState().git[projectPath])
+            ) {
+              return;
+            }
             void runGitAction(projectPath, { kind: "checkout-branch", branch });
           }}
           onCancel={() => setPendingBranch(null)}
@@ -236,6 +263,9 @@ export function GitSyncButtons({ projectPath }: GitPartProps) {
   const remote = target?.split("/")[0];
   const running = syncState?.phase === "running";
   const runningKind = running ? syncState.action.kind : null;
+  // Fetch writes refs too, so every network verb is blocked by an operation.
+  const blocked = gitWritesBlocked(snapshot);
+  const blockReason = gitWriteBlockReason(snapshot);
 
   return (
     <div className="flex shrink-0 items-center gap-0.5" data-testid="git-sync" aria-busy={running}>
@@ -243,8 +273,16 @@ export function GitSyncButtons({ projectPath }: GitPartProps) {
         size="icon-sm"
         variant="ghost"
         aria-label={remote ? `Fetch from ${remote}` : "Fetch"}
-        title={sync.fetch ? (remote ? `Fetch from ${remote}` : "Fetch") : (sync.reason ?? "Fetch")}
-        disabled={!sync.fetch || running}
+        title={
+          blocked
+            ? blockReason
+            : sync.fetch
+              ? remote
+                ? `Fetch from ${remote}`
+                : "Fetch"
+              : (sync.reason ?? "Fetch")
+        }
+        disabled={!sync.fetch || running || blocked}
         onClick={() => void runGitAction(projectPath, { kind: "fetch", remote: remote ?? null })}
       >
         {runningKind === "fetch" ? (
@@ -261,8 +299,16 @@ export function GitSyncButtons({ projectPath }: GitPartProps) {
         size="icon-sm"
         variant="ghost"
         aria-label={target ? `Pull from ${target}` : "Pull"}
-        title={sync.pull ? (target ? `Pull from ${target}` : "Pull") : (sync.reason ?? "Pull")}
-        disabled={!sync.pull || running}
+        title={
+          blocked
+            ? blockReason
+            : sync.pull
+              ? target
+                ? `Pull from ${target}`
+                : "Pull"
+              : (sync.reason ?? "Pull")
+        }
+        disabled={!sync.pull || running || blocked}
         onClick={() => void runGitAction(projectPath, { kind: "pull" })}
       >
         {runningKind === "pull" ? (
@@ -279,8 +325,16 @@ export function GitSyncButtons({ projectPath }: GitPartProps) {
         size="icon-sm"
         variant="ghost"
         aria-label={target ? `Push to ${target}` : "Push"}
-        title={sync.push ? (target ? `Push to ${target}` : "Push") : (sync.reason ?? "Push")}
-        disabled={!sync.push || running}
+        title={
+          blocked
+            ? blockReason
+            : sync.push
+              ? target
+                ? `Push to ${target}`
+                : "Push"
+              : (sync.reason ?? "Push")
+        }
+        disabled={!sync.push || running || blocked}
         onClick={() => void runGitAction(projectPath, { kind: "push" })}
       >
         {runningKind === "push" ? (
@@ -323,6 +377,8 @@ export function GitSyncStatus({ projectPath }: GitPartProps) {
   const target = syncTarget(snapshot?.repo);
   const remote = target?.split("/")[0];
   const running = status.phase === "running";
+  const blocked = gitWritesBlocked(snapshot);
+  const blockReason = gitWriteBlockReason(snapshot);
   // Fetch names the remote it talks to; pull and push name the tracking ref.
   const where =
     status.action.kind === "fetch"
@@ -357,7 +413,9 @@ export function GitSyncStatus({ projectPath }: GitPartProps) {
       {status.phase === "error" ? (
         <button
           type="button"
-          className="shrink-0 underline hover:text-ink"
+          className="shrink-0 underline hover:text-ink disabled:opacity-50 disabled:hover:text-ink-faint"
+          title={blocked ? blockReason : "Retry the action"}
+          disabled={blocked}
           onClick={() => void runGitAction(projectPath, status.action)}
         >
           Retry
@@ -406,8 +464,17 @@ export function StashList({ projectPath }: GitPartProps) {
   const collapsed = useAppStore((state) => state.prefs.rail.collapsed.stashes);
   const setSourceControlCollapsed = useAppStore((state) => state.setSourceControlCollapsed);
   // Dropping a stash deletes the entry; it is the one stash verb that needs a
-  // confirmation now that writes are no longer gated per session.
-  const [dropTarget, setDropTarget] = useState<GitStashEntry | null>(null);
+  // confirmation now that writes are no longer gated per session. The snapshot
+  // it was opened against is recorded so a state change cannot re-arm it later.
+  const [dropTarget, setDropTarget] = useState<{
+    stash: GitStashEntry;
+    stamp: ConfirmationStamp;
+  } | null>(null);
+
+  // Pop, push and drop all write; an operation blocks them while the list stays
+  // readable.
+  const blocked = gitWritesBlocked(snapshot);
+  const blockReason = gitWriteBlockReason(snapshot);
 
   if (!snapshot?.available) return null;
 
@@ -437,8 +504,14 @@ export function StashList({ projectPath }: GitPartProps) {
           aria-label="Stash changes"
           // Stashing with nothing to stash is a no-op git would reject; the
           // button says so rather than failing after the click.
-          disabled={snapshot.changed.length === 0}
-          title={snapshot.changed.length === 0 ? "Nothing to stash" : "Stash changes"}
+          disabled={snapshot.changed.length === 0 || blocked}
+          title={
+            blocked
+              ? blockReason
+              : snapshot.changed.length === 0
+                ? "Nothing to stash"
+                : "Stash changes"
+          }
           onClick={() => void runGitAction(projectPath, { kind: "stash-push", message: null })}
         >
           Stash changes
@@ -462,8 +535,10 @@ export function StashList({ projectPath }: GitPartProps) {
               </span>
               <button
                 type="button"
-                className="text-ink-faint hover:text-ink"
+                className="text-ink-faint hover:text-ink disabled:opacity-50 disabled:hover:text-ink-faint"
                 aria-label={`Restore ${stash.ref}`}
+                title={blocked ? blockReason : `Restore ${stash.ref}`}
+                disabled={blocked}
                 onClick={() =>
                   void runGitAction(projectPath, { kind: "stash-pop", index: stash.index })
                 }
@@ -472,9 +547,15 @@ export function StashList({ projectPath }: GitPartProps) {
               </button>
               <button
                 type="button"
-                className="text-ink-faint hover:text-danger"
+                className="text-ink-faint hover:text-danger disabled:opacity-50 disabled:hover:text-ink-faint"
                 aria-label={`Drop ${stash.ref}`}
-                onClick={() => setDropTarget(stash)}
+                title={blocked ? blockReason : `Drop ${stash.ref}`}
+                disabled={blocked}
+                onClick={() => {
+                  const stamp = confirmationStamp(projectPath, snapshot);
+                  if (!stamp) return;
+                  setDropTarget({ stash, stamp });
+                }}
               >
                 Drop
               </button>
@@ -483,16 +564,22 @@ export function StashList({ projectPath }: GitPartProps) {
         </ul>
       )}
 
-      {dropTarget ? (
+      {dropTarget && confirmationStillValid(dropTarget.stamp, projectPath, snapshot) ? (
         <ConfirmDialog
           open
           tone="danger"
-          title={`Drop ${stashLabel(dropTarget)}?`}
+          title={`Drop ${stashLabel(dropTarget.stash)}?`}
           description="The stash entry is deleted. Restore it first if you might need these changes."
           confirmLabel="Drop stash"
           onConfirm={() => {
-            const stash = dropTarget;
+            const { stash, stamp } = dropTarget;
             setDropTarget(null);
+            // Revalidate the project and the exact snapshot against live state.
+            if (
+              !confirmationStillValid(stamp, projectPath, useAppStore.getState().git[projectPath])
+            ) {
+              return;
+            }
             void runGitAction(projectPath, { kind: "stash-drop", index: stash.index });
           }}
           onCancel={() => setDropTarget(null)}

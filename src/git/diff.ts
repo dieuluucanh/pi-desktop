@@ -17,11 +17,13 @@
 
 import { parsePatch } from "diff";
 import {
+  isSafeRepoPath,
   MAX_COMMIT_CONTEXT_BYTES,
   MAX_COMMIT_CONTEXT_FILES,
   MAX_DIFF_BYTES,
   MAX_DIFF_FILES,
   MAX_RECENT_COMMIT_SUBJECTS,
+  MAX_STATUS_PATHS,
   type GitCommitContext,
   type GitDiff,
   type GitDiffFile,
@@ -32,6 +34,7 @@ import {
 } from "../shared/git";
 import type { GitRunner } from "./runner";
 import { GIT_WRITE_TIMEOUT_MS } from "./runner";
+import { literalPathspec, probeUnmergedPaths, probeUnmergedTargets } from "./unmerged";
 
 /** Which side of the repository to diff. */
 /**
@@ -229,6 +232,271 @@ function scopeOf(request: DiffRequest): GitDiff["scope"] {
  * Reads a diff. `scope` is derived from the request so the caller never has to
  * remember which side it asked for.
  */
+/**
+ * The two presentations Git emits for an unmerged path.
+ *
+ * Recorded against a real conflicted merge (`tests/git/diff.test.ts`):
+ *
+ *  - a three-stage conflict in the **work tree** is a combined patch that
+ *    starts `diff --cc <path>` (or `diff --combined <path>`);
+ *  - a two-stage conflict (modify/delete, both-added/…) and any **index** read
+ *    is a prose line `* Unmerged path <path>`.
+ *
+ * A Git diff filter does not suppress the combined section (`--diff-filter` is
+ * ignored for it), which is why these are separated by shape instead.
+ */
+const COMBINED_HEADERS = ["diff --cc ", "diff --combined "] as const;
+const UNMERGED_NOTICE = "* Unmerged path ";
+
+interface SplitDiffText {
+  /** Everything that is not an unmerged presentation. */
+  ordinary: string;
+  /** Paths named by a recognised presentation, in output order. */
+  names: string[];
+  /** True when a combined (`diff --cc`/`--combined`) section was seen. */
+  combined: boolean;
+  /** True when a `* Unmerged path` line was seen. */
+  notice: boolean;
+}
+
+/**
+ * Removes the known unmerged presentations from Git's answer.
+ *
+ * Pure: no git, no filesystem. Only the two exact shapes above are stripped,
+ * so a normal patch — including one whose content happens to mention a merge —
+ * is returned untouched. A combined section runs to the next file header.
+ */
+export function splitUnmergedPresentations(text: string): SplitDiffText {
+  const kept: string[] = [];
+  const names: string[] = [];
+  let combined = false;
+  let notice = false;
+  let skipping = false;
+  for (const line of text.split("\n")) {
+    const combinedHeader = COMBINED_HEADERS.find((header) => line.startsWith(header));
+    if (combinedHeader) {
+      combined = true;
+      skipping = true;
+      names.push(line.slice(combinedHeader.length));
+      continue;
+    }
+    if (line.startsWith(DIFF_HEADER)) {
+      skipping = false;
+      kept.push(line);
+      continue;
+    }
+    // A notice is an independent marker: Git can emit one immediately after a
+    // combined section (a race between the two reads), and it names a path the
+    // combined header does not. Recognize it even inside a combined section.
+    // Combined-diff body lines always start with a marker character, never
+    // `* Unmerged path ` at column 0, so this cannot swallow patch content.
+    if (line.startsWith(UNMERGED_NOTICE)) {
+      notice = true;
+      names.push(line.slice(UNMERGED_NOTICE.length));
+      continue;
+    }
+    if (skipping) continue;
+    kept.push(line);
+  }
+  return { ordinary: kept.join("\n"), names, combined, notice };
+}
+
+/** Display-safe, deduplicated, bounded conflict names. */
+function displayConflictPaths(names: Iterable<string>): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const name of names) {
+    if (out.length >= MAX_STATUS_PATHS) break;
+    if (!isSafeRepoPath(name) || seen.has(name)) continue;
+    seen.add(name);
+    out.push(name);
+  }
+  return out;
+}
+
+/** The one fixed copy the diff dialog shows for a conflicted read. */
+function conflictMessage(targeted: boolean, anyNameVisible: boolean): string {
+  const base = targeted
+    ? "This path has unresolved conflicts, so Git has no ordinary unified diff for it. Resolve the conflict in your editor or a terminal, then refresh."
+    : "Some changed paths have unresolved conflicts, so Git does not give them an ordinary unified diff. Ordinary changes are still listed. Resolve the conflicts in your editor or a terminal, then refresh.";
+  return anyNameVisible ? base : `${base} The conflict paths could not be shown here.`;
+}
+
+/**
+ * The conflict metadata for a read. Always a notice when a conflict was seen,
+ * even when no path can be displayed: an empty list is not a clean index.
+ */
+function conflictPayload(
+  targeted: boolean,
+  paths: string[],
+): Pick<GitDiff, "conflicted" | "conflictedPaths" | "conflictMessage"> {
+  return {
+    conflicted: true,
+    conflictedPaths: paths,
+    conflictMessage: conflictMessage(targeted, paths.length > 0),
+  };
+}
+
+interface DiffConflictProbe {
+  present: boolean;
+  /** True when the request named exactly the unmerged path. */
+  targeted: boolean;
+  /** Display-safe names from the probe, bounded. */
+  paths: string[];
+}
+
+/**
+ * The live unmerged-index read for a staged/working diff.
+ *
+ * `git ls-files --unmerged` is asked with a literal pathspec for a targeted
+ * request (so a glob-like name cannot match something else) and without one for
+ * an aggregate read. `present` is the honest presence fact; `paths` is only what
+ * the viewer can display.
+ */
+async function probeDiffConflict(
+  runner: GitRunner,
+  root: string,
+  request: DiffRequest,
+  scope: GitDiff["scope"],
+): Promise<DiffConflictProbe> {
+  const empty: DiffConflictProbe = { present: false, targeted: false, paths: [] };
+  // A commit is immutable and read from history: the current index says nothing
+  // about it, and consulting it would make an old diff change under the user.
+  if (scope === "commit") return empty;
+
+  const probe =
+    request.path !== undefined
+      ? await probeUnmergedTargets(runner, root, [request.path])
+      : await probeUnmergedPaths(runner, root);
+  if (probe.error) {
+    // A missing binary cannot be asked about the index at all; the existing
+    // "git is missing" empty read is preserved, with no clean claim.
+    const missing = probe.error.code === "git_missing";
+    throw new DiffParseError(
+      missing ? "git is missing" : `could not verify unresolved conflicts: ${probe.error.message}`,
+    );
+  }
+  if ("present" in probe) {
+    return { present: probe.present, targeted: false, paths: displayConflictPaths(probe.paths) };
+  }
+  // A literal pathspec for a directory matches descendants; only an exact name
+  // is a *targeted* conflict. Presence still counts either way.
+  return {
+    present: probe.paths.length > 0,
+    targeted: request.path !== undefined && probe.paths.includes(request.path),
+    paths: displayConflictPaths(probe.paths),
+  };
+}
+
+/** The index of a marker at a line start (0 or after a newline), or -1. */
+function lineStartIndexOf(text: string, marker: string): number {
+  let from = 0;
+  while (from <= text.length) {
+    const index = text.indexOf(marker, from);
+    if (index < 0) return -1;
+    if (index === 0 || text[index - 1] === "\n") return index;
+    from = index + 1;
+  }
+  return -1;
+}
+
+/**
+ * The first position of a *verified complete* section boundary.
+ *
+ * A truncated tail may begin mid-section (or mid-prose), so everything before
+ * the first line-starting header/marker is a partial preamble. All three known
+ * shapes count: an ordinary `diff --git` header, a combined header, and the
+ * `* Unmerged path` notice.
+ */
+function firstBoundaryIndex(text: string): number {
+  let best = -1;
+  for (const marker of [DIFF_HEADER, ...COMBINED_HEADERS, UNMERGED_NOTICE]) {
+    const index = lineStartIndexOf(text, marker);
+    if (index >= 0 && (best < 0 || index < best)) best = index;
+  }
+  return best;
+}
+
+/**
+ * Strips a leading partial section left by the runner's tail-only buffer.
+ * Returns null when no complete boundary survived (nothing may be parsed).
+ */
+function trimToFirstCompleteSection(text: string): string | null {
+  const index = firstBoundaryIndex(text);
+  if (index < 0) return null;
+  return index === 0 ? text : text.slice(index);
+}
+
+/** True when the text carries a combined-diff body marker (`@@@ ` hunk). */
+function hasCombinedBodyMarker(text: string): boolean {
+  return text.split("\n").some((line) => line.startsWith("@@@ "));
+}
+
+/**
+ * Parses a diff result and attaches the conflict notice when one was observed.
+ * The ordinary file sections are kept within the existing bounds; only the
+ * recognised unmerged presentations are withheld, because they are not unified
+ * patches and must never be handed to a hunk action.
+ */
+function parseDiffResult(
+  result: { stdout: string; stdoutTruncated?: boolean },
+  scope: GitDiff["scope"],
+  probe: DiffConflictProbe,
+  request: DiffRequest,
+): GitDiff {
+  const truncatedText = result.stdoutTruncated === true;
+  const historical = scope === "commit";
+  let text = result.stdout;
+  if (truncatedText) {
+    const trimmed = trimToFirstCompleteSection(result.stdout);
+    if (trimmed === null) {
+      // No complete boundary survived. Never feed a partial preamble (or a
+      // partial combined section) to the unified parser, and never render it as
+      // an empty diff. A combined-only tail with a live conflict is still a
+      // conflict notice; anything else is an honest read failure.
+      if (!historical && (probe.present || hasCombinedBodyMarker(result.stdout))) {
+        return {
+          scope,
+          files: [],
+          tooLarge: false,
+          truncated: true,
+          ...conflictPayload(probe.targeted, probe.paths),
+        };
+      }
+      throw new DiffParseError(
+        "git diff output was truncated before a complete file section could be read",
+      );
+    }
+    text = trimmed;
+  }
+
+  // A commit is history: it has no unmerged index, and combined output from a
+  // merge commit is the shape of that history, not a current conflict. This
+  // path never consults the live probe or the conflict splitter.
+  if (historical) {
+    const parsed = parseDiffText(text, scope);
+    return truncatedText ? { ...parsed, truncated: true } : parsed;
+  }
+
+  const observed = splitUnmergedPresentations(text);
+  const parsed = parseDiffText(observed.ordinary, scope);
+  const observedTarget =
+    request.path !== undefined && observed.names.some((name) => name === request.path);
+  const conflicted = probe.present || observed.combined || observed.notice;
+  if (!conflicted) {
+    return truncatedText ? { ...parsed, truncated: true } : parsed;
+  }
+  const paths = displayConflictPaths([
+    ...probe.paths,
+    ...observed.names.filter((name) => isSafeRepoPath(name)),
+  ]);
+  const noticed = {
+    ...parsed,
+    ...conflictPayload(probe.targeted || observedTarget, paths),
+  };
+  return truncatedText ? { ...noticed, truncated: true } : noticed;
+}
+
 export async function readDiff(
   runner: GitRunner,
   root: string,
@@ -239,6 +507,18 @@ export async function readDiff(
     throw new DiffParseError("git: an untracked diff is read from the work tree");
   }
   const scope = scopeOf(request);
+  let probe: DiffConflictProbe;
+  try {
+    probe = await probeDiffConflict(runner, root, request, scope);
+  } catch (error) {
+    // The one preserved exception: a missing git binary already reads as an
+    // empty diff. There is no index to verify and no clean claim is made.
+    if (error instanceof DiffParseError && error.message === "git is missing") {
+      return { scope, files: [], tooLarge: false, truncated: false };
+    }
+    throw error;
+  }
+
   const context = options.context ?? 3;
   const core = [
     "--no-color",
@@ -253,20 +533,43 @@ export async function readDiff(
   if (request.commit) {
     // `show` also works for a root commit (it diffs against the empty tree),
     // where `diff <sha>^ <sha>` would fail. `--format=` keeps the commit message
-    // out of the patch text.
-    args = ["show", "--format=", ...core, request.commit];
+    // out of the patch text. `--diff-merges=first-parent` asks for the ordinary
+    // first-parent patch of a merge commit instead of a combined (`diff --cc`)
+    // one, so history stays readable as normal hunks rather than looking like an
+    // unresolved conflict.
+    args = ["show", "--format=", "--diff-merges=first-parent", ...core, request.commit];
   } else if (request.staged === true) {
     args = ["diff", "--cached", ...core];
   } else {
     args = ["diff", ...core];
   }
-  if (request.path) args.push("--", request.path);
+  // Literal pathspec on every read, matching the unmerged probe: a bracket or
+  // glob-like filename must never pull in a similarly named path (which could be
+  // the conflicted one).
+  if (request.path) args.push("--", literalPathspec(request.path));
+
+  if (probe.targeted) {
+    // The live index said this exact path is unmerged. There is no ordinary
+    // patch to render (the work-tree side is a combined section at best), so
+    // the dialog gets the typed notice and no hunks — without a pointless read
+    // of a patch we would only discard.
+    return {
+      scope,
+      files: [],
+      tooLarge: false,
+      truncated: false,
+      ...conflictPayload(true, probe.paths),
+    };
+  }
 
   const result = await runner.run(root, args, {
     timeoutMs: options.timeoutMs ?? GIT_WRITE_TIMEOUT_MS,
   });
   if (result.missing) {
     return { scope, files: [], tooLarge: false, truncated: false };
+  }
+  if (result.timedOut) {
+    throw new DiffParseError("git diff timed out before it could be read");
   }
   // `git diff --no-index` exits 1 on a difference; the plain forms exit 0.
   // Anything else with output on stderr is a real failure the caller classifies.
@@ -275,7 +578,7 @@ export async function readDiff(
       `git diff failed: ${result.stderr.split(/\r?\n/)[0] ?? `exit code ${result.code}`}`,
     );
   }
-  return parseDiffText(result.stdout, scope);
+  return parseDiffResult(result, scope, probe, request);
 }
 
 /**

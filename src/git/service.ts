@@ -19,8 +19,10 @@
  */
 
 import {
+  buildGitFailure,
   classifyGitFailure,
   gitUnavailableMessage,
+  isSafeRepoPath,
   MAX_STATUS_PATHS,
   sanitizeBranchName,
   type GitAction,
@@ -30,6 +32,7 @@ import {
   type GitDiff,
   type GitLogRequest,
   type GitOperationError,
+  type GitRepoInfo,
   type GitSnapshot,
   type GitUnavailableReason,
 } from "../shared/git";
@@ -40,7 +43,16 @@ import {
   readDiff,
   type DiffRequest,
 } from "./diff";
-import { initRepository, readRepo, type ReadRepoOptions } from "./repo";
+import {
+  gitOperationLabel,
+  initRepository,
+  probeOperation,
+  readRepo,
+  resolveGitDir,
+  type GitMetadataProbe,
+  type ReadRepoOptions,
+  type RepoReadResult,
+} from "./repo";
 import {
   GIT_NETWORK_TIMEOUT_MS,
   GIT_STATUS_READ_TIMEOUT_MS,
@@ -50,7 +62,24 @@ import {
   type GitRunner,
 } from "./runner";
 import { readStashes, readStatus } from "./status";
+import {
+  literalPathspec,
+  probeConflictShape,
+  probeUnmergedPaths,
+  probeUnmergedTargets,
+} from "./unmerged";
 import { untrackedDiff, type UntrackedRead } from "./untracked";
+
+// Kept as the service's public surface: the write preflight and the diff reader
+// share these probes, and callers/tests import them from here.
+export {
+  probeConflictShape,
+  probeUnmergedPaths,
+  probeUnmergedTargets,
+  type ConflictShapeProbeResult,
+  type UnmergedProbeResult,
+  type UnmergedTargetProbeResult,
+} from "./unmerged";
 
 /** Moves a file to the OS trash (never a bare delete). */
 export interface TrashPort {
@@ -62,6 +91,11 @@ export interface GitServiceDeps {
   runner: GitRunner;
   /** Injected folder probe for the availability reasons. */
   pathKind?: ReadRepoOptions["pathKind"];
+  /**
+   * Injected per-work-tree metadata probe for operation detection. Required:
+   * a missing port must not silently opt writes out of the guard.
+   */
+  metadataProbe: GitMetadataProbe;
   /** Moves a discarded untracked file somewhere recoverable. */
   trash?: TrashPort;
   /**
@@ -131,6 +165,124 @@ function ok(message?: string): GitActionResult {
   return message === undefined ? { ok: true } : { ok: true, message };
 }
 
+/**
+ * Classifies a failed `git status` read. A timed-out child and an overflowed
+ * stdout can both leave exit code 0, so each is checked before the stderr/text
+ * classifier; neither may be reported as a successful clean tree.
+ */
+function classifyStatusReadFailure(status: {
+  stderr: string;
+  code: number;
+  missing: boolean;
+  timedOut: boolean;
+  stdoutTruncated: boolean;
+  durationMs: number;
+}): GitOperationError {
+  if (status.timedOut) {
+    return classifyGitFailure({ timedOut: true, durationMs: status.durationMs });
+  }
+  if (status.stdoutTruncated) {
+    return buildGitFailure(
+      "unknown",
+      "git status output was truncated before the working tree could be read.",
+    );
+  }
+  return classifyGitFailure({
+    stderr: status.stderr,
+    code: status.code,
+    missing: status.missing,
+    durationMs: status.durationMs,
+  });
+}
+
+/** True only when git positively said this folder is not a repository. */
+function isConfirmedNotARepo(repo: RepoReadResult): boolean {
+  return repo.reason === "not_a_repo" && /not a git repository/i.test(repo.detail ?? "");
+}
+
+/** The action failure for a folder git cannot serve (old outward wording). */
+function unavailableActionError(reason: GitUnavailableReason | undefined): GitOperationError {
+  if (reason === "git_missing") {
+    return {
+      code: "git_missing",
+      message: gitUnavailableMessage("git_missing"),
+      recoverable: false,
+    };
+  }
+  if (reason === "timeout") {
+    return buildGitFailure("timeout", gitUnavailableMessage("timeout"));
+  }
+  return {
+    code: "not_a_repo",
+    message: gitUnavailableMessage(reason ?? "not_a_repo"),
+    recoverable: false,
+  };
+}
+
+/**
+ * A discovery failure that is not positive proof of a plain folder. Permission,
+ * unsafe-ownership and other rev-parse failures must not be reported as "not a
+ * repository", because that would make `init` look like the right action.
+ */
+function discoveryActionError(repo: RepoReadResult): GitOperationError {
+  if (repo.reason === "not_a_repo" && !isConfirmedNotARepo(repo)) {
+    const classified = classifyGitFailure({ stderr: repo.detail, code: 128 });
+    return {
+      ...classified,
+      message: repo.detail ?? classified.message,
+      recoverable: true,
+    };
+  }
+  return unavailableActionError(repo.reason);
+}
+
+/* The bounded unmerged-index probes live in `./unmerged` so the diff reader can
+ * share them without importing this module; they are re-exported above. */
+
+/** The failure for an ordinary action that names an unmerged path. */
+function unmergedTargetFailure(path: string): GitOperationError {
+  return buildGitFailure("conflict", `${path} has unresolved conflicts.`);
+}
+
+/** The failure for an action that requires a clean (mergeable) index. */
+function unmergedIndexFailure(path: string): GitOperationError {
+  return buildGitFailure(
+    "conflict",
+    path ? `The index has unresolved conflicts (${path}).` : "The index has unresolved conflicts.",
+  );
+}
+
+/** The one probe failure the preflights share, never an empty-index claim. */
+function unmergedProbeFailure(probe: { error?: GitOperationError }): GitOperationError {
+  return (
+    probe.error ??
+    buildGitFailure(
+      "unknown",
+      "Could not verify the index for unresolved conflicts. Writes are disabled until it can be read.",
+    )
+  );
+}
+
+/** The failure for an explicit conflict action whose target was resolved. */
+function staleConflictFailure(path: string): GitOperationError {
+  return {
+    code: "pathspec",
+    message: `${path} is no longer unmerged.`,
+    fix: "Refresh the rail and check the file before staging it.",
+    recoverable: true,
+  };
+}
+
+/** The failure for a conflict target that now covers more than that one path. */
+function conflictShapeFailure(path: string): GitOperationError {
+  return {
+    code: "pathspec",
+    message: `${path} is no longer a single work-tree file.`,
+    fix: "Resolve and stage it from a terminal; the app will not broaden a conflict stage to other paths.",
+    recoverable: false,
+  };
+}
+
 interface MemoEntry {
   snapshot: GitSnapshot;
   at: number;
@@ -147,11 +299,12 @@ export function createGitService(deps: GitServiceDeps): GitService {
   /** One mutating action at a time per repository, so two clicks cannot interleave. */
   const actionQueue = new Map<string, Promise<unknown>>();
 
+  /** The injected folder probe is the only discovery option that needs wiring. */
+  const repoOptions = (): ReadRepoOptions => (deps.pathKind ? { pathKind: deps.pathKind } : {});
+
   const readSnapshot = async (projectPath: string): Promise<GitSnapshot> => {
     const fetchedAt = new Date(now()).toISOString();
-    const repo = await readRepo(deps.runner, projectPath, {
-      ...(deps.pathKind ? { pathKind: deps.pathKind } : {}),
-    });
+    const repo = await readRepo(deps.runner, projectPath, repoOptions());
     if (!repo.available || !repo.repo) {
       return {
         projectPath,
@@ -160,6 +313,8 @@ export function createGitService(deps: GitServiceDeps): GitService {
         message: gitUnavailableMessage(repo.reason ?? "not_a_repo"),
         staged: [],
         changed: [],
+        conflicts: [],
+        conflictCount: 0,
         truncated: false,
         totalChanged: 0,
         stashes: [],
@@ -168,29 +323,31 @@ export function createGitService(deps: GitServiceDeps): GitService {
     }
 
     const root = repo.repo.root;
+    // Reads stay available during a merge/rebase/cherry-pick/revert: the marker
+    // only labels the snapshot. The engine's action guard is what refuses writes.
+    const operation = await probeOperation(deps.metadataProbe, repo.gitDir ?? null);
+    const repoWithOperation: GitRepoInfo = { ...repo.repo, operation };
+
     // `status` is the only read that must succeed; stashes are a nicety.
     const status = await readStatus(deps.runner, root, {
       timeoutMs: GIT_STATUS_READ_TIMEOUT_MS,
     });
     if (!status.ok) {
       // A repository that `rev-parse` accepted but `status` refused (a lock, a
-      // half-written index) is reported as unavailable with git's own words.
-      const error = classifyGitFailure({
-        stderr: status.stderr,
-        code: status.code,
-        missing: status.missing,
-        timedOut: status.timedOut,
-        durationMs: status.durationMs,
-      });
+      // half-written index, a timeout or a truncated stream) is reported as
+      // unavailable with an honest classified failure.
+      const error = classifyStatusReadFailure(status);
       // A timeout is not "not a repository": the folder was accepted by
       // `rev-parse`. Reporting it as one would also offer the rail's Initialize
       // button, which is the wrong action for a repository that merely ran slow.
+      // Every other real read failure keeps its own reason so the rail can offer
+      // a refresh and never Initialize.
       const reason: GitUnavailableReason =
         error.code === "git_missing"
           ? "git_missing"
           : error.code === "timeout"
             ? "timeout"
-            : "not_a_repo";
+            : "status_failed";
       const budgetSeconds = Math.max(1, Math.round(GIT_STATUS_READ_TIMEOUT_MS / 1000));
       const message =
         error.code === "timeout"
@@ -203,8 +360,11 @@ export function createGitService(deps: GitServiceDeps): GitService {
         available: false,
         reason,
         message,
+        statusError: error,
         staged: [],
         changed: [],
+        conflicts: [],
+        conflictCount: 0,
         truncated: false,
         totalChanged: 0,
         stashes: [],
@@ -218,8 +378,8 @@ export function createGitService(deps: GitServiceDeps): GitService {
     // over the `rev-list` probe because it is the same answer for free.
     const repoWithCounts =
       status.branch && status.branch.head === repo.repo.branch
-        ? { ...repo.repo, ahead: status.branch.ahead, behind: status.branch.behind }
-        : repo.repo;
+        ? { ...repoWithOperation, ahead: status.branch.ahead, behind: status.branch.behind }
+        : repoWithOperation;
 
     return {
       projectPath,
@@ -227,6 +387,8 @@ export function createGitService(deps: GitServiceDeps): GitService {
       repo: repoWithCounts,
       staged: status.staged.slice(0, MAX_STATUS_PATHS),
       changed: status.changed.slice(0, MAX_STATUS_PATHS),
+      conflicts: status.conflicts.slice(0, MAX_STATUS_PATHS),
+      conflictCount: status.conflictCount,
       truncated: status.truncated,
       totalChanged: status.total,
       stashes,
@@ -245,18 +407,31 @@ export function createGitService(deps: GitServiceDeps): GitService {
     if (running) return running;
 
     const promise = readSnapshot(projectPath)
-      .catch((error: unknown): GitSnapshot => ({
-        projectPath,
-        available: false,
-        reason: "not_a_repo",
-        message: error instanceof Error ? error.message : String(error),
-        staged: [],
-        changed: [],
-        truncated: false,
-        totalChanged: 0,
-        stashes: [],
-        fetchedAt: new Date(now()).toISOString(),
-      }))
+      .catch((error: unknown): GitSnapshot => {
+        // An unexpected throw is a read failure, not proof of a plain folder:
+        // offering Initialize here would be the wrong action.
+        const message = error instanceof Error ? error.message : String(error);
+        return {
+          projectPath,
+          available: false,
+          reason: "status_failed",
+          message,
+          statusError: {
+            code: "unknown",
+            message,
+            fix: "Refresh Source Control and try again.",
+            recoverable: true,
+          },
+          staged: [],
+          changed: [],
+          conflicts: [],
+          conflictCount: 0,
+          truncated: false,
+          totalChanged: 0,
+          stashes: [],
+          fetchedAt: new Date(now()).toISOString(),
+        };
+      })
       .then((result) => {
         memo.set(projectPath, { snapshot: result, at: now() });
         inFlight.delete(projectPath);
@@ -283,14 +458,28 @@ export function createGitService(deps: GitServiceDeps): GitService {
     }
   };
 
-  /** The paths an action may touch: exactly what the last status reported. */
-  const knownPaths = async (root: string): Promise<Set<string>> => {
+  /**
+   * The paths an action may touch: exactly what the last status reported,
+   * including unmerged paths so a conflict target is distinguished from a
+   * vanished one. A failed read is reported as itself, never as "unchanged".
+   */
+  const knownPaths = async (
+    root: string,
+  ): Promise<{ paths: Set<string>; error: GitOperationError | null }> => {
     const status = await readStatus(deps.runner, root, {
       timeoutMs: GIT_STATUS_READ_TIMEOUT_MS,
     });
+    if (!status.ok) {
+      return {
+        paths: new Set(),
+        error: classifyStatusReadFailure(status),
+      };
+    }
     const paths = new Set<string>();
-    for (const entry of [...status.staged, ...status.changed]) paths.add(entry.path);
-    return paths;
+    for (const entry of [...status.staged, ...status.changed, ...status.conflicts]) {
+      paths.add(entry.path);
+    }
+    return { paths, error: null };
   };
 
   const requireKnownPaths = async (
@@ -298,7 +487,8 @@ export function createGitService(deps: GitServiceDeps): GitService {
     paths: readonly string[],
   ): Promise<GitOperationError | null> => {
     const known = await knownPaths(root);
-    const unknown = paths.filter((path) => !known.has(path));
+    if (known.error) return known.error;
+    const unknown = paths.filter((path) => !known.paths.has(path));
     if (unknown.length === 0) return null;
     return {
       code: "pathspec",
@@ -308,14 +498,112 @@ export function createGitService(deps: GitServiceDeps): GitService {
     };
   };
 
-  const dispatch = async (root: string, action: GitAction): Promise<GitActionResult> => {
+  /**
+   * Refuses a file target that is (or contains) an unmerged path. The query is
+   * narrow and literal: git answers for exactly these targets (plus any
+   * descendants, which a literal directory pathspec still matches), so a name
+   * beyond the display cap or unsafe to show cannot hide a conflict.
+   */
+  const requireNoConflictTargets = async (
+    root: string,
+    paths: readonly string[],
+  ): Promise<GitOperationError | null> => {
+    const probe = await probeUnmergedTargets(deps.runner, root, paths);
+    if (probe.error) return unmergedProbeFailure(probe);
+    if (probe.paths.length === 0) return null;
+    const display = probe.paths.find((path) => isSafeRepoPath(path));
+    return display ? unmergedTargetFailure(display) : unmergedIndexFailure("");
+  };
+
+  /**
+   * Refuses any write that needs a mergeable index. Presence comes from the
+   * whole-index read, so a conflict path the IPC cannot display still blocks a
+   * commit or a hunk.
+   */
+  const requireNoUnmerged = async (root: string): Promise<GitOperationError | null> => {
+    const probe = await probeUnmergedPaths(deps.runner, root);
+    if (probe.error) return unmergedProbeFailure(probe);
+    if (!probe.present) return null;
+    const display = probe.paths.values().next().value as string | undefined;
+    return unmergedIndexFailure(display ?? "");
+  };
+
+  /**
+   * An explicit conflict stage needs the live index to still name this exact
+   * path, and only this path. Anything else is a stale/resolved target or a
+   * pathspec that widened to a directory, never an ordinary stage.
+   */
+  const requireUnmergedExact = async (
+    root: string,
+    path: string,
+  ): Promise<GitOperationError | null> => {
+    const probe = await probeUnmergedTargets(deps.runner, root, [path]);
+    if (probe.error) return unmergedProbeFailure(probe);
+    if (probe.distinctOverflowed) return conflictShapeFailure(path);
+    if (probe.paths.length === 0) return staleConflictFailure(path);
+    return probe.paths.every((matched) => matched === path) ? null : conflictShapeFailure(path);
+  };
+
+  /**
+   * Proves the work-tree path is still just the target, not a directory that
+   * replaced it. `git add` recurses into a directory, so a widened stage must
+   * be refused before any write.
+   */
+  const requireConflictShape = async (
+    root: string,
+    path: string,
+  ): Promise<GitOperationError | null> => {
+    const probe = await probeConflictShape(deps.runner, root, path);
+    if (probe.error) return unmergedProbeFailure(probe);
+    if (probe.overflowed) return conflictShapeFailure(path);
+    if (probe.paths.length === 0) return staleConflictFailure(path);
+    return probe.paths.every((matched) => matched === path) ? null : conflictShapeFailure(path);
+  };
+
+  /**
+   * The one write policy: look for a per-worktree operation marker right now.
+   * A confirmed marker blocks with `operation_in_progress`; an unreadable Git
+   * directory or marker metadata blocks with `operation_check_failed`. Only the
+   * write path fails closed on `unknown` — reads stay usable.
+   */
+  const guardOperation = async (gitDir: string | null): Promise<GitOperationError | null> => {
+    const operation = await probeOperation(deps.metadataProbe, gitDir);
+    if (operation === null) return null;
+    if (operation === "unknown") {
+      return buildGitFailure(
+        "operation_check_failed",
+        "Could not verify whether a Git operation is in progress. Writes are disabled until the repository can be checked.",
+      );
+    }
+    return buildGitFailure(
+      "operation_in_progress",
+      `${gitOperationLabel(operation)} is in progress.`,
+    );
+  };
+
+  const dispatch = async (
+    root: string,
+    gitDir: string | null,
+    action: GitAction,
+  ): Promise<GitActionResult> => {
     switch (action.kind) {
       case "stage": {
         const stale = await requireKnownPaths(root, action.paths);
         if (stale) return { ok: false, error: stale };
-        const result = await deps.runner.run(root, ["add", "--", ...action.paths], {
-          timeoutMs: GIT_WRITE_TIMEOUT_MS,
-        });
+        // Ordinary bulk/row staging never stages an unmerged path (or a folder
+        // that contains one); that is the explicit conflict action's job.
+        const conflict = await requireNoConflictTargets(root, action.paths);
+        if (conflict) return { ok: false, error: conflict };
+        // The live unmerged read above is the final Git preflight. Check the
+        // operation immediately before the write, not before that read: an
+        // operation can begin while the read is in flight.
+        const blocked = await guardOperation(gitDir);
+        if (blocked) return { ok: false, error: blocked };
+        const result = await deps.runner.run(
+          root,
+          ["add", "--", ...action.paths.map(literalPathspec)],
+          { timeoutMs: GIT_WRITE_TIMEOUT_MS },
+        );
         if (result.code !== 0 || result.missing) {
           return failed(result);
         }
@@ -327,11 +615,20 @@ export function createGitService(deps: GitServiceDeps): GitService {
       }
 
       case "unstage": {
+        // Unstaging a conflict would rewrite the index stages the user has to
+        // resolve, so a path-targeted unstage refuses one before any write.
+        const conflict = await requireNoConflictTargets(root, action.paths);
+        if (conflict) return { ok: false, error: conflict };
+        // The conflict read is the final preflight before the first write.
+        const blocked = await guardOperation(gitDir);
+        if (blocked) return { ok: false, error: blocked };
         // `restore --staged` keeps the work tree; `reset` would too, but its
         // form depends on whether HEAD exists.
-        const result = await deps.runner.run(root, ["restore", "--staged", "--", ...action.paths], {
-          timeoutMs: GIT_WRITE_TIMEOUT_MS,
-        });
+        const result = await deps.runner.run(
+          root,
+          ["restore", "--staged", "--", ...action.paths.map(literalPathspec)],
+          { timeoutMs: GIT_WRITE_TIMEOUT_MS },
+        );
         if (result.code === 0 && !result.missing) {
           return ok(
             action.paths.length === 1
@@ -340,9 +637,18 @@ export function createGitService(deps: GitServiceDeps): GitService {
           );
         }
         // An empty repository has no HEAD to restore from; fall back to reset.
-        const fallback = await deps.runner.run(root, ["reset", "--", ...action.paths], {
-          timeoutMs: GIT_WRITE_TIMEOUT_MS,
-        });
+        // Both the operation and a stash conflict can appear while the restore
+        // was awaited. Revalidate the unmerged targets first, then check the
+        // operation immediately before the fallback write.
+        const fallbackConflict = await requireNoConflictTargets(root, action.paths);
+        if (fallbackConflict) return { ok: false, error: fallbackConflict };
+        const blockedFallback = await guardOperation(gitDir);
+        if (blockedFallback) return { ok: false, error: blockedFallback };
+        const fallback = await deps.runner.run(
+          root,
+          ["reset", "--", ...action.paths.map(literalPathspec)],
+          { timeoutMs: GIT_WRITE_TIMEOUT_MS },
+        );
         if (fallback.code !== 0 || fallback.missing) {
           return failed({
             ...result,
@@ -357,6 +663,14 @@ export function createGitService(deps: GitServiceDeps): GitService {
 
       case "stage-hunk":
       case "unstage-hunk": {
+        // A hunk patch cannot carry a three-way conflict resolution. Refuse the
+        // live unmerged index rather than advertising an action git would fail.
+        const unmerged = await requireNoUnmerged(root);
+        if (unmerged) return { ok: false, error: unmerged };
+        // The unmerged read is the final Git preflight; check the operation
+        // immediately before the apply.
+        const blocked = await guardOperation(gitDir);
+        if (blocked) return { ok: false, error: blocked };
         const applied = await applyHunkPatch(deps.runner, root, action.patch, {
           reverse: action.kind === "unstage-hunk",
         });
@@ -370,15 +684,28 @@ export function createGitService(deps: GitServiceDeps): GitService {
       }
 
       case "discard": {
+        // Check the path target before the safety snapshot and before anything
+        // touches the index, the work tree or the OS trash.
+        const conflict = await requireNoConflictTargets(root, action.paths);
+        if (conflict) return { ok: false, error: conflict };
         if (deps.preOpSnapshot) {
           await deps.preOpSnapshot(root, `discard ${action.paths.length} file(s)`);
         }
+        // A safety snapshot can take a while. Recheck the unmerged targets, then
+        // the operation, immediately before the destructive checkout/trash: a
+        // stash conflict can appear without any operation marker.
+        const afterSnapshot = await requireNoConflictTargets(root, action.paths);
+        if (afterSnapshot) return { ok: false, error: afterSnapshot };
+        const blocked = await guardOperation(gitDir);
+        if (blocked) return { ok: false, error: blocked };
         const tracked = action.untracked ? [] : action.paths;
         const untracked = action.untracked ? action.paths : [];
         if (tracked.length > 0) {
-          const result = await deps.runner.run(root, ["checkout", "--", ...tracked], {
-            timeoutMs: GIT_WRITE_TIMEOUT_MS,
-          });
+          const result = await deps.runner.run(
+            root,
+            ["checkout", "--", ...tracked.map(literalPathspec)],
+            { timeoutMs: GIT_WRITE_TIMEOUT_MS },
+          );
           if (result.code !== 0 || result.missing) {
             return failed(result);
           }
@@ -397,6 +724,12 @@ export function createGitService(deps: GitServiceDeps): GitService {
           }
           const refused: string[] = [];
           for (const path of untracked) {
+            // Each earlier trash move was awaited; revalidate the target, then
+            // check the operation immediately before the next destructive write.
+            const conflictNow = await requireNoConflictTargets(root, [path]);
+            if (conflictNow) return { ok: false, error: conflictNow };
+            const blocked = await guardOperation(gitDir);
+            if (blocked) return { ok: false, error: blocked };
             const moved = await deps.trash.trash(joinPath(root, path));
             if (!moved) refused.push(path);
           }
@@ -422,6 +755,14 @@ export function createGitService(deps: GitServiceDeps): GitService {
       case "commit": {
         const identity = await ensureIdentity(deps.runner, root);
         if (identity) return { ok: false, error: identity };
+        // An unmerged index cannot be committed (not even amended), regardless
+        // of what the capped snapshot still shows. This is the live check.
+        const unmerged = await requireNoUnmerged(root);
+        if (unmerged) return { ok: false, error: unmerged };
+        // The live unmerged read is the final Git preflight; check the operation
+        // immediately before committing.
+        const blocked = await guardOperation(gitDir);
+        if (blocked) return { ok: false, error: blocked };
         // `-F -` keeps the message byte-exact (no shell quoting, no `-m`
         // concatenation), and `--no-verify` is deliberately *not* passed: the
         // user's hooks are their own.
@@ -435,6 +776,23 @@ export function createGitService(deps: GitServiceDeps): GitService {
         }
         const firstLine = action.message.split("\n")[0] ?? "";
         return ok(action.amend ? "Amended the last commit." : `Committed: ${firstLine}`);
+      }
+
+      case "stage-conflict": {
+        // Only a deliberate action can reach here. Prove the pathspec cannot
+        // widen, then confirm the exact path is still unmerged, and only then
+        // check the operation: one of these reads is the final Git preflight.
+        const shape = await requireConflictShape(root, action.path);
+        if (shape) return { ok: false, error: shape };
+        const stale = await requireUnmergedExact(root, action.path);
+        if (stale) return { ok: false, error: stale };
+        const blocked = await guardOperation(gitDir);
+        if (blocked) return { ok: false, error: blocked };
+        const result = await deps.runner.run(root, ["add", "--", literalPathspec(action.path)], {
+          timeoutMs: GIT_WRITE_TIMEOUT_MS,
+        });
+        if (result.code !== 0 || result.missing) return failed(result);
+        return ok(`Staged the resolution of ${action.path}.`);
       }
 
       case "set-identity": {
@@ -491,6 +849,10 @@ export function createGitService(deps: GitServiceDeps): GitService {
           };
         }
         if (deps.preOpSnapshot) await deps.preOpSnapshot(root, `switch to ${branch}`);
+        // The snapshot is an awaited preflight; do not switch after a marker
+        // appeared while it was being taken.
+        const blocked = await guardOperation(gitDir);
+        if (blocked) return { ok: false, error: blocked };
         const result = await deps.runner.run(root, ["switch", branch], {
           timeoutMs: GIT_WRITE_TIMEOUT_MS,
         });
@@ -558,6 +920,10 @@ export function createGitService(deps: GitServiceDeps): GitService {
           const branch = repo.repo?.branch;
           const remote = repo.repo?.remotes[0] ?? "origin";
           if (branch) {
+            // The first push and the branch lookup were awaited; check right
+            // before issuing the second write.
+            const blocked = await guardOperation(gitDir);
+            if (blocked) return { ok: false, error: blocked };
             const pushed = await deps.runner.run(root, ["push", "--set-upstream", remote, branch], {
               timeoutMs: GIT_NETWORK_TIMEOUT_MS,
             });
@@ -609,9 +975,7 @@ export function createGitService(deps: GitServiceDeps): GitService {
     snapshot,
 
     async diff(projectPath, request) {
-      const repo = await readRepo(deps.runner, projectPath, {
-        ...(deps.pathKind ? { pathKind: deps.pathKind } : {}),
-      });
+      const repo = await readRepo(deps.runner, projectPath, repoOptions());
       if (!repo.available || !repo.repo) {
         return { scope: "working" as const, files: [], tooLarge: false, truncated: false };
       }
@@ -629,9 +993,7 @@ export function createGitService(deps: GitServiceDeps): GitService {
     },
 
     async log(projectPath, options = {}) {
-      const repo = await readRepo(deps.runner, projectPath, {
-        ...(deps.pathKind ? { pathKind: deps.pathKind } : {}),
-      });
+      const repo = await readRepo(deps.runner, projectPath, repoOptions());
       if (!repo.available || !repo.repo) return [];
       const limit = Math.max(1, Math.min(100, Math.floor(options.limit ?? 30)));
       const skip = Math.max(0, Math.floor(options.skip ?? 0));
@@ -639,38 +1001,58 @@ export function createGitService(deps: GitServiceDeps): GitService {
     },
 
     async headMessage(projectPath) {
-      const repo = await readRepo(deps.runner, projectPath, {
-        ...(deps.pathKind ? { pathKind: deps.pathKind } : {}),
-      });
+      const repo = await readRepo(deps.runner, projectPath, repoOptions());
       if (!repo.available || !repo.repo) return null;
       return readHeadMessage(deps.runner, repo.repo.root);
     },
 
     async action(projectPath, action) {
-      const repo = await readRepo(deps.runner, projectPath, {
-        ...(deps.pathKind ? { pathKind: deps.pathKind } : {}),
-      });
-      if (!repo.available || !repo.repo) {
-        // `init` is the one action a plain folder can accept.
-        if (action.kind === "init" && repo.reason === "not_a_repo") {
-          return runExclusive(projectPath, () => dispatch(projectPath, action));
+      const repo = await readRepo(deps.runner, projectPath, repoOptions());
+      const root = repo.repo?.root ?? repo.root;
+      if (!root) {
+        // `init` needs positive proof of a plain folder both before and inside
+        // the queue. A permission/ownership failure is not evidence to init.
+        if (action.kind === "init" && isConfirmedNotARepo(repo)) {
+          return runExclusive(projectPath, async () => {
+            const rechecked = await readRepo(deps.runner, projectPath, repoOptions());
+            const recheckedRoot = rechecked.repo?.root ?? rechecked.root;
+            if (recheckedRoot) {
+              // Do not act on a stale plain-folder decision under the wrong
+              // queue; the repository may live at an ancestor root.
+              return {
+                ok: false,
+                error: {
+                  code: "unknown",
+                  message:
+                    "A Git repository appeared here while initializing. Refresh Source Control and try again.",
+                  fix: "Refresh Source Control and retry.",
+                  recoverable: true,
+                },
+              };
+            }
+            if (isConfirmedNotARepo(rechecked)) {
+              return dispatch(projectPath, null, action);
+            }
+            return { ok: false, error: discoveryActionError(rechecked) };
+          });
         }
-        return {
-          ok: false,
-          error: {
-            code: repo.reason === "git_missing" ? "git_missing" : "not_a_repo",
-            message: gitUnavailableMessage(repo.reason ?? "not_a_repo"),
-            recoverable: false,
-          },
-        };
+        return { ok: false, error: discoveryActionError(repo) };
       }
-      return runExclusive(repo.repo.root, () => dispatch(repo.repo?.root ?? projectPath, action));
+      return runExclusive(root, async () => {
+        // Resolve the per-worktree Git directory fresh inside the queue. The
+        // discovery result's display `gitDir` may be a root fallback and must
+        // never be used as a metadata directory.
+        const gitDir = await resolveGitDir(deps.runner, root);
+        // The guard lives inside the canonical-root queue and runs before
+        // dispatch or any checkpoint/trash hook.
+        const blocked = await guardOperation(gitDir);
+        if (blocked) return { ok: false, error: blocked };
+        return dispatch(root, gitDir, action);
+      });
     },
 
     async commitContext(projectPath) {
-      const repo = await readRepo(deps.runner, projectPath, {
-        ...(deps.pathKind ? { pathKind: deps.pathKind } : {}),
-      });
+      const repo = await readRepo(deps.runner, projectPath, repoOptions());
       if (!repo.available || !repo.repo) {
         return {
           projectPath,
@@ -689,9 +1071,7 @@ export function createGitService(deps: GitServiceDeps): GitService {
     },
 
     async branches(projectPath) {
-      const repo = await readRepo(deps.runner, projectPath, {
-        ...(deps.pathKind ? { pathKind: deps.pathKind } : {}),
-      });
+      const repo = await readRepo(deps.runner, projectPath, repoOptions());
       if (!repo.available || !repo.repo) return { local: [], current: null };
       const result = await deps.runner.run(
         repo.repo.root,

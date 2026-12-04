@@ -9,6 +9,7 @@ import {
   parseDiffText,
   readCommitContext,
   readDiff,
+  splitUnmergedPresentations,
 } from "../../src/git/diff";
 import { createFakeGitRunner, createNodeGitRunner } from "../../src/git/runner";
 import {
@@ -265,20 +266,30 @@ index 1111111..2222222 100644
 
 describe("readDiff command shape", () => {
   it("asks for the working-tree diff by default", async () => {
-    const runner = createFakeGitRunner([{ args: ["diff", "--no-color"], stdout: MODIFIED }]);
+    // The conflict probe runs first for a staged/working read: an empty index
+    // answer is the ordinary case.
+    const runner = createFakeGitRunner([
+      { args: ["ls-files", "--unmerged", "-z"], stdout: "" },
+      { args: ["diff", "--no-color"], stdout: MODIFIED },
+    ]);
     const diff = await readDiff(runner, "/repo");
     expect(diff.scope).toBe("working");
     expect(diff.files[0]?.path).toBe("src/app.ts");
-    expect(runner.calls[0]?.args).toEqual(
+    expect(runner.calls[0]?.args).toEqual(["ls-files", "--unmerged", "-z"]);
+    expect(runner.calls[1]?.args).toEqual(
       expect.arrayContaining(["--no-ext-diff", "-U3", "--src-prefix=a/", "--dst-prefix=b/"]),
     );
   });
 
   it("asks for the staged diff with --cached", async () => {
-    const runner = createFakeGitRunner([{ args: ["diff", "--cached"], stdout: ADDED }]);
+    const runner = createFakeGitRunner([
+      { args: ["ls-files", "--unmerged", "-z"], stdout: "" },
+      { args: ["diff", "--cached"], stdout: ADDED },
+    ]);
     const diff = await readDiff(runner, "/repo", { staged: true });
     expect(diff.scope).toBe("staged");
-    expect(runner.calls[0]?.args).toContain("--cached");
+    expect(runner.calls[0]?.args).toEqual(["ls-files", "--unmerged", "-z"]);
+    expect(runner.calls[1]?.args).toContain("--cached");
   });
 
   it("reads a commit with show and no message in the patch", async () => {
@@ -286,15 +297,31 @@ describe("readDiff command shape", () => {
     const diff = await readDiff(runner, "/repo", { commit: "a".repeat(40) });
     expect(diff.scope).toBe("commit");
     expect(runner.calls[0]?.args).toContain("--format=");
+    // An explicit first-parent patch, so a merge commit is history rather than
+    // a combined diff that the conflict splitter would have to interpret.
+    expect(runner.calls[0]?.args).toContain("--diff-merges=first-parent");
     expect(runner.calls[0]?.args).toContain("a".repeat(40));
   });
 
   it("scopes a path after the -- separator", async () => {
-    const runner = createFakeGitRunner([{ args: ["diff", "--no-color"], stdout: MODIFIED }]);
+    const runner = createFakeGitRunner([
+      { args: ["ls-files", "--unmerged", "-z"], stdout: "" },
+      { args: ["diff", "--no-color"], stdout: MODIFIED },
+    ]);
     await readDiff(runner, "/repo", { path: "src/app.ts" });
-    const args = runner.calls[0]?.args ?? [];
+    // The targeted probe is literal, so a glob-like name cannot match another path.
+    expect(runner.calls[0]?.args).toEqual([
+      "ls-files",
+      "--unmerged",
+      "-z",
+      "--",
+      ":(literal)src/app.ts",
+    ]);
+    // The patch read uses the same literal pathspec: a glob-like name must not
+    // pull in a similarly named path (which could be the conflicted one).
+    const args = runner.calls[1]?.args ?? [];
     expect(args[args.length - 2]).toBe("--");
-    expect(args[args.length - 1]).toBe("src/app.ts");
+    expect(args[args.length - 1]).toBe(":(literal)src/app.ts");
   });
 
   it("refuses an untracked request instead of running git diff", async () => {
@@ -314,9 +341,80 @@ describe("readDiff command shape", () => {
 
   it("throws a classified parse error when git fails", async () => {
     const runner = createFakeGitRunner([
+      { args: ["ls-files", "--unmerged", "-z"], stdout: "" },
       { args: ["diff"], code: 128, stderr: "fatal: not a git repository" },
     ]);
     await expect(readDiff(runner, "/repo")).rejects.toThrow(/git diff failed/);
+  });
+});
+
+describe("splitUnmergedPresentations", () => {
+  it("keeps ordinary patches untouched", () => {
+    const split = splitUnmergedPresentations(MODIFIED);
+    expect(split.ordinary).toBe(MODIFIED);
+    expect(split.names).toEqual([]);
+    expect(split.combined).toBe(false);
+    expect(split.notice).toBe(false);
+  });
+
+  it("removes a combined section and the ordinary patch after it", () => {
+    const combined = `diff --cc src/my file.ts
+index 1111111,2222222..0000000
+--- a/src/my file.ts
++++ b/src/my file.ts
+@@@ -1,1 -1,1 +1,5 @@@
+++<<<<<<< HEAD
+ +main
+++=======
++ side
+++>>>>>>> side
+`;
+    const split = splitUnmergedPresentations(`${combined}${MODIFIED}`);
+    expect(split.combined).toBe(true);
+    expect(split.names).toEqual(["src/my file.ts"]);
+    expect(split.ordinary).toBe(MODIFIED);
+  });
+
+  it("removes notice lines, including one between two patches", () => {
+    const text = `* Unmerged path a.ts\n${MODIFIED}* Unmerged path b.ts\n`;
+    const split = splitUnmergedPresentations(text);
+    expect(split.notice).toBe(true);
+    expect(split.names).toEqual(["a.ts", "b.ts"]);
+    expect(split.ordinary).toBe(MODIFIED);
+  });
+
+  it("keeps a notice that follows a combined section", () => {
+    // A race can emit both shapes; the prose marker names a path the combined
+    // header does not, so it must not be swallowed while skipping the section.
+    const text = `diff --cc a.ts
+index 1111111,2222222..0000000
+--- a/a.ts
++++ b/a.ts
+@@@ -1,1 -1,1 +1,2 @@@
+ +body
+* Unmerged path b.ts
+`;
+    const split = splitUnmergedPresentations(text);
+    expect(split.combined).toBe(true);
+    expect(split.notice).toBe(true);
+    expect(split.names).toEqual(["a.ts", "b.ts"]);
+    expect(split.ordinary).toBe("");
+  });
+
+  it("does not mistake patch content for a presentation", () => {
+    // A context/removal line is prefixed by ' ', '-' or '+', so only a header at
+    // column 0 is a section.
+    const text = `diff --git a/x b/x
+--- a/x
++++ b/x
+@@ -1,1 +1,1 @@
+-* Unmerged path fake.ts
++diff --cc fake.ts
+`;
+    const split = splitUnmergedPresentations(text);
+    expect(split.ordinary).toBe(text);
+    expect(split.combined).toBe(false);
+    expect(split.notice).toBe(false);
   });
 });
 
@@ -646,5 +744,683 @@ describe("readCommitContext", () => {
     expect(section.length).toBeGreaterThan(MAX_COMMIT_CONTEXT_BYTES);
     expect(context.truncated).toBe(true);
     expect(context.patch.length).toBeLessThanOrEqual(MAX_COMMIT_CONTEXT_BYTES);
+  });
+});
+
+/** The exact flags the engine passes to `git diff`. */
+const APP_DIFF_FLAGS = [
+  "--no-color",
+  "--no-ext-diff",
+  "--no-textconv",
+  "-U3",
+  "--src-prefix=a/",
+  "--dst-prefix=b/",
+];
+
+/**
+ * A disposable repository in the middle of a conflicted merge, with two
+ * independent ordinary edits:
+ *
+ *  - `README.md` is unmerged (all three stages);
+ *  - `src/keep.ts` is modified in the work tree only;
+ *  - `src/ordinary.ts` and `src/staged.ts` are staged;
+ *  - `src/untracked.ts` exists but is not in the index.
+ *
+ * The raw expectations below were recorded from this fixture and are asserted
+ * verbatim, because the whole point of the conflict reader is what Git actually
+ * prints — not our idea of it.
+ */
+async function conflictedMergeFixture(): Promise<{
+  fixture: GitFixture;
+  runner: ReturnType<typeof createNodeGitRunner>;
+  mainSha: string;
+}> {
+  const fixture = await gitFixture();
+  if (fixture.skipReason) throw new Error(fixture.skipReason);
+  const runner = createNodeGitRunner();
+  try {
+    await fixture.write("src/keep.ts", "keep = 1;\n");
+    await fixture.write("src/ordinary.ts", "ordinary = 1;\n");
+    await fixture.git(["add", "-A"]);
+    await fixture.git(["commit", "-m", "seed files"]);
+
+    await fixture.git(["checkout", "-b", "side"]);
+    await fixture.write("README.md", "side\n");
+    await fixture.git(["commit", "-am", "side"]);
+    await fixture.git(["checkout", "main"]);
+    await fixture.write("README.md", "main\n");
+    await fixture.git(["commit", "-am", "main"]);
+    const merge = await fixture.tryGit(["merge", "side"]);
+    expect(merge.code).not.toBe(0);
+
+    await fixture.write("src/keep.ts", "keep = 2;\n");
+    await fixture.write("src/ordinary.ts", "ordinary = 2;\n");
+    await fixture.git(["add", "src/ordinary.ts"]);
+    await fixture.write("src/staged.ts", "staged = 1;\n");
+    await fixture.git(["add", "src/staged.ts"]);
+    await fixture.write("src/untracked.ts", "untracked = 1;\n");
+    return { fixture, runner, mainSha: (await fixture.git(["rev-parse", "HEAD"])).trim() };
+  } catch (error) {
+    await fixture.cleanup();
+    throw error;
+  }
+}
+
+describe("real unmerged diff output", () => {
+  it("records the combined working section and the staged 'Unmerged path' line", async () => {
+    const { fixture, runner } = await conflictedMergeFixture();
+    try {
+      const run = (args: string[]): Promise<{ code: number; stdout: string }> =>
+        runner.run(fixture.root, args, { timeoutMs: 20_000 });
+
+      // Aggregate working tree: a combined section for the unmerged path, then
+      // the ordinary patch for the independently modified file.
+      const working = await run(["diff", ...APP_DIFF_FLAGS]);
+      expect(working.code).toBe(0);
+      expect(working.stdout.startsWith("diff --cc README.md\n")).toBe(true);
+      expect(working.stdout).toContain("@@@ -1,1 -1,1 +1,5 @@@");
+      expect(working.stdout).toContain("++<<<<<<< HEAD");
+      expect(working.stdout).toContain("\ndiff --git a/src/keep.ts b/src/keep.ts\n");
+      expect(working.stdout).not.toContain("src/ordinary.ts");
+
+      // Targeted working read of the unmerged path: the combined section only.
+      const workingTarget = await run(["diff", ...APP_DIFF_FLAGS, "--", "README.md"]);
+      expect(workingTarget.stdout.startsWith("diff --cc README.md\n")).toBe(true);
+      expect(workingTarget.stdout).not.toContain("diff --git ");
+
+      // Targeted working read of a regular path is an ordinary patch.
+      const workingRegular = await run(["diff", ...APP_DIFF_FLAGS, "--", "src/keep.ts"]);
+      expect(workingRegular.stdout.startsWith("diff --git a/src/keep.ts b/src/keep.ts\n")).toBe(
+        true,
+      );
+      expect(workingRegular.stdout).not.toContain("README.md");
+
+      // Aggregate index: a prose notice line, then the ordinary staged patches.
+      const staged = await run(["diff", "--cached", ...APP_DIFF_FLAGS]);
+      expect(staged.code).toBe(0);
+      expect(staged.stdout.startsWith("* Unmerged path README.md\n")).toBe(true);
+      expect(staged.stdout).toContain("diff --git a/src/ordinary.ts b/src/ordinary.ts");
+      expect(staged.stdout).toContain("diff --git a/src/staged.ts b/src/staged.ts");
+      expect(staged.stdout).not.toContain("src/keep.ts");
+
+      // Targeted index read of the unmerged path is the notice line alone: no
+      // patch section at all, so a parser must not read this as "no changes".
+      const stagedTarget = await run(["diff", "--cached", ...APP_DIFF_FLAGS, "--", "README.md"]);
+      expect(stagedTarget.stdout).toBe("* Unmerged path README.md\n");
+
+      // A Git diff filter does NOT suppress the combined working section. This
+      // is why the reader separates recognised sections instead of filtering.
+      const filteredWorking = await run([
+        "diff",
+        "--diff-filter=ACDMRTXB",
+        ...APP_DIFF_FLAGS,
+        "--",
+        "README.md",
+      ]);
+      expect(filteredWorking.stdout.startsWith("diff --cc README.md\n")).toBe(true);
+
+      // The index genuinely has three unmerged stages for the path.
+      const unmerged = await runner.run(fixture.root, ["ls-files", "--unmerged", "-z"], {
+        timeoutMs: 20_000,
+      });
+      expect(unmerged.stdout.split("\u0000").filter((record) => record.length > 0)).toHaveLength(3);
+    } finally {
+      await fixture.cleanup();
+    }
+  }, 120_000);
+
+  it("records a modify/delete conflict as the notice line in both scopes", async () => {
+    const fixture = await gitFixture();
+    if (fixture.skipReason) return;
+    try {
+      const runner = createNodeGitRunner();
+      // A two-stage conflict has no combined patch: Git prints the prose line
+      // for both the work tree and the index, even with a space in the name.
+      await fixture.write("my file.txt", "one\n");
+      await fixture.git(["add", "-A"]);
+      await fixture.git(["commit", "-m", "seed"]);
+      await fixture.git(["checkout", "-b", "side"]);
+      await fixture.git(["rm", "my file.txt"]);
+      await fixture.git(["commit", "-m", "delete"]);
+      await fixture.git(["checkout", "main"]);
+      await fixture.write("my file.txt", "two\n");
+      await fixture.git(["commit", "-am", "modify"]);
+      const merge = await fixture.tryGit(["merge", "side"]);
+      expect(merge.code).not.toBe(0);
+
+      for (const scopeFlags of [[], ["--cached"]]) {
+        const result = await runner.run(fixture.root, ["diff", ...scopeFlags, ...APP_DIFF_FLAGS], {
+          timeoutMs: 20_000,
+        });
+        expect(result.stdout).toBe("* Unmerged path my file.txt\n");
+      }
+      const targeted = await runner.run(
+        fixture.root,
+        ["diff", "--cached", ...APP_DIFF_FLAGS, "--", "my file.txt"],
+        { timeoutMs: 20_000 },
+      );
+      expect(targeted.stdout).toBe("* Unmerged path my file.txt\n");
+    } finally {
+      await fixture.cleanup();
+    }
+  }, 120_000);
+});
+
+/**
+ * The tests below assert what the reader does with the output recorded above.
+ * The rule they pin: a conflict is a *notice*, never an empty diff, never a
+ * nameless file with no hunks, and never a reason to hide the ordinary patches
+ * that came beside it.
+ */
+describe("conflict-aware diff reads", () => {
+  const UNMERGED_SHA = "a".repeat(40);
+  function unmergedRecord(path: string, stage = 1): string {
+    return `100644 ${UNMERGED_SHA} ${stage}\t${path}\u0000`;
+  }
+  const EMPTY_PROBE = { args: ["ls-files", "--unmerged", "-z"], stdout: "" };
+
+  it("returns a notice-only read for a targeted working conflict", async () => {
+    const { fixture, runner } = await conflictedMergeFixture();
+    try {
+      const diff = await readDiff(runner, fixture.root, { path: "README.md" });
+      expect(diff.scope).toBe("working");
+      expect(diff.files).toEqual([]);
+      expect(diff.tooLarge).toBe(false);
+      expect(diff.conflicted).toBe(true);
+      expect(diff.conflictedPaths).toEqual(["README.md"]);
+      expect(diff.conflictMessage).toMatch(/unresolved conflicts/);
+      expect(diff.conflictMessage).toMatch(/no ordinary unified diff/);
+    } finally {
+      await fixture.cleanup();
+    }
+  }, 120_000);
+
+  it("returns a notice-only read for a targeted staged conflict", async () => {
+    const { fixture, runner } = await conflictedMergeFixture();
+    try {
+      const diff = await readDiff(runner, fixture.root, { path: "README.md", staged: true });
+      expect(diff.scope).toBe("staged");
+      expect(diff.files).toEqual([]);
+      expect(diff.conflicted).toBe(true);
+      expect(diff.conflictedPaths).toEqual(["README.md"]);
+      expect(diff.conflictMessage).toMatch(/unresolved conflicts/);
+    } finally {
+      await fixture.cleanup();
+    }
+  }, 120_000);
+
+  it("does not even read a patch for a confirmed targeted conflict", async () => {
+    const runner = createFakeGitRunner([
+      { args: ["ls-files", "--unmerged", "-z"], stdout: unmergedRecord("README.md") },
+    ]);
+    const diff = await readDiff(runner, "/repo", { path: "README.md" });
+    expect(diff.conflicted).toBe(true);
+    expect(diff.files).toEqual([]);
+    // Only the probe ran: there is no ordinary patch to fetch.
+    expect(runner.calls.map((call) => call.args)).toEqual([
+      ["ls-files", "--unmerged", "-z", "--", ":(literal)README.md"],
+    ]);
+  });
+
+  it("keeps every readable ordinary patch beside the working conflict notice", async () => {
+    const { fixture, runner } = await conflictedMergeFixture();
+    try {
+      const diff = await readDiff(runner, fixture.root);
+      // The combined README section is withheld; the ordinary patch survives.
+      expect(diff.files.map((file) => file.path)).toEqual(["src/keep.ts"]);
+      expect(diff.files[0]?.hunks.length).toBeGreaterThan(0);
+      expect(diff.conflicted).toBe(true);
+      expect(diff.conflictedPaths).toEqual(["README.md"]);
+      expect(diff.conflictMessage).toMatch(/Ordinary changes are still listed/);
+      expect(diff.tooLarge).toBe(false);
+    } finally {
+      await fixture.cleanup();
+    }
+  }, 120_000);
+
+  it("keeps every readable ordinary patch beside the staged conflict notice", async () => {
+    const { fixture, runner } = await conflictedMergeFixture();
+    try {
+      const diff = await readDiff(runner, fixture.root, { staged: true });
+      expect(diff.files.map((file) => file.path)).toEqual(["src/ordinary.ts", "src/staged.ts"]);
+      expect(diff.files.every((file) => file.hunks.length > 0)).toBe(true);
+      expect(diff.conflicted).toBe(true);
+      expect(diff.conflictedPaths).toEqual(["README.md"]);
+    } finally {
+      await fixture.cleanup();
+    }
+  }, 120_000);
+
+  it("leaves a regular target beside a conflict unchanged", async () => {
+    const { fixture, runner } = await conflictedMergeFixture();
+    try {
+      const diff = await readDiff(runner, fixture.root, { path: "src/keep.ts" });
+      expect(diff.files.map((file) => file.path)).toEqual(["src/keep.ts"]);
+      expect(diff.conflicted).toBeUndefined();
+      expect(diff.conflictedPaths).toBeUndefined();
+      expect(diff.conflictMessage).toBeUndefined();
+    } finally {
+      await fixture.cleanup();
+    }
+  }, 120_000);
+
+  it("never consults the live index for a historical commit diff", async () => {
+    const { fixture, runner, mainSha } = await conflictedMergeFixture();
+    try {
+      const diff = await readDiff(runner, fixture.root, { commit: mainSha });
+      expect(diff.scope).toBe("commit");
+      expect(diff.conflicted).toBeUndefined();
+      const readme = diff.files.find((file) => file.path === "README.md");
+      expect(readme?.hunks.length).toBeGreaterThan(0);
+
+      // The same path, read from history, is still an ordinary patch even
+      // though the live index has it unmerged right now.
+      const targeted = await readDiff(runner, fixture.root, {
+        commit: mainSha,
+        path: "README.md",
+      });
+      expect(targeted.conflicted).toBeUndefined();
+      expect(targeted.files[0]?.path).toBe("README.md");
+      expect(targeted.files[0]?.hunks.length).toBeGreaterThan(0);
+    } finally {
+      await fixture.cleanup();
+    }
+  }, 120_000);
+
+  it("reports conflict-only output as a notice, not 'no differences'", async () => {
+    const fixture = await gitFixture();
+    if (fixture.skipReason) return;
+    try {
+      const runner = createNodeGitRunner();
+      await fixture.git(["checkout", "-b", "side"]);
+      await fixture.write("README.md", "side\n");
+      await fixture.git(["commit", "-am", "side"]);
+      await fixture.git(["checkout", "main"]);
+      await fixture.write("README.md", "main\n");
+      await fixture.git(["commit", "-am", "main"]);
+      expect((await fixture.tryGit(["merge", "side"])).code).not.toBe(0);
+
+      const working = await readDiff(runner, fixture.root);
+      expect(working.files).toEqual([]);
+      expect(working.conflicted).toBe(true);
+      expect(working.conflictedPaths).toEqual(["README.md"]);
+
+      const staged = await readDiff(runner, fixture.root, { staged: true });
+      expect(staged.files).toEqual([]);
+      expect(staged.conflicted).toBe(true);
+      expect(staged.conflictedPaths).toEqual(["README.md"]);
+    } finally {
+      await fixture.cleanup();
+    }
+  }, 120_000);
+
+  it("recognises a modify/delete conflict named with a space", async () => {
+    const fixture = await gitFixture();
+    if (fixture.skipReason) return;
+    try {
+      const runner = createNodeGitRunner();
+      await fixture.write("my file.txt", "one\n");
+      await fixture.git(["add", "-A"]);
+      await fixture.git(["commit", "-m", "seed"]);
+      await fixture.git(["checkout", "-b", "side"]);
+      await fixture.git(["rm", "my file.txt"]);
+      await fixture.git(["commit", "-m", "delete"]);
+      await fixture.git(["checkout", "main"]);
+      await fixture.write("my file.txt", "two\n");
+      await fixture.git(["commit", "-am", "modify"]);
+      expect((await fixture.tryGit(["merge", "side"])).code).not.toBe(0);
+
+      for (const staged of [false, true]) {
+        const diff = await readDiff(
+          runner,
+          fixture.root,
+          staged ? { path: "my file.txt", staged: true } : { path: "my file.txt" },
+        );
+        expect(diff.conflicted).toBe(true);
+        expect(diff.conflictedPaths).toEqual(["my file.txt"]);
+        expect(diff.files).toEqual([]);
+      }
+    } finally {
+      await fixture.cleanup();
+    }
+  }, 120_000);
+
+  it("recognises a combined section that appears after a clean probe", async () => {
+    // The probe and the diff are two reads; a conflict can land between them.
+    const combined = `diff --cc README.md
+index 1111111,2222222..0000000
+--- a/README.md
++++ b/README.md
+@@@ -1,1 -1,1 +1,5 @@@
+++<<<<<<< HEAD
+ +main
+++=======
++ side
+++>>>>>>> side
+`;
+    const runner = createFakeGitRunner([
+      EMPTY_PROBE,
+      { args: ["diff", "--no-color"], stdout: combined },
+    ]);
+    const diff = await readDiff(runner, "/repo", { path: "README.md" });
+    expect(diff.files).toEqual([]);
+    expect(diff.conflicted).toBe(true);
+    expect(diff.conflictedPaths).toEqual(["README.md"]);
+    expect(diff.conflictMessage).toMatch(/unresolved conflicts/);
+  });
+
+  it("still keeps ordinary patches when the probe missed a conflict", async () => {
+    const runner = createFakeGitRunner([
+      EMPTY_PROBE,
+      {
+        args: ["diff", "--no-color"],
+        stdout: `* Unmerged path src/conflict.ts\n${MODIFIED}`,
+      },
+    ]);
+    const diff = await readDiff(runner, "/repo");
+    expect(diff.files.map((file) => file.path)).toEqual(["src/app.ts"]);
+    expect(diff.conflicted).toBe(true);
+    expect(diff.conflictedPaths).toEqual(["src/conflict.ts"]);
+  });
+
+  it("warns even when no conflict path can be displayed", async () => {
+    const runner = createFakeGitRunner([
+      { args: ["ls-files", "--unmerged", "-z"], stdout: unmergedRecord("../escape") },
+      { args: ["diff", "--no-color"], stdout: "" },
+    ]);
+    const diff = await readDiff(runner, "/repo");
+    expect(diff.conflicted).toBe(true);
+    expect(diff.conflictedPaths).toEqual([]);
+    expect(diff.conflictMessage).toMatch(/could not be shown/);
+    // Empty files are not rendered as "no differences" by the dialog.
+    expect(diff.files).toEqual([]);
+  });
+
+  it("keeps tooLarge and truncated facts beside the notice", async () => {
+    const runner = createFakeGitRunner([
+      { args: ["ls-files", "--unmerged", "-z"], stdout: unmergedRecord("README.md") },
+      {
+        args: ["diff", "--no-color"],
+        stdout: `* Unmerged path README.md\n${"x".repeat(MAX_DIFF_BYTES + 1)}`,
+      },
+    ]);
+    const diff = await readDiff(runner, "/repo");
+    expect(diff.tooLarge).toBe(true);
+    expect(diff.conflicted).toBe(true);
+    expect(diff.conflictedPaths).toEqual(["README.md"]);
+  });
+
+  it("treats a truncated stream as truncated, not as a complete read", async () => {
+    const runner = createFakeGitRunner([
+      EMPTY_PROBE,
+      {
+        args: ["diff", "--no-color"],
+        stdout: `index 1111111..2222222 100644\n${MODIFIED}`,
+        stdoutTruncated: true,
+      },
+    ]);
+    const diff = await readDiff(runner, "/repo");
+    // The leading partial section is dropped at the first complete header.
+    expect(diff.files.map((file) => file.path)).toEqual(["src/app.ts"]);
+    expect(diff.truncated).toBe(true);
+    expect(diff.conflicted).toBeUndefined();
+  });
+
+  it("refuses a truncated stream with no complete section", async () => {
+    const runner = createFakeGitRunner([
+      EMPTY_PROBE,
+      { args: ["diff", "--no-color"], stdout: "index 1111111..2222222", stdoutTruncated: true },
+    ]);
+    await expect(readDiff(runner, "/repo")).rejects.toThrow(/truncated/);
+  });
+
+  it("fails when the runner times out instead of showing a partial read", async () => {
+    const runner = createFakeGitRunner([
+      EMPTY_PROBE,
+      { args: ["diff", "--no-color"], timedOut: true },
+    ]);
+    await expect(readDiff(runner, "/repo")).rejects.toThrow(/timed out/);
+  });
+
+  it("fails honestly when the unmerged probe fails", async () => {
+    const runner = createFakeGitRunner([
+      { args: ["ls-files", "--unmerged", "-z"], code: 128, stderr: "fatal: index unreadable" },
+      { args: ["diff", "--no-color"], stdout: MODIFIED },
+    ]);
+    await expect(readDiff(runner, "/repo")).rejects.toThrow(
+      /could not verify unresolved conflicts/,
+    );
+    // No ordinary patch was read, so the caller cannot mistake this for "clean".
+    expect(runner.calls).toHaveLength(1);
+  });
+
+  it("keeps a glob-like target literal so a similarly named conflict is not pulled in", async () => {
+    const fixture = await gitFixture();
+    if (fixture.skipReason) return;
+    try {
+      const runner = createNodeGitRunner();
+      await fixture.write("a[1].txt", "bracket one\n");
+      await fixture.write("a1.txt", "plain one\n");
+      await fixture.git(["add", "-A"]);
+      await fixture.git(["commit", "-m", "seed names"]);
+
+      await fixture.git(["checkout", "-b", "side"]);
+      await fixture.write("a1.txt", "side\n");
+      await fixture.git(["commit", "-am", "side"]);
+      await fixture.git(["checkout", "main"]);
+      await fixture.write("a1.txt", "main\n");
+      await fixture.git(["commit", "-am", "main"]);
+      expect((await fixture.tryGit(["merge", "side"])).code).not.toBe(0);
+
+      await fixture.write("a[1].txt", "bracket two\n");
+
+      // Recorded for the record: the *raw* pathspec is a glob, so it pulls in
+      // the similarly named conflicted file in addition to the requested one.
+      // The literal read below is the fix for exactly this.
+      const raw = await runner.run(fixture.root, ["diff", ...APP_DIFF_FLAGS, "--", "a[1].txt"], {
+        timeoutMs: 20_000,
+      });
+      expect(raw.stdout.startsWith("diff --cc a1.txt")).toBe(true);
+      expect(raw.stdout).toContain("diff --git a/a[1].txt b/a[1].txt");
+
+      // The literal read returns the requested file and nothing else.
+      const bracket = await readDiff(runner, fixture.root, { path: "a[1].txt" });
+      expect(bracket.files.map((file) => file.path)).toEqual(["a[1].txt"]);
+      expect(bracket.conflicted).toBeUndefined();
+      expect(bracket.conflictMessage).toBeUndefined();
+
+      // The aggregate read still reports the conflict and the ordinary patch.
+      const aggregate = await readDiff(runner, fixture.root);
+      expect(aggregate.conflicted).toBe(true);
+      expect(aggregate.conflictedPaths).toEqual(["a1.txt"]);
+      expect(aggregate.files.map((file) => file.path)).toEqual(["a[1].txt"]);
+    } finally {
+      await fixture.cleanup();
+    }
+  }, 120_000);
+
+  it.skipIf(process.platform === "win32")(
+    "reads a colon-like filename literally on POSIX",
+    async () => {
+      // A colon is a valid filename on POSIX but not on Windows (Git reads the
+      // name as a drive path and refuses it as outside the repository), so this
+      // real fixture runs only where the platform supports it.
+      const fixture = await gitFixture();
+      if (fixture.skipReason) return;
+      try {
+        const runner = createNodeGitRunner();
+        await fixture.write("name:part.txt", "one\n");
+        await fixture.git(["add", "-A"]);
+        await fixture.git(["commit", "-m", "seed"]);
+        await fixture.write("name:part.txt", "two\n");
+
+        const diff = await readDiff(runner, fixture.root, { path: "name:part.txt" });
+        expect(diff.files.map((file) => file.path)).toEqual(["name:part.txt"]);
+        expect(diff.conflicted).toBeUndefined();
+      } finally {
+        await fixture.cleanup();
+      }
+    },
+    120_000,
+  );
+
+  it("sends a colon-like pathspec as one literal argv entry", async () => {
+    // The `:(literal)` prefix is what keeps a leading colon from being read as
+    // pathspec magic; the same argv shape is used for the probe and the patch.
+    const runner = createFakeGitRunner([
+      { args: ["ls-files", "--unmerged", "-z"], stdout: "" },
+      { args: ["diff", "--no-color"], stdout: MODIFIED },
+    ]);
+    await readDiff(runner, "/repo", { path: ":magic.txt" });
+    expect(runner.calls[0]?.args).toEqual([
+      "ls-files",
+      "--unmerged",
+      "-z",
+      "--",
+      ":(literal):magic.txt",
+    ]);
+    const args = runner.calls[1]?.args ?? [];
+    expect(args[args.length - 1]).toBe(":(literal):magic.txt");
+  });
+
+  it("reads a historical merge commit as an ordinary first-parent diff", async () => {
+    const fixture = await gitFixture();
+    if (fixture.skipReason) return;
+    try {
+      const runner = createNodeGitRunner();
+      await fixture.write("README.md", "base\n");
+      await fixture.write("notes.txt", "one\n");
+      await fixture.git(["add", "-A"]);
+      await fixture.git(["commit", "-m", "seed"]);
+
+      await fixture.git(["checkout", "-b", "feature"]);
+      await fixture.write("feature.txt", "feature\n");
+      await fixture.git(["add", "feature.txt"]);
+      await fixture.git(["commit", "-m", "feature"]);
+      await fixture.git(["checkout", "main"]);
+      await fixture.write("notes.txt", "two\n");
+      await fixture.git(["commit", "-am", "main notes"]);
+      await fixture.git(["merge", "--no-ff", "feature", "-m", "merge feature"]);
+      const mergeSha = (await fixture.git(["rev-parse", "HEAD"])).trim();
+
+      // A live conflict exists in a different path while that merge is read.
+      await fixture.git(["checkout", "-b", "side2"]);
+      await fixture.write("README.md", "side\n");
+      await fixture.git(["commit", "-am", "side"]);
+      await fixture.git(["checkout", "main"]);
+      await fixture.write("README.md", "main\n");
+      await fixture.git(["commit", "-am", "main readme"]);
+      expect((await fixture.tryGit(["merge", "side2"])).code).not.toBe(0);
+
+      // Recorded shape on this Git: an unexplicit `show` of a merge with these
+      // flags prints nothing at all, so merge history would silently vanish.
+      // The explicit first-parent format below is what keeps it readable.
+      const unflagged = await runner.run(
+        fixture.root,
+        ["show", "--format=", ...APP_DIFF_FLAGS, mergeSha],
+        { timeoutMs: 20_000 },
+      );
+      expect(unflagged.stdout).toBe("");
+
+      // The engine's explicit format is an ordinary patch.
+      const raw = await runner.run(
+        fixture.root,
+        ["show", "--format=", "--diff-merges=first-parent", ...APP_DIFF_FLAGS, mergeSha],
+        { timeoutMs: 20_000 },
+      );
+      expect(raw.stdout.startsWith("diff --git ")).toBe(true);
+      expect(raw.stdout).not.toContain("diff --cc ");
+
+      const historical = await readDiff(runner, fixture.root, { commit: mergeSha });
+      expect(historical.conflicted).toBeUndefined();
+      expect(historical.conflictMessage).toBeUndefined();
+      const featureFile = historical.files.find((file) => file.path === "feature.txt");
+      expect(featureFile?.status).toBe("added");
+      expect(featureFile?.hunks.length).toBeGreaterThan(0);
+
+      const targeted = await readDiff(runner, fixture.root, {
+        commit: mergeSha,
+        path: "feature.txt",
+      });
+      expect(targeted.conflicted).toBeUndefined();
+      expect(targeted.files.map((file) => file.path)).toEqual(["feature.txt"]);
+      expect(targeted.files[0]?.hunks.length).toBeGreaterThan(0);
+
+      // The live conflict is still reported for the path that has it.
+      const live = await readDiff(runner, fixture.root, { path: "README.md" });
+      expect(live.conflicted).toBe(true);
+    } finally {
+      await fixture.cleanup();
+    }
+  }, 120_000);
+
+  it("never treats a historical combined presentation as a conflict", async () => {
+    // A commit is read from history: `git show --cc`/`--combined` output for a
+    // merge is not a live unmerged index and must not get a conflict notice.
+    const combined = `diff --cc README.md
+index 1111111,2222222..0000000
+--- a/README.md
++++ b/README.md
+@@@ -1,1 -1,1 +1,5 @@@
+++<<<<<<< HEAD
+ +main
+++=======
++ side
+++>>>>>>> side
+`;
+    const runner = createFakeGitRunner([{ args: ["show", "--format="], stdout: combined }]);
+    const diff = await readDiff(runner, "/repo", { commit: "b".repeat(40), path: "README.md" });
+    // No probe call, no conflict metadata: the splitter is a live-index reader.
+    expect(runner.calls.map((call) => call.args[0])).toEqual(["show"]);
+    expect(diff.conflicted).toBeUndefined();
+    expect(diff.conflictedPaths).toBeUndefined();
+    expect(diff.conflictMessage).toBeUndefined();
+  });
+
+  it("reads a truncated combined-only tail as a conflict notice, not a parse error", async () => {
+    const combinedTail = `@@@ -1,1 -1,1 +1,5 @@@
+++<<<<<<< HEAD
+ +main
+++=======
++ side
+`;
+    const runner = createFakeGitRunner([
+      { args: ["ls-files", "--unmerged", "-z"], stdout: unmergedRecord("README.md") },
+      { args: ["diff", "--no-color"], stdout: combinedTail, stdoutTruncated: true },
+    ]);
+    const diff = await readDiff(runner, "/repo");
+    // No complete boundary survived, so nothing is parsed as an ordinary patch
+    // and the read is not rendered as an empty diff.
+    expect(diff.files).toEqual([]);
+    expect(diff.truncated).toBe(true);
+    expect(diff.conflicted).toBe(true);
+    expect(diff.conflictedPaths).toEqual(["README.md"]);
+  });
+
+  it("finds the first verified boundary in a truncated tail", async () => {
+    const runner = createFakeGitRunner([
+      EMPTY_PROBE,
+      {
+        args: ["diff", "--no-color"],
+        stdout: `@@@ partial combined body\n* Unmerged path src/conflict.ts\n${MODIFIED}`,
+        stdoutTruncated: true,
+      },
+    ]);
+    const diff = await readDiff(runner, "/repo");
+    // The partial combined body before the notice is dropped, the notice is
+    // recognized, and the complete ordinary section is parsed.
+    expect(diff.files.map((file) => file.path)).toEqual(["src/app.ts"]);
+    expect(diff.conflicted).toBe(true);
+    expect(diff.conflictedPaths).toEqual(["src/conflict.ts"]);
+    expect(diff.truncated).toBe(true);
+  });
+
+  it("keeps a genuine parse failure a parse failure", async () => {
+    const runner = createFakeGitRunner([
+      EMPTY_PROBE,
+      { args: ["diff", "--no-color"], stdout: "this is not a patch\n" },
+    ]);
+    await expect(readDiff(runner, "/repo")).rejects.toThrow(DiffParseError);
+    await expect(readDiff(runner, "/repo")).rejects.toThrow(/could not parse the diff/);
   });
 });

@@ -17,6 +17,7 @@ import { Button } from "../ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "../ui/dialog";
 import { useAppStore } from "../state/app-store";
 import { buildHunkPatch } from "../../../shared/git-patch";
+import { gitWriteBlockReason, gitWritesBlocked, hasUnmergedConflicts } from "./changes-view";
 import { gitStatusLetter, gitStatusTone, type GitDiffFile } from "../../../shared/git";
 
 const SCOPE_LABEL = {
@@ -61,15 +62,36 @@ function Hunk({ file, hunkIndex }: { file: GitDiffFile; hunkIndex: number }) {
   const state = useAppStore((s) => s.gitDiff);
   const runGitAction = useAppStore((s) => s.runGitAction);
   const openGitDiff = useAppStore((s) => s.openGitDiff);
+  // The dialog can stay open while the repository changes underneath it, so the
+  // gate reads the project's *latest* snapshot rather than the one that opened
+  // the dialog.
+  const projectPath = state?.projectPath ?? "";
+  const snapshot = useAppStore((s) => (projectPath ? s.git[projectPath] : undefined));
 
   const hunk = file.hunks[hunkIndex];
   if (!hunk || !state) return null;
   const staged = state.diff.scope === "staged";
   // A new file has no index side, so there is no hunk to apply: only the
   // Changes row's whole-file Stage action is meaningful for an untracked file.
-  const readOnly = state.diff.scope === "commit" || file.status === "untracked";
+  // An active operation (or an unverifiable one) also makes the hunk read-only,
+  // and so does a live unmerged index: `git apply --cached` cannot carry a
+  // three-way resolution, so the button must not advertise what the engine
+  // refuses.
+  const blocked = gitWritesBlocked(snapshot);
+  const unmerged = hasUnmergedConflicts(snapshot);
+  // This diff may itself have observed a conflict the snapshot has not caught
+  // up with yet (the probe is live). Its data is never hunk-stageable, and the
+  // rest of the dialog follows the same rule while that is true.
+  const conflicted = state.diff.conflicted === true;
+  const readOnly =
+    state.diff.scope === "commit" ||
+    file.status === "untracked" ||
+    blocked ||
+    unmerged ||
+    conflicted;
 
   const apply = async (): Promise<void> => {
+    if (gitWritesBlocked(useAppStore.getState().git[state.projectPath])) return;
     const result = await runGitAction(state.projectPath, {
       kind: staged ? "unstage-hunk" : "stage-hunk",
       path: file.path,
@@ -90,6 +112,13 @@ function Hunk({ file, hunkIndex }: { file: GitDiffFile; hunkIndex: number }) {
             variant="ghost"
             className="ml-auto"
             aria-label={`${staged ? "Unstage" : "Stage"} hunk ${hunkIndex + 1} of ${file.path}`}
+            title={
+              blocked
+                ? gitWriteBlockReason(snapshot)
+                : unmerged || conflicted
+                  ? "Resolve the unmerged index before staging hunks."
+                  : undefined
+            }
             onClick={() => void apply()}
           >
             {staged ? "Unstage hunk" : "Stage hunk"}
@@ -142,6 +171,8 @@ export function DiffDialog() {
   const diff = state?.diff;
   const title = state?.request.path ?? (state?.request.commit ? "Commit" : "All changes");
   const files = diff?.files ?? [];
+  const conflicted = diff?.conflicted === true;
+  const conflictPaths = diff?.conflictedPaths ?? [];
 
   return (
     <Dialog
@@ -191,16 +222,44 @@ export function DiffDialog() {
         <div className="max-h-[75vh] min-h-40 overflow-auto px-1 pb-2">
           {loading ? (
             <p className="px-3 py-6 text-xs text-ink-muted">Loading diff…</p>
-          ) : diff?.tooLarge ? (
-            <p className="px-3 py-6 text-xs text-warn" data-testid="diff-too-large">
-              This diff is too large to show here. Use your editor or a terminal for this change.
-            </p>
-          ) : files.length === 0 ? (
-            <p className="px-3 py-6 text-xs text-ink-muted" data-testid="diff-empty">
-              No differences on this side.
-            </p>
           ) : (
-            files.map((file) => <FileSection key={file.path} file={file} />)
+            <>
+              {conflicted ? (
+                <div
+                  className="mx-2 mt-2 rounded-sm border border-warn/40 bg-warn/10 px-2 py-1.5 text-[11px] text-warn"
+                  role="status"
+                  data-testid="diff-conflicts"
+                >
+                  <p>{diff?.conflictMessage ?? "This read contains unresolved conflicts."}</p>
+                  {conflictPaths.length > 0 ? (
+                    <ul
+                      className="mt-1 space-y-0.5 font-mono text-ink-muted"
+                      data-testid="diff-conflict-paths"
+                    >
+                      {conflictPaths.map((path) => (
+                        <li key={path} className="truncate" title={path}>
+                          {path}
+                        </li>
+                      ))}
+                    </ul>
+                  ) : null}
+                </div>
+              ) : null}
+              {diff?.tooLarge ? (
+                <p className="px-3 py-6 text-xs text-warn" data-testid="diff-too-large">
+                  This diff is too large to show here. Use your editor or a terminal for this
+                  change.
+                </p>
+              ) : files.length === 0 ? (
+                conflicted ? null : (
+                  <p className="px-3 py-6 text-xs text-ink-muted" data-testid="diff-empty">
+                    No differences on this side.
+                  </p>
+                )
+              ) : (
+                files.map((file) => <FileSection key={file.path} file={file} />)
+              )}
+            </>
           )}
         </div>
 

@@ -1,8 +1,17 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { mkdtemp, realpath, rm, stat } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { initRepository, isRepository, readIdentity, readRepo } from "../../src/git/repo";
+import {
+  initRepository,
+  isRepository,
+  probeOperation,
+  readIdentity,
+  readRepo,
+  resolveGitDir,
+  type GitMetadataKind,
+  type GitMetadataProbe,
+} from "../../src/git/repo";
 import { createFakeGitRunner, createNodeGitRunner, type FakeGitSpec } from "../../src/git/runner";
 import { gitFixture, type GitFixture } from "./fixture";
 
@@ -26,11 +35,55 @@ async function pathKind(target: string): Promise<"file" | "directory" | null> {
   }
 }
 
+/**
+ * A `stat`-backed metadata probe: absence is `null`, a permission/IO failure
+ * rejects (the engine turns that into `unknown`), and any other entry kind is
+ * reported so the marker-kind check can reject it.
+ */
+async function metadataKind(target: string): Promise<GitMetadataKind | null> {
+  try {
+    const info = await stat(target);
+    if (info.isFile()) return "file";
+    if (info.isDirectory()) return "directory";
+    return "other";
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code === "ENOENT") return null;
+    if (code === "ENOTDIR") return "other";
+    throw error;
+  }
+}
+
+/** A metadata probe over explicit entries; every other path is absent. */
+function metadataFor(entries: Record<string, GitMetadataKind>): GitMetadataProbe {
+  return async (target) => entries[target] ?? null;
+}
+
 describe("readRepo with a fake runner", () => {
   function runnerFor(
-    overrides: Record<string, string | { code: number; stdout?: string; stderr?: string }> = {},
+    overrides: Record<
+      string,
+      | string
+      | {
+          code?: number;
+          stdout?: string;
+          stderr?: string;
+          missing?: boolean;
+          timedOut?: boolean;
+        }
+    > = {},
   ) {
-    const defaults: Record<string, string | { code: number; stdout?: string; stderr?: string }> = {
+    const defaults: Record<
+      string,
+      | string
+      | {
+          code?: number;
+          stdout?: string;
+          stderr?: string;
+          missing?: boolean;
+          timedOut?: boolean;
+        }
+    > = {
       "rev-parse --show-toplevel": TOP,
       "rev-parse --is-inside-work-tree": "true\n",
       "rev-parse --absolute-git-dir": "/repo/.git\n",
@@ -108,35 +161,169 @@ describe("readRepo with a fake runner", () => {
     expect(runner.calls).toEqual([]);
   });
 
-  it("reports an in-flight merge", async () => {
-    const runner = createFakeGitRunner([
-      { args: ["rev-parse", "--show-toplevel"], stdout: TOP },
-      { args: ["rev-parse", "--is-inside-work-tree"], stdout: "true\n" },
-      { args: ["rev-parse", "--absolute-git-dir"], stdout: "/repo/.git\n" },
-      {
-        args: ["rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD"],
-        stdout: "/repo/.git/MERGE_HEAD\n",
-      },
-      { args: ["symbolic-ref", "--short", "HEAD"], stdout: "main\n" },
-      { args: ["rev-parse", "--short", "HEAD"], stdout: "abc1234\n" },
-    ]);
-    const result = await readRepo(runner, "/repo", {
-      pathKind: async (target) => {
-        // The work tree itself must look like a directory; only MERGE_HEAD exists.
-        if (target === "/repo") return "directory";
-        return target.endsWith("MERGE_HEAD") ? "file" : null;
-      },
+  it("keeps layout discovery marker-independent while the separate probe reports a merge", async () => {
+    const runner = runnerFor();
+    const metadata = metadataFor({
+      "/repo/.git": "directory",
+      "/repo/.git/MERGE_HEAD": "file",
     });
-    expect(result.available).toBe(false);
-    expect(result.reason).toBe("operation_in_progress");
-    expect(result.detail).toMatch(/merge/);
+    const result = await readRepo(runner, "/repo");
+    expect(result.available).toBe(true);
+    expect(result.gitDir).toBe("/repo/.git");
+    expect(await probeOperation(metadata, result.gitDir ?? null)).toBe("merge");
+    // Marker probing is a metadata port, not one git subprocess per marker.
+    expect(runner.calls.some((call) => call.args.includes("--git-path"))).toBe(false);
   });
 
-  it("does not claim an operation when it has no folder probe", async () => {
-    const runner = runnerFor();
+  it.each([
+    ["rebase-merge", "directory", "rebase"],
+    ["rebase-apply", "directory", "rebase-apply"],
+    ["MERGE_HEAD", "file", "merge"],
+    ["CHERRY_PICK_HEAD", "file", "cherry-pick"],
+    ["REVERT_HEAD", "file", "revert"],
+    ["sequencer/todo", "file", "sequencer"],
+  ] as const)("detects %s as %s", async (marker, kind, operation) => {
+    const probe = metadataFor({
+      "/repo/.git": "directory",
+      [`/repo/.git/${marker}`]: kind,
+    });
+    expect(await probeOperation(probe, "/repo/.git")).toBe(operation);
+  });
+
+  it("prefers a rebase marker over nested merge and cherry-pick markers", async () => {
+    const probe = metadataFor({
+      "/repo/.git": "directory",
+      "/repo/.git/rebase-merge": "directory",
+      "/repo/.git/MERGE_HEAD": "file",
+      "/repo/.git/CHERRY_PICK_HEAD": "file",
+    });
+    expect(await probeOperation(probe, "/repo/.git")).toBe("rebase");
+  });
+
+  it("ignores a bare sequencer directory and files that are not operation markers", async () => {
+    const probe = metadataFor({
+      "/repo/.git": "directory",
+      "/repo/.git/sequencer": "directory",
+      "/repo/.git/AUTO_MERGE": "file",
+      "/repo/.git/REBASE_HEAD": "file",
+      "/repo/.git/BISECT_LOG": "file",
+      "/repo/.git/index.lock": "file",
+    });
+    expect(await probeOperation(probe, "/repo/.git")).toBeNull();
+    // The same metadata says nothing about repository layout.
+    expect((await readRepo(runnerFor(), "/repo")).available).toBe(true);
+  });
+
+  it("returns unknown when a malformed earlier check leaves no confirmed marker", async () => {
+    const probe = metadataFor({
+      "/repo/.git": "directory",
+      "/repo/.git/rebase-merge": "file",
+    });
+    expect(await probeOperation(probe, "/repo/.git")).toBe("unknown");
+  });
+
+  it("still finds a later confirmed marker after a malformed earlier check", async () => {
+    const probe = metadataFor({
+      "/repo/.git": "directory",
+      "/repo/.git/rebase-merge": "file",
+      "/repo/.git/MERGE_HEAD": "file",
+    });
+    expect(await probeOperation(probe, "/repo/.git")).toBe("merge");
+  });
+
+  it("still finds a later confirmed marker after an unreadable earlier check", async () => {
+    const probe: GitMetadataProbe = async (target) => {
+      if (target === "/repo/.git") return "directory";
+      if (target === "/repo/.git/MERGE_HEAD") throw new Error("EACCES: permission denied");
+      if (target === "/repo/.git/REVERT_HEAD") return "file";
+      return null;
+    };
+    expect(await probeOperation(probe, "/repo/.git")).toBe("revert");
+  });
+
+  it("treats an ENOTDIR-style sequencer path as unverified, not absent", async () => {
+    // A file named `sequencer` makes `sequencer/todo` malformed. The main
+    // adapter reports ENOTDIR as "other", not confirmed absence.
+    const probe = metadataFor({
+      "/repo/.git": "directory",
+      "/repo/.git/sequencer/todo": "other",
+    });
+    expect(await probeOperation(probe, "/repo/.git")).toBe("unknown");
+  });
+
+  it("distinguishes verified absence from an unreadable Git directory", async () => {
+    expect(
+      await probeOperation(metadataFor({ "/repo/.git": "directory" }), "/repo/.git"),
+    ).toBeNull();
+    expect(await probeOperation(metadataFor({}), "/repo/.git")).toBe("unknown");
+    expect(await probeOperation(metadataFor({}), null)).toBe("unknown");
+
+    const throws: GitMetadataProbe = async (target) => {
+      if (target === "/repo/.git") throw new Error("EACCES: permission denied");
+      return null;
+    };
+    expect(await probeOperation(throws, "/repo/.git")).toBe("unknown");
+  });
+
+  it("resolves a relative --git-dir fallback against the work-tree root", async () => {
+    const runner = runnerFor({
+      "rev-parse --absolute-git-dir": {
+        code: 129,
+        stderr: "error: unknown option `absolute-git-dir'\n",
+      },
+      "rev-parse --git-dir": ".git\n",
+    });
+    expect(await resolveGitDir(runner, "/repo")).toBe("/repo/.git");
     const result = await readRepo(runner, "/repo");
-    // The marker probe is skipped without `pathKind`, so the repo reads normally.
+    expect(result.repo?.gitDir).toBe("/repo/.git");
+  });
+
+  it("falls back when rev-parse echoes the unsupported absolute option on exit 0", async () => {
+    const runner = runnerFor({
+      "rev-parse --absolute-git-dir": "--absolute-git-dir\n",
+      "rev-parse --git-dir": ".git\n",
+    });
+    expect(await resolveGitDir(runner, "/repo")).toBe("/repo/.git");
+  });
+
+  it("falls back when --absolute-git-dir returns a relative path", async () => {
+    const runner = runnerFor({
+      "rev-parse --absolute-git-dir": ".git\n",
+      "rev-parse --git-dir": ".git\n",
+    });
+    expect(await resolveGitDir(runner, "/repo")).toBe("/repo/.git");
+  });
+
+  it("does not guess .git when absolute Git-dir resolution fails for another reason", async () => {
+    const runner = runnerFor({
+      "rev-parse --absolute-git-dir": {
+        code: 128,
+        stderr: "fatal: detected dubious ownership in repository at '/repo'\n",
+      },
+    });
+    expect(await resolveGitDir(runner, "/repo")).toBeNull();
+    expect(
+      runner.calls.some((call) => call.args[0] === "rev-parse" && call.args[1] === "--git-dir"),
+    ).toBe(false);
+    const result = await readRepo(runner, "/repo");
     expect(result.available).toBe(true);
+    expect(result.gitDir).toBeNull();
+    expect(result.repo?.gitDir).toBe("/repo");
+    expect(
+      await probeOperation(metadataFor({ "/repo/.git": "directory" }), result.gitDir ?? null),
+    ).toBe("unknown");
+  });
+
+  it("does not fall back to --git-dir after a timeout", async () => {
+    const runner = runnerFor({
+      "rev-parse --absolute-git-dir": {
+        timedOut: true,
+      },
+    });
+    expect(await resolveGitDir(runner, "/repo")).toBeNull();
+    expect(
+      runner.calls.some((call) => call.args[0] === "rev-parse" && call.args[1] === "--git-dir"),
+    ).toBe(false);
   });
 
   it("handles an empty repository (no commits)", async () => {
@@ -288,7 +475,9 @@ describe("readRepo against a real repository", () => {
     if (fixture.skipReason) return;
     await fixture.write("nested/deep/file.txt", "x\n");
     const runner = createNodeGitRunner();
-    const result = await readRepo(runner, join(fixture.root, "nested", "deep"), { pathKind });
+    const result = await readRepo(runner, join(fixture.root, "nested", "deep"), {
+      pathKind,
+    });
     expect(result.available).toBe(true);
     // `rev-parse --show-toplevel` reports the work-tree root, not the cwd. Compare
     // real paths: macOS resolves `/var` to `/private/var` and Windows can return
@@ -346,11 +535,61 @@ describe("readRepo against a real repository", () => {
 
       const runner = createNodeGitRunner();
       const result = await readRepo(runner, isolated.root, { pathKind });
-      expect(result.available).toBe(false);
-      expect(result.reason).toBe("operation_in_progress");
-      expect(result.detail).toMatch(/merge/);
+      expect(result.available).toBe(true);
+      expect(await probeOperation(metadataKind, result.gitDir ?? null)).toBe("merge");
     } finally {
       await isolated.cleanup();
+    }
+  });
+
+  it("scopes markers to a linked worktree and never mutates them on read", async () => {
+    if (fixture.skipReason) return;
+    const runner = createNodeGitRunner();
+    const linked = join(fixture.root, "..", "linked-worktree");
+    const mainMarker = join(fixture.root, ".git", "MERGE_HEAD");
+    try {
+      await fixture.git(["worktree", "add", "-b", "linked-side", linked]);
+      const linkedGitDir = await resolveGitDir(runner, linked);
+      expect(linkedGitDir).not.toBeNull();
+      expect(linkedGitDir).not.toBe(join(fixture.root, ".git"));
+      expect(linkedGitDir).toContain("worktrees");
+
+      // A marker in the main worktree's Git directory must not affect the
+      // linked worktree, and a nested cwd must resolve to the same worktree.
+      await writeFile(mainMarker, `${"a".repeat(40)}\n`, "utf8");
+      const mainDuringMarker = await readRepo(runner, fixture.root);
+      expect(mainDuringMarker.available).toBe(true);
+      expect(await probeOperation(metadataKind, mainDuringMarker.gitDir ?? null)).toBe("merge");
+
+      const linkedClean = await readRepo(runner, linked);
+      expect(linkedClean.available).toBe(true);
+      expect(await probeOperation(metadataKind, linkedClean.gitDir ?? null)).toBeNull();
+      expect(linkedClean.gitDir).toBe(linkedGitDir);
+
+      const nested = join(linked, "nested", "deep");
+      await mkdir(nested, { recursive: true });
+      const nestedRead = await readRepo(runner, nested);
+      expect(nestedRead.available).toBe(true);
+      expect(await probeOperation(metadataKind, nestedRead.gitDir ?? null)).toBeNull();
+      expect(nestedRead.gitDir).toBe(linkedGitDir);
+
+      // Now move the marker into the linked worktree's own Git directory. The
+      // main worktree is unaffected; reads never edit or remove the marker.
+      await rm(mainMarker);
+      const linkedMarker = join(linkedGitDir as string, "MERGE_HEAD");
+      await writeFile(linkedMarker, `${"b".repeat(40)}\n`, "utf8");
+
+      const mainClean = await readRepo(runner, fixture.root);
+      expect(mainClean.available).toBe(true);
+      expect(await probeOperation(metadataKind, mainClean.gitDir ?? null)).toBeNull();
+
+      const linkedBusy = await readRepo(runner, nested);
+      expect(linkedBusy.available).toBe(true);
+      expect(await probeOperation(metadataKind, linkedBusy.gitDir ?? null)).toBe("merge");
+      expect(await stat(linkedMarker)).toBeTruthy();
+      expect(await readFile(linkedMarker, "utf8")).toBe(`${"b".repeat(40)}\n`);
+    } finally {
+      await fixture.git(["worktree", "remove", "--force", linked]).catch(() => undefined);
     }
   });
 });

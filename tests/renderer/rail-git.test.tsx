@@ -44,6 +44,7 @@ function repo(overrides: Partial<GitRepoInfo> = {}): GitRepoInfo {
     behind: 1,
     remotes: ["origin"],
     identity: { name: "Ada", email: "ada@example.com", source: "global" },
+    operation: null,
     ...overrides,
   };
 }
@@ -564,5 +565,162 @@ describe("the stash toggle contract", () => {
     expect(list).not.toBeNull();
     expect(list!.getAttribute("data-testid")).toBe("git-stashes");
     expect(within(list!).getByTestId("stash-0")).toBeInTheDocument();
+  });
+});
+
+describe("the operation read-only gate", () => {
+  function operating(value: GitSnapshot): GitSnapshot {
+    return {
+      ...value,
+      repo: { ...value.repo!, operation: "merge" },
+      changed: [CHANGED],
+      stashes: [STASH],
+    };
+  }
+
+  it("keeps every read visible while disabling every write", async () => {
+    seed(operating(snapshot()));
+    renderGit();
+
+    // Reads stay: the branch, its upstream and the stash list are present.
+    expect(screen.getByTestId("git-branch")).toHaveTextContent("main");
+    expect(screen.getByTestId("git-upstream")).toHaveTextContent("origin/main");
+    await userEvent.click(screen.getByTestId("git-stashes-toggle"));
+    expect(screen.getByTestId("stash-0")).toBeInTheDocument();
+
+    // Sync — including fetch, which writes refs — is disabled.
+    expect(screen.getByRole("button", { name: "Fetch from origin" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Pull from origin/main" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Push to origin/main" })).toBeDisabled();
+
+    // Branch switching and creation are disabled.
+    await userEvent.click(screen.getByTestId("git-branch"));
+    expect(screen.getByRole("button", { name: "Switch to feat/x" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Create branch…" })).toBeDisabled();
+
+    // Stash writes are disabled.
+    expect(screen.getByRole("button", { name: "Stash changes" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Restore stash@{0}" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Drop stash@{0}" })).toBeDisabled();
+  });
+
+  it("fails closed when the operation state could not be checked", () => {
+    seed({
+      ...snapshot(),
+      repo: { ...repo(), operation: "unknown" },
+    });
+    renderGit();
+    expect(screen.getByRole("button", { name: "Fetch from origin" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Stash changes" })).toBeDisabled();
+  });
+
+  it("does not carry one project's operation to another project", () => {
+    const other = "/work/other";
+    const otherSnapshot: GitSnapshot = {
+      ...snapshot(),
+      projectPath: other,
+      repo: { ...repo(), root: other, gitDir: `${other}/.git`, operation: null },
+    };
+    useAppStore.setState({
+      git: {
+        [PROJECT]: { ...operating(snapshot()) },
+        [other]: otherSnapshot,
+      },
+    });
+
+    render(
+      <>
+        <GitBranchRow projectPath={PROJECT} />
+        <GitBranchRow projectPath={other} />
+      </>,
+    );
+
+    const [blocked, healthy] = screen.getAllByRole("button", { name: "Fetch from origin" });
+    expect(blocked).toBeDisabled();
+    expect(healthy).toBeEnabled();
+  });
+});
+
+describe("blocked-write copy", () => {
+  it("does not claim an operation when the state is unknown", () => {
+    seed({ ...snapshot(), repo: { ...repo(), operation: "unknown" } });
+    renderGit();
+
+    const fetch = screen.getByRole("button", { name: "Fetch from origin" });
+    expect(fetch).toHaveAttribute("title", expect.stringMatching(/could not be checked/i));
+    expect(fetch.getAttribute("title")).not.toMatch(/merge|rebase|cherry-pick|revert in progress/i);
+    expect(screen.getByRole("button", { name: "Stash changes" })).toHaveAttribute(
+      "title",
+      expect.stringMatching(/could not be checked/i),
+    );
+  });
+});
+
+describe("stale destructive confirmations", () => {
+  async function openBranchConfirmation(): Promise<void> {
+    await userEvent.click(screen.getByTestId("git-branch"));
+    await userEvent.click(await screen.findByRole("button", { name: "Switch to feat/x" }));
+    expect(screen.getByTestId("confirm-dialog")).toBeInTheDocument();
+  }
+
+  it("closes a branch confirmation on a distinct update and never re-arms it", async () => {
+    const dirty = snapshot({ changed: [CHANGED] });
+    seed(dirty);
+    render(<GitBranchRow projectPath={PROJECT} />);
+    await openBranchConfirmation();
+
+    // Same values in a new snapshot object: a distinct update.
+    act(() => useAppStore.setState({ git: { [PROJECT]: { ...dirty } } }));
+    expect(screen.queryByTestId("confirm-dialog")).not.toBeInTheDocument();
+
+    // An operation starts, then recovers; neither re-arms the old confirmation.
+    act(() =>
+      useAppStore.setState({
+        git: { [PROJECT]: { ...dirty, repo: { ...dirty.repo!, operation: "merge" } } },
+      }),
+    );
+    expect(screen.queryByTestId("confirm-dialog")).not.toBeInTheDocument();
+    act(() => useAppStore.setState({ git: { [PROJECT]: { ...dirty } } }));
+    expect(screen.queryByTestId("confirm-dialog")).not.toBeInTheDocument();
+    expect(lastAction()).toBeUndefined();
+  });
+
+  it("does not carry a branch confirmation to another project", async () => {
+    const other = "/work/other";
+    const dirty = snapshot({ changed: [CHANGED] });
+    const otherDirty: GitSnapshot = {
+      ...dirty,
+      projectPath: other,
+      repo: { ...dirty.repo!, root: other, gitDir: `${other}/.git` },
+    };
+    handles = installBridge({
+      git: dirty,
+      branches: ["main", "feat/x"],
+    });
+    useAppStore.setState({
+      prefs: { ...DEFAULT_PREFS, drafts: {} },
+      git: { [PROJECT]: dirty, [other]: otherDirty },
+      gitBranches: {},
+    });
+
+    const { rerender } = render(<GitBranchRow projectPath={PROJECT} />);
+    await openBranchConfirmation();
+
+    rerender(<GitBranchRow projectPath={other} />);
+    expect(screen.queryByTestId("confirm-dialog")).not.toBeInTheDocument();
+    expect(lastAction()).toBeUndefined();
+  });
+
+  it("closes a stash-drop confirmation on a distinct update", async () => {
+    const stashed = snapshot({ stashes: [STASH] });
+    seed(stashed);
+    render(<StashList projectPath={PROJECT} />);
+    await userEvent.click(screen.getByTestId("git-stashes-toggle"));
+    await userEvent.click(screen.getByRole("button", { name: "Drop stash@{0}" }));
+    expect(screen.getByTestId("confirm-dialog")).toBeInTheDocument();
+
+    act(() => useAppStore.setState({ git: { [PROJECT]: { ...stashed } } }));
+    expect(screen.queryByTestId("confirm-dialog")).not.toBeInTheDocument();
+    expect(lastAction()).toBeUndefined();
   });
 });

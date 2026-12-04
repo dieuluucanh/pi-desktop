@@ -95,7 +95,8 @@ Nothing fails silently.
 
 ## Changes and History
 
-- **Changes** shows two collapsible groups, _Staged Changes_ and _Changes_, with
+- **Changes** shows two or three collapsible groups, _Staged Changes_, _Changes_
+  and — while the index has unmerged paths — _Conflicts_, with
   `M`/`A`/`D`/`R`/`C`/`U` badges, a per-file hover menu (_Open file_,
   _Stage_/_Unstage_, _Discard_), and group-level _Stage all_ / _Unstage all_.
   Clicking the path opens the side that group represents: the index side under
@@ -104,6 +105,16 @@ Nothing fails silently.
   below a long list of modifications. A discard of a tracked file is a `git
 checkout --`; a discard of an **untracked** file moves it to the OS trash, not
   to oblivion.
+- **A conflict is its own group.** An unmerged path appears exactly once, in
+  _Conflicts_, never duplicated into _Staged Changes_ or _Changes_. Clicking its
+  path opens a typed notice instead of a unified diff, because git has no
+  ordinary one for an unmerged path — resolve it in your editor or a terminal.
+  Ordinary files stay diffable beside it. _Stage all_ and the commit box never
+  include a conflict: staging one is a deliberate, confirmed action on its own
+  row (it records the file's current contents, or its deletion), and a commit is
+  refused while the index is unmerged. A conflict can exist without an active
+  operation (a stash pop, for example), which is why the group is not tied to
+  the operation notice.
 - **New files are first-class rows.** A file created in a folder that did not
   exist yet — the common case when an agent scaffolds a feature — appears with
   its own `U` row, within one poll, and the header count and _Stage all_ include
@@ -119,6 +130,10 @@ checkout --`; a discard of an **untracked** file moves it to the OS trash, not
   polls; if it still does not answer, the panel says _Git did not answer_ and
   offers no _Initialize repository_ button. Use a terminal for a repository that
   large.
+- **A failed read is a failed read.** When `git status` fails for another reason
+  — an unreadable index, a held lock it cannot bypass — the panel shows git's own
+  words and offers _Try again_ / _Refresh_, never _Initialize repository_ for a
+  folder that already is one.
 - **History** lists commits, newest first, with _Load more_. Each commit is one
   line: its message, then the refs it carries at the right. A local branch and
   its matching remote-tracking branch fold into one chip — `main` with a cloud —
@@ -144,7 +159,8 @@ confirmation instead — _Discard_ names the file (and moves an untracked file t
 the system trash), _Drop_ asks before deleting a stash entry, and switching
 branches with a dirty tree confirms first. Writing your git identity to
 `.git/config` still requires the form's own checkbox. Network operations remain
-explicit named buttons and never run on a timer.
+explicit named buttons and never run on a timer. **The one exception is an
+in-progress Git operation** — then every write is disabled; see below.
 
 **Authentication is git's.** `GIT_TERMINAL_PROMPT=0` means a missing credential
 fails immediately with git's own message plus a hint, instead of a hidden prompt
@@ -153,6 +169,39 @@ that never appears. The app stores no credential, token or password.
 Status is polled while a session tab is open **and** the window has focus, so a
 background window costs nothing — the strip's changed-file count stays live even
 when the panel is collapsed.
+
+## While a Git operation is in progress
+
+A merge, rebase, cherry-pick, revert or patch application does **not** make the
+panel unavailable. When the repository is in one of those states, the panel says
+so above the branch row (for example _Merge in progress._) and keeps everything
+read-only usable:
+
+- the branch row, the changed-file list and its _Conflicts_ group, the stashes,
+  commit history, _Open file_, file diffs and _Refresh_;
+- a regular file's diff, even while a different path is conflicted.
+
+Every write is disabled instead — stage/unstage/discard, hunk staging, Stage
+all, commit and amend, branch create/switch, stash writes, the identity form,
+and Fetch/Pull/Push (a fetch writes refs, so it counts as a write). The
+sentence under the notice is the instruction: finish or abort the operation in a
+terminal (`git merge --continue`, `git rebase --abort`, …). The app never runs
+those commands for you, never edits or removes the operation's marker files, and
+never resolves, stages or discards a conflict on its own.
+
+Finishing or aborting outside the app needs no restart and no reopening of the
+panel: the poll notices the change, and _Refresh_ forces the same re-read
+immediately. The notice disappears and the write controls come back.
+
+If the operation state cannot be verified at all (a permissions or I/O failure
+reading the Git directory), the panel says _Operation state could not be
+checked_ rather than naming a merge it did not observe, and writes stay disabled
+until a refresh succeeds.
+
+This is a read-only window, not a merge editor: there is no ours/theirs control,
+no three-way view and no automatic resolution. Pi Desktop orders its own writes
+and cannot stop a terminal process from running git at the same time, so git's
+own locks still apply.
 
 ## Checkpoints: what they are
 

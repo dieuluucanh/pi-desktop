@@ -180,6 +180,42 @@ describe("the scope the rail uses", () => {
 
     expect(screen.getByTestId("rail-menu-count-source-control")).toHaveTextContent("2");
   });
+
+  it("counts a conflict once alongside the ordinary changes", () => {
+    installBridge();
+    act(() => {
+      useAppStore.setState({
+        tabs: [tab("t1", APP)],
+        activeTabId: "t1",
+        git: {
+          [APP]: {
+            ...emptyGitSnapshot(APP),
+            available: true,
+            staged: [
+              { path: "s.ts", origPath: null, status: "modified", staged: true, unstaged: false },
+            ],
+            changed: [
+              { path: "c.ts", origPath: null, status: "modified", staged: false, unstaged: true },
+            ],
+            conflicts: [
+              {
+                path: "x.ts",
+                origPath: null,
+                status: "conflicted",
+                staged: false,
+                unstaged: false,
+              },
+            ],
+            conflictCount: 1,
+          },
+        },
+      });
+    });
+    render(<ProjectRail />);
+
+    // One staged + one changed + one conflict, never the conflict twice.
+    expect(screen.getByTestId("rail-menu-count-source-control")).toHaveTextContent("3");
+  });
 });
 
 describe("the Documents menu", () => {

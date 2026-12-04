@@ -125,12 +125,46 @@ describe("parseStatus", () => {
     expect(parsed.changed).toEqual([]);
   });
 
-  it("marks a conflict as both staged and unstaged", () => {
+  it("represents an unmerged path once, outside the ordinary groups", () => {
     const parsed = parseStatus(
-      z("u UU N... 100644 100644 100644 100644 aaa bbb ccc src/conflict.ts"),
+      z(
+        "u UU N... 100644 100644 100644 100644 aaa bbb ccc src/conflict.ts",
+        "u DU N... 100644 000000 000000 000000 aaa bbb 0000 gone.ts",
+        "u UA N... 100644 100644 100644 100644 aaa bbb ccc docs/my notes.md",
+      ),
     );
-    expect(parsed.staged[0]?.status).toBe("conflicted");
-    expect(parsed.changed[0]?.status).toBe("conflicted");
+    // The conflict list is the *only* place an unmerged path appears.
+    expect(parsed.conflicts.map((entry) => entry.path)).toEqual([
+      "src/conflict.ts",
+      "gone.ts",
+      "docs/my notes.md",
+    ]);
+    expect(parsed.staged).toEqual([]);
+    expect(parsed.changed).toEqual([]);
+    expect(parsed.conflictCount).toBe(3);
+    expect(parsed.total).toBe(3);
+    expect(parsed.conflicts[0]).toMatchObject({
+      status: "conflicted",
+      staged: false,
+      unstaged: false,
+    });
+    expect(parsed.conflicts[0]?.worktreeMissing).toBeUndefined();
+    // `<mW>` all zeros: the work-tree side is gone, so the row cannot Open it.
+    expect(parsed.conflicts[1]?.worktreeMissing).toBe(true);
+  });
+
+  it("counts unmerged paths before the cap", () => {
+    const records = Array.from(
+      { length: MAX_STATUS_PATHS + 3 },
+      (_, index) => `u UU N... 100644 100644 100644 100644 aaa bbb ccc f${index}.ts`,
+    );
+    const parsed = parseStatus(z(...records));
+    expect(parsed.conflicts).toHaveLength(MAX_STATUS_PATHS);
+    expect(parsed.conflictCount).toBe(MAX_STATUS_PATHS + 3);
+    expect(parsed.total).toBe(MAX_STATUS_PATHS + 3);
+    expect(parsed.truncated).toBe(true);
+    expect(parsed.staged).toEqual([]);
+    expect(parsed.changed).toEqual([]);
   });
 
   it("keeps a path that contains a space", () => {
@@ -291,13 +325,35 @@ describe("status against a real repository", () => {
       await fixture.tryGit(["merge", "conflict-side"]);
 
       const parsed = await readStatus(runner, fixture.root);
-      const conflicted = [...parsed.staged, ...parsed.changed].find(
-        (entry) => entry.status === "conflicted",
-      );
+      const conflicted = parsed.conflicts.find((entry) => entry.status === "conflicted");
       expect(conflicted?.path).toBe("README.md");
-      // The conflict is both staged (index stages) and unstaged (work tree).
-      expect(parsed.staged.some((entry) => entry.path === "README.md")).toBe(true);
-      expect(parsed.changed.some((entry) => entry.path === "README.md")).toBe(true);
+      // Represented once: an unmerged path is not an ordinary staged/unstaged
+      // change and must never inflate either group's count.
+      expect(parsed.staged.some((entry) => entry.path === "README.md")).toBe(false);
+      expect(parsed.changed.some((entry) => entry.path === "README.md")).toBe(false);
+      expect(parsed.conflictCount).toBe(1);
+      expect(conflicted?.worktreeMissing).toBeUndefined();
+    });
+  });
+
+  it("reports a stash-pop conflict even without operation markers", async () => {
+    await withFixture(async (fixture) => {
+      const runner = createNodeGitRunner();
+      // A stash conflict has unmerged index entries but no MERGE_HEAD/rebase
+      // marker, which is exactly the state the conflict group must represent.
+      await fixture.write("README.md", "stashed\n");
+      await fixture.git(["stash", "push"]);
+      await fixture.write("README.md", "current\n");
+      await fixture.git(["commit", "-am", "current"]);
+      const pop = await fixture.tryGit(["stash", "pop"]);
+      expect(pop.code).not.toBe(0);
+
+      const parsed = await readStatus(runner, fixture.root);
+      expect(parsed.ok).toBe(true);
+      expect(parsed.conflicts.map((entry) => entry.path)).toEqual(["README.md"]);
+      expect(parsed.conflictCount).toBe(1);
+      expect(parsed.staged).toEqual([]);
+      expect(parsed.changed).toEqual([]);
     });
   });
 

@@ -5,6 +5,11 @@
  * the work tree differs by (unstaged). A file can be in both — stage an edit,
  * edit again — so a single status letter per path would lose information.
  *
+ * Unmerged paths are a third state, not a member of either list. A `u` record is
+ * published once in `conflicts`; copying it into `staged` and `changed` would
+ * make one unresolved file look like two ordinary changes and would let bulk
+ * actions treat it as something the panel may stage or discard.
+ *
  * `--porcelain=v2 -z` is the only format that survives real repositories:
  *
  *  - v1's two columns are positional and truncated for renames;
@@ -47,9 +52,17 @@ export interface StatusBranchFacts {
 export interface ParsedStatus {
   staged: GitFileEntry[];
   changed: GitFileEntry[];
+  /**
+   * Unmerged paths (porcelain v2 `u` records). They are represented exactly
+   * once here, never in `staged`/`changed`, because an unmerged path is not an
+   * ordinary index/work-tree change.
+   */
+  conflicts: GitFileEntry[];
+  /** Unmerged paths git reported, before the shared cap. */
+  conflictCount: number;
   /** True when more paths existed than {@link MAX_STATUS_PATHS}. */
   truncated: boolean;
-  /** Total paths git reported, before any cap. */
+  /** Total paths git reported, before any cap (each path counted once). */
   total: number;
   /** Branch facts v2 reports inline (`branch.head`, `branch.ab`). */
   branch: StatusBranchFacts | null;
@@ -113,21 +126,36 @@ export function parseStatus(stdout: string): ParsedStatus {
   const fields = stdout.split("\u0000");
   const staged: GitFileEntry[] = [];
   const changed: GitFileEntry[] = [];
+  const conflicts: GitFileEntry[] = [];
+  let conflictCount = 0;
   let truncated = false;
   let total = 0;
   let branch: StatusBranchFacts | null = null;
 
+  /** The shared list cap, across all three groups. */
+  const atCap = (): boolean => {
+    if (staged.length + changed.length + conflicts.length < MAX_STATUS_PATHS) return false;
+    truncated = true;
+    return true;
+  };
+
   const push = (entry: GitFileEntry): void => {
     total += 1;
-    if (staged.length + changed.length >= MAX_STATUS_PATHS) {
-      truncated = true;
-      return;
-    }
+    if (atCap()) return;
     if (entry.staged) staged.push(entry);
     if (entry.unstaged) changed.push(entry);
     // A file that is only staged (or only changed) still belongs in one group;
     // `push` above adds it to whichever flags say so. A file with neither flag
     // (an ignored path) never reaches here.
+  };
+
+  const pushConflict = (entry: GitFileEntry): void => {
+    total += 1;
+    // The count is taken before the cap: a conflict that no longer has a row is
+    // still a reason the tree is not clean and cannot be committed.
+    conflictCount += 1;
+    if (atCap()) return;
+    conflicts.push(entry);
   };
 
   for (let index = 0; index < fields.length; index += 1) {
@@ -185,13 +213,17 @@ export function parseStatus(stdout: string): ParsedStatus {
       const parts = record.split(" ");
       const path = parts.slice(10).join(" ");
       if (path.length === 0) continue;
-      push({
+      // `<mW>` is the work-tree mode. All zeros means there is no work-tree
+      // file (`DU`/`UD`/`DD` deletions), so the row must not offer Open.
+      const workTreeMode = parts[6] ?? "";
+      pushConflict({
         path,
         origPath: null,
         status: "conflicted",
-        // A conflict is both: the index has stages and the work tree differs.
-        staged: true,
-        unstaged: true,
+        // Neither ordinary group owns an unmerged path: the Conflicts group does.
+        staged: false,
+        unstaged: false,
+        ...(workTreeMode === "000000" ? { worktreeMissing: true } : {}),
       });
       continue;
     }
@@ -235,7 +267,7 @@ export function parseStatus(stdout: string): ParsedStatus {
     // honest because it only counts entries we understood.
   }
 
-  return { staged, changed, truncated, total, branch };
+  return { staged, changed, conflicts, conflictCount, truncated, total, branch };
 }
 
 /**
@@ -255,6 +287,11 @@ export async function readStatus(
     code: number;
     /** True when the runner killed the child at its timeout. */
     timedOut: boolean;
+    /**
+     * True when the runner dropped stdout at its buffer cap. The status stream
+     * is then a tail, not a tree, so it is never a successful read.
+     */
+    stdoutTruncated: boolean;
     durationMs: number;
   }
 > {
@@ -270,10 +307,15 @@ export async function readStatus(
     ],
     { timeoutMs: options.timeoutMs ?? GIT_STATUS_READ_TIMEOUT_MS },
   );
-  if (result.missing || result.code !== 0) {
+  // A timeout or an overflowed stream can still leave exit code 0 and a
+  // parseable tail. Treating that as success would fabricate a clean or partial
+  // tree, so both are read failures like a non-zero exit.
+  if (result.missing || result.code !== 0 || result.timedOut || result.stdoutTruncated === true) {
     return {
       staged: [],
       changed: [],
+      conflicts: [],
+      conflictCount: 0,
       truncated: false,
       total: 0,
       branch: null,
@@ -282,6 +324,7 @@ export async function readStatus(
       missing: result.missing,
       code: result.code,
       timedOut: result.timedOut,
+      stdoutTruncated: result.stdoutTruncated === true,
       durationMs: result.durationMs,
     };
   }
@@ -292,6 +335,7 @@ export async function readStatus(
     missing: false,
     code: 0,
     timedOut: false,
+    stdoutTruncated: false,
     durationMs: result.durationMs,
   };
 }

@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { SourceControlPanel } from "../../src/renderer/src/rail/SourceControlPanel";
 import { recallScroll, resetScrollMemory } from "../../src/renderer/src/rail/scroll-memory";
@@ -37,6 +37,7 @@ function repo(overrides: Partial<GitRepoInfo> = {}): GitRepoInfo {
     behind: 0,
     remotes: ["origin"],
     identity: { name: "Ada", email: "ada@example.com", source: "global" },
+    operation: null,
     ...overrides,
   };
 }
@@ -444,5 +445,46 @@ describe("degraded repositories", () => {
     // strand the user with an unsplittable column.
     expect(screen.getByTestId("rail-splitter-top")).toHaveAttribute("tabIndex", "0");
     expect(screen.getByTestId("rail-splitter-middle")).toHaveAttribute("tabIndex", "0");
+  });
+});
+
+describe("the operation notice", () => {
+  it.each([
+    ["merge", /Merge in progress/],
+    ["rebase", /Rebase in progress/],
+    ["rebase-apply", /Rebase or patch application in progress/],
+    ["cherry-pick", /Cherry-pick in progress/],
+    ["revert", /Revert in progress/],
+    ["sequencer", /Cherry-pick or revert sequence in progress/],
+    ["unknown", /could not be checked/],
+  ] as const)("renders one status notice above the branch row for %s", (operation, title) => {
+    seed(snapshot({ repo: repo({ operation }) }));
+    render(<SourceControlPanel projectPath={PROJECT} />);
+
+    const notices = screen
+      .getAllByRole("status")
+      .filter((element) => element.getAttribute("data-testid") === "git-operation-notice");
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).toHaveTextContent(title);
+    expect(notices[0]).toHaveTextContent(/read-only|could not be checked/i);
+
+    const block = screen.getByTestId("source-control-block");
+    const notice = screen.getByTestId("git-operation-notice");
+    const branch = screen.getByTestId("git-section");
+    expect(block.contains(notice)).toBe(true);
+    expect(notice.compareDocumentPosition(branch) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    cleanup();
+  });
+
+  it("renders no notice for a verified absence", () => {
+    seed(snapshot());
+    render(<SourceControlPanel projectPath={PROJECT} />);
+    expect(screen.queryByTestId("git-operation-notice")).not.toBeInTheDocument();
+  });
+
+  it("renders no notice when the repository is unavailable", () => {
+    seed(emptyGitSnapshot(PROJECT, "status_failed"));
+    render(<SourceControlPanel projectPath={PROJECT} />);
+    expect(screen.queryByTestId("git-operation-notice")).not.toBeInTheDocument();
   });
 });

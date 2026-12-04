@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { CommitBox } from "../../src/renderer/src/rail/CommitBox";
@@ -53,6 +53,7 @@ function snapshot(overrides: Partial<GitSnapshot> = {}): GitSnapshot {
       behind: 0,
       remotes: [],
       identity: { name: "Ada", email: "ada@example.com", source: "global" },
+      operation: null,
     },
     ...overrides,
   };
@@ -149,6 +150,26 @@ describe("readiness", () => {
     ).toEqual({ canCommit: true, reason: null });
   });
 
+  it("refuses while the index has unmerged entries", () => {
+    const conflicted = snapshot({
+      conflicts: [file("c.ts", { status: "conflicted", staged: false, unstaged: false })],
+      conflictCount: 1,
+    });
+    expect(
+      commitReadiness(conflicted, "feat: x", { name: "A", email: "a@b.co", source: "global" }),
+    ).toEqual({ canCommit: false, reason: "Resolve and stage the conflicts first." });
+  });
+
+  it("refuses even when no conflict row survived the cap", () => {
+    expect(
+      commitReadiness(snapshot({ conflicts: [], conflictCount: 2 }), "feat: x", {
+        name: "A",
+        email: "a@b.co",
+        source: "global",
+      }),
+    ).toEqual({ canCommit: false, reason: "Resolve and stage the conflicts first." });
+  });
+
   it("is never ready for an unavailable repository", () => {
     expect(commitReadiness(emptyGitSnapshot(PROJECT, "git_missing"), "x", null)).toEqual({
       canCommit: false,
@@ -183,6 +204,12 @@ describe("primary action label", () => {
       "Stage all and commit",
     );
     expect(primaryActionLabel(STAGED, true)).toBe("Amend commit");
+  });
+
+  it("never advertises the auto-stage shortcut while conflicts remain", () => {
+    expect(primaryActionLabel(snapshot({ changed: [file("a.ts")], conflictCount: 1 }), false)).toBe(
+      "Commit",
+    );
   });
 });
 
@@ -264,6 +291,26 @@ describe("committing", () => {
         { kind: "commit", message: "feat: both", amend: false },
       ]),
     );
+  });
+
+  it("does not auto-stage or commit while conflicts remain", async () => {
+    seed(
+      snapshot({
+        changed: [file("a.ts")],
+        conflicts: [file("c.ts", { status: "conflicted", staged: false, unstaged: false })],
+        conflictCount: 1,
+      }),
+    );
+    render(<CommitBox projectPath={PROJECT} />);
+
+    await userEvent.type(screen.getByLabelText("Commit message"), "feat: too early");
+    await userEvent.click(screen.getByRole("button", { name: "Commit" }));
+
+    await waitFor(() =>
+      expect(published().some((message) => /conflicts/i.test(message))).toBe(true),
+    );
+    // Neither the auto-stage nor the commit may be dispatched.
+    expect(handles.gitCalls.some((call) => call.kind === "action")).toBe(false);
   });
 
   it("keeps the button clickable when only the message is missing", () => {
@@ -636,5 +683,83 @@ describe("option row alignment", () => {
     const after = screen.getByRole("menuitemcheckbox", { name: "Amend last commit" });
     expect(after.querySelector("svg")).not.toBeNull();
     expect(after).toHaveAttribute("aria-checked", "true");
+  });
+});
+
+describe("the operation read-only gate", () => {
+  function operating(overrides: Partial<GitSnapshot> = {}): GitSnapshot {
+    return {
+      ...STAGED,
+      repo: { ...STAGED.repo!, operation: "rebase" },
+      ...overrides,
+    };
+  }
+
+  it("refuses Ctrl+Enter and keeps the draft", async () => {
+    seed(operating());
+    render(<CommitBox projectPath={PROJECT} />);
+    const box = screen.getByLabelText("Commit message");
+    await userEvent.type(box, "a message I typed");
+
+    fireEvent.keyDown(box, { key: "Enter", ctrlKey: true });
+
+    expect(lastAction()).toBeUndefined();
+    expect(published()).toContainEqual(expect.stringMatching(/read-only/i));
+    expect(box).toHaveValue("a message I typed");
+    expect(screen.getByRole("button", { name: "Commit" })).toHaveAttribute("aria-disabled", "true");
+  });
+
+  it("blocks amend, auto-stage and identity writes", async () => {
+    seed(operating({ changed: [file("src/a.ts")], staged: [] }));
+    render(<CommitBox projectPath={PROJECT} />);
+
+    await userEvent.click(screen.getByRole("button", { name: "Commit options" }));
+    await userEvent.click(screen.getByRole("menuitemcheckbox", { name: "Amend last commit" }));
+    expect(lastAction()).toBeUndefined();
+    expect(published()).toContainEqual(expect.stringMatching(/read-only/i));
+
+    // The button label promised stage-all-and-commit, but a click must not stage.
+    await userEvent.click(screen.getByRole("button", { name: "Stage all and commit" }));
+    expect(lastAction()).toBeUndefined();
+
+    // The options list stayed open through the blocked amend click.
+    await userEvent.click(screen.getByRole("menuitem", { name: "Change identity" }));
+    expect(screen.queryByTestId("identity-form")).not.toBeInTheDocument();
+  });
+
+  it("does not start a generation while blocked but still allows cancelling one", async () => {
+    seed(operating());
+    render(<CommitBox projectPath={PROJECT} />);
+    const generate = screen.getByRole("button", { name: "Generate commit message" });
+    expect(generate).toBeDisabled();
+
+    // A run that was already in flight keeps its cancellation affordance.
+    act(() =>
+      useAppStore.setState({
+        commitGeneration: {
+          [PROJECT]: { phase: "running", requestId: "req-1", error: null },
+        },
+      }),
+    );
+    const cancel = screen.getByRole("button", { name: "Cancel commit message generation" });
+    expect(cancel).toBeEnabled();
+  });
+
+  it("says the state could not be checked instead of claiming an operation", async () => {
+    seed({
+      ...STAGED,
+      repo: { ...STAGED.repo!, operation: "unknown" },
+    });
+    render(<CommitBox projectPath={PROJECT} />);
+    const box = screen.getByLabelText("Commit message");
+    await userEvent.type(box, "draft");
+
+    fireEvent.keyDown(box, { key: "Enter", ctrlKey: true });
+
+    expect(lastAction()).toBeUndefined();
+    const warning = published().at(-1) ?? "";
+    expect(warning).toMatch(/could not be checked/i);
+    expect(warning).not.toMatch(/merge|rebase|cherry-pick|revert in progress/i);
+    expect(box).toHaveValue("draft");
   });
 });

@@ -156,7 +156,7 @@ import { DEFAULT_CHECKPOINT_CONFIG, checkpointsRoot } from "../shared/checkpoint
 import { createNodeGitRunner } from "../git/runner";
 import { createGitService } from "../git/service";
 import { readUntrackedSource } from "../git/untracked";
-import { requireProjectPath } from "../shared/git";
+import { isGitSnapshotDirty, requireProjectPath } from "../shared/git";
 import { createDiagnosticsService } from "./diagnostics-service";
 import { createTuiFocusRegistry } from "./tui-focus";
 import { createElectronUpdatePort } from "./electron-updater";
@@ -1956,7 +1956,27 @@ const gitEngine = createGitService({
       if (info.isFile()) return "file";
       return null;
     } catch {
+      // The folder probe's old behaviour: an unreadable path is "no folder".
       return null;
+    }
+  },
+  // The per-work-tree operation probe is separate from the folder probe: a
+  // confirmed ENOENT is absence, but a permission/I/O/type surprise must reach
+  // the engine as `unknown` so writes fail closed instead of being skipped.
+  metadataProbe: async (target) => {
+    try {
+      const info = await stat(target);
+      if (info.isFile()) return "file";
+      if (info.isDirectory()) return "directory";
+      return "other";
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      // Only a confirmed missing entry is absence. ENOTDIR means a parent is a
+      // file (for example a file named `sequencer`), which is malformed
+      // metadata, not an absent `sequencer/todo`.
+      if (code === "ENOENT") return null;
+      if (code === "ENOTDIR") return "other";
+      throw error;
     }
   },
   trash: {
@@ -2032,7 +2052,7 @@ function diagnosticRepo(snapshot: GitSnapshot): DiagnosticsGitInfo["repos"][numb
   return {
     root: snapshot.repo?.root ?? snapshot.projectPath,
     branch: snapshot.repo?.branch ?? null,
-    dirty: (snapshot.totalChanged ?? 0) > 0,
+    dirty: isGitSnapshotDirty(snapshot),
     lastStatusMs: null,
     // The sentence the rail already showed; `redactSecrets` strips an address
     // out of it before the bundle is written.

@@ -12,6 +12,7 @@ import { gitUnavailableMessage } from "../../../shared/git";
 import { useAppStore } from "../state/app-store";
 import { CommitRow } from "./CommitRow";
 import { historyKey } from "./history-view";
+import { readFailureCopy } from "./changes-view";
 import { RailBlockHeader } from "./RailBlockHeader";
 
 export interface HistorySectionProps {
@@ -25,6 +26,7 @@ export function HistorySection({ projectPath }: HistorySectionProps) {
   const snapshot = useAppStore((state) => state.git[projectPath]);
   const page = useAppStore((state) => state.gitLog[projectPath]);
   const loadGitLog = useAppStore((state) => state.loadGitLog);
+  const refreshGit = useAppStore((state) => state.refreshGit);
   const openGitDiff = useAppStore((state) => state.openGitDiff);
 
   // The clock is captured once, in a lazy initializer: reading `Date.now()`
@@ -47,6 +49,15 @@ export function HistorySection({ projectPath }: HistorySectionProps) {
 
   const available = snapshot?.available === true;
   const entries = page?.entries ?? [];
+  // A read failure is retriable even though the snapshot is unavailable: the
+  // repository exists, so the header must keep a way to ask git again. Asking
+  // for the log again would read the same (still unavailable) snapshot and
+  // leave a null key; refresh the Git status first, then the recovery effect
+  // above loads the log with the recovered repository's key.
+  const retriableRead =
+    snapshot !== undefined &&
+    (snapshot.reason === "status_failed" || snapshot.reason === "timeout");
+  const failure = readFailureCopy(snapshot, snapshot?.available ? undefined : snapshot?.reason);
 
   // The header is pinned and always present: the rail's third block must not
   // become an unlabelled void when git is unavailable (2026-10-30 rail-headers
@@ -60,9 +71,12 @@ export function HistorySection({ projectPath }: HistorySectionProps) {
         title="Commit History"
         testId="history-header"
         {...(count === undefined ? {} : { count, countTestId: "history-count" })}
-        {...(available
+        {...(available || retriableRead
           ? {
-              onRefresh: () => void loadGitLog(projectPath, { key }),
+              // While unavailable, refresh the Git state; loading the log would
+              // re-read the same failed snapshot and could keep a null key.
+              onRefresh: () =>
+                available ? void loadGitLog(projectPath, { key }) : void refreshGit(projectPath),
               refreshLabel: "Refresh commit history",
             }
           : {})}
@@ -73,9 +87,20 @@ export function HistorySection({ projectPath }: HistorySectionProps) {
           Loading commit history…
         </p>
       ) : !available ? (
-        <p className="px-3 py-2 text-[11px] text-ink-faint" data-testid="history-empty">
-          {gitUnavailableMessage(snapshot.reason ?? "not_a_repo")}
-        </p>
+        <div className="px-3 py-2 text-[11px] text-ink-faint" data-testid="history-empty">
+          <p>{failure?.body ?? gitUnavailableMessage(snapshot.reason ?? "not_a_repo")}</p>
+          {failure?.fix ? <p className="mt-1">{failure.fix}</p> : null}
+          {retriableRead ? (
+            <button
+              type="button"
+              className="mt-1 underline hover:text-ink"
+              data-testid="history-retry"
+              onClick={() => void refreshGit(projectPath)}
+            >
+              Try again
+            </button>
+          ) : null}
+        </div>
       ) : snapshot.repo?.empty ? (
         <p className="px-3 py-2 text-[11px] text-ink-faint" data-testid="history-empty">
           No commits yet.

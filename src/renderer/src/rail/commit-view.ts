@@ -8,6 +8,7 @@
  */
 
 import { MAX_COMMIT_MESSAGE, type GitIdentity, type GitSnapshot } from "../../../shared/git";
+import { gitWriteBlockReason, hasUnmergedConflicts } from "./changes-view";
 
 /** Why the commit button is disabled, or null when it is not. */
 export interface CommitReadiness {
@@ -28,6 +29,19 @@ export function commitReadiness(
 ): CommitReadiness {
   if (!snapshot?.available) {
     return { canCommit: false, reason: null };
+  }
+  if (snapshot.repo?.operation !== null && snapshot.repo?.operation !== undefined) {
+    // An active (or unverifiable) operation makes every write read-only; the
+    // panel's operation notice is the explanation, this is the button's own
+    // aria reason. `unknown` says it could not be checked, never that a merge
+    // is running.
+    return { canCommit: false, reason: gitWriteBlockReason(snapshot) };
+  }
+  if (hasUnmergedConflicts(snapshot)) {
+    // A conflict needs a deliberate, confirmed stage first (and a commit cannot
+    // be created while the index is unmerged, even if no conflict row survived
+    // the snapshot cap).
+    return { canCommit: false, reason: "Resolve and stage the conflicts first." };
   }
   if (snapshot.staged.length === 0 && snapshot.changed.length === 0) {
     return { canCommit: false, reason: "No changes to commit." };
@@ -88,9 +102,12 @@ export function messageCount(message: string): { text: string; over: boolean } {
  * is staged) or a stage-everything-and-commit (nothing is).
  */
 export function primaryActionLabel(snapshot: GitSnapshot | undefined, amend: boolean): string {
+  if (amend) return "Amend commit";
+  // Never advertise the stage-and-commit shortcut while conflicts are present:
+  // it cannot stage them and a commit would be refused anyway.
+  if (hasUnmergedConflicts(snapshot)) return "Commit";
   const hasStaged = (snapshot?.staged.length ?? 0) > 0;
   const hasChanges = (snapshot?.changed.length ?? 0) > 0;
-  if (amend) return "Amend commit";
   if (hasStaged) return "Commit";
   if (hasChanges) return "Stage all and commit";
   return "Commit";
@@ -111,6 +128,9 @@ export function commitBlockedNotice(
   identity: GitIdentity | null | undefined,
 ): string | null {
   if (!snapshot?.available) return null;
+  if (hasUnmergedConflicts(snapshot)) {
+    return "Resolve the conflicts and stage each one deliberately before committing.";
+  }
   if (snapshot.staged.length === 0 && snapshot.changed.length === 0) {
     return "No changes to commit — stage something first.";
   }

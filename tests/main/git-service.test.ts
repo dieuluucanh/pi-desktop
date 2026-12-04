@@ -36,6 +36,7 @@ function snapshot(overrides: Partial<GitSnapshot> = {}): GitSnapshot {
       behind: 0,
       remotes: [],
       identity: { name: "Ada", email: "ada@example.com", source: "global" },
+      operation: null,
     },
     ...overrides,
   };
@@ -160,6 +161,92 @@ describe("change-only emission", () => {
     await push.refresh(PROJECT);
     expect(emitted).toHaveLength(2);
     expect(emitted[1]?.changed.map((entry) => entry.path)).toEqual(["src/a.ts"]);
+  });
+
+  it("emits when a conflict appears or clears", async () => {
+    const { push, fake, emitted } = serviceUnderTest();
+    await push.refresh(PROJECT);
+
+    fake.setNext(
+      snapshot({
+        conflicts: [
+          {
+            path: "src/a.ts",
+            origPath: null,
+            status: "conflicted",
+            staged: false,
+            unstaged: false,
+            worktreeMissing: true,
+          },
+        ],
+        conflictCount: 3,
+        totalChanged: 3,
+      }),
+    );
+    await push.refresh(PROJECT);
+    await push.refresh(PROJECT);
+    expect(emitted).toHaveLength(2);
+    expect(emitted[1]?.conflicts[0]?.worktreeMissing).toBe(true);
+    expect(emitted[1]?.conflictCount).toBe(3);
+
+    // A conflict clearing is its own transition, exactly once.
+    fake.setNext(snapshot());
+    await push.refresh(PROJECT);
+    await push.refresh(PROJECT);
+    expect(emitted).toHaveLength(3);
+    expect(emitted[2]?.conflicts).toEqual([]);
+    expect(emitted[2]?.conflictCount).toBe(0);
+  });
+
+  it("emits when only the operation marker changes", async () => {
+    const { push, fake, emitted } = serviceUnderTest();
+    await push.refresh(PROJECT);
+    expect(emitted[0]?.repo?.operation).toBeNull();
+
+    // Same branch, same clean status: only the marker appeared.
+    fake.setNext(snapshot({ repo: { ...snapshot().repo!, operation: "merge" } }));
+    await push.refresh(PROJECT);
+    expect(emitted).toHaveLength(2);
+    expect(emitted[1]?.repo?.operation).toBe("merge");
+
+    // And the same marker state twice is not re-pushed.
+    fake.setNext(snapshot({ repo: { ...snapshot().repo!, operation: "merge" } }));
+    await push.refresh(PROJECT);
+    expect(emitted).toHaveLength(2);
+
+    // The marker clearing is its own transition.
+    fake.setNext(snapshot());
+    await push.refresh(PROJECT);
+    expect(emitted).toHaveLength(3);
+    expect(emitted[2]?.repo?.operation).toBeNull();
+  });
+
+  it("emits a read failure and its recovery, then stops churning", async () => {
+    const { push, fake, emitted } = serviceUnderTest();
+    await push.refresh(PROJECT);
+    const statusError = {
+      code: "index_locked" as const,
+      message: "fatal: Unable to create index.lock: File exists.",
+      fix: "Close the other git process.",
+      recoverable: true,
+    };
+    const failing: GitSnapshot = {
+      ...emptyGitSnapshot(PROJECT, "status_failed"),
+      statusError,
+    };
+    fake.setNext(failing);
+    await push.refresh(PROJECT);
+    await push.refresh(PROJECT);
+    expect(emitted).toHaveLength(2);
+    expect(emitted[1]?.reason).toBe("status_failed");
+    expect(emitted[1]?.statusError).toEqual(statusError);
+
+    // A successful read clears the error and is pushed exactly once.
+    fake.setNext(snapshot());
+    await push.refresh(PROJECT);
+    await push.refresh(PROJECT);
+    expect(emitted).toHaveLength(3);
+    expect(emitted[2]?.statusError).toBeUndefined();
   });
 
   it("emits an unavailable state once", async () => {
