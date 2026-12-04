@@ -153,6 +153,8 @@ export interface BridgeOptions {
   update?: UpdateState;
   /** Source control (git-checkpoint plan step 9). */
   git?: GitSnapshot;
+  /** What `git.refresh` answers, so a read-failure retry can recover. */
+  gitRefresh?: GitSnapshot | (() => GitSnapshot);
   gitDiff?: GitDiff;
   gitLog?: GitCommitEntry[];
   gitAction?: GitActionResult | ((action: GitAction) => Promise<GitActionResult>);
@@ -248,6 +250,11 @@ export function installBridge(options: BridgeOptions = {}): BridgeHandles {
     options.checkpoints ?? emptyCheckpointState("/work/app", 1_700_000_000_000);
   const checkpointActionResult: CheckpointActionResult = options.checkpointsAction ?? { ok: true };
   const gitSnapshotValue: GitSnapshot = options.git ?? emptyGitSnapshot("/work/app");
+  /** The snapshot a refresh answers with; defaults to the seeded one. */
+  const nextGitRefresh = (): GitSnapshot =>
+    typeof options.gitRefresh === "function"
+      ? options.gitRefresh()
+      : (options.gitRefresh ?? gitSnapshotValue);
   const gitDiffValue: GitDiff = options.gitDiff ?? {
     scope: "working",
     files: [],
@@ -568,7 +575,7 @@ export function installBridge(options: BridgeOptions = {}): BridgeHandles {
       },
       refresh: async (projectPath) => {
         gitCalls.push({ kind: "refresh", projectPath });
-        return { ...gitSnapshotValue, projectPath };
+        return { ...nextGitRefresh(), projectPath };
       },
       watch: async (projectPath, enabled) => {
         gitCalls.push({ kind: "watch", projectPath, payload: enabled });
