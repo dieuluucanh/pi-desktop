@@ -145,7 +145,7 @@ export function RightRail({ menus }: RightRailProps) {
       />
       {expanded && spec ? (
         <section
-          className="relative flex min-h-0 flex-col border-r border-line bg-surface"
+          className="relative flex min-h-0 min-w-0 flex-col overflow-hidden border-r border-line bg-surface"
           style={{ width }}
           aria-label={RAIL_MENU_LABELS[spec.id]}
           data-testid="rail-panel"

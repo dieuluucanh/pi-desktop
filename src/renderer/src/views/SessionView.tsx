@@ -18,6 +18,7 @@ import { cn } from "../ui/cn";
 import { MultilineText } from "../ui/multiline-text";
 import { WelcomeView } from "./WelcomeView";
 import { useAppStore } from "../state/app-store";
+import { extensionOwnsWork } from "../state/extension-working";
 import { selectDefaultModelProblem } from "../state/selectors";
 import { WidgetStrip } from "../extension-ui/WidgetStrip";
 import { ExtensionDialogDock } from "../extension-ui/ExtensionDialog";
@@ -224,7 +225,7 @@ export function SessionView({ tabId }: { tabId: string }) {
   // is still "busy" for Escape, even though `tab.status` stays idle; the
   // generic contribution bar owns the controls in that state.
   const extensionWorking = extensionUi?.working;
-  const extensionBusy = extensionWorking?.message != null && extensionWorking.visible !== false;
+  const extensionBusy = extensionOwnsWork(extensionWorking);
   const extensionDialogs = useAppStore((state) => state.extensionDialogs);
   const toolsExpandedState = useAppStore((state) => state.toolsExpanded[tabId]);
   const toggleToolsExpanded = useAppStore((state) => state.toggleToolsExpanded);

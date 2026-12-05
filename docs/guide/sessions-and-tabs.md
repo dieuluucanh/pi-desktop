@@ -31,7 +31,9 @@ Removing a project closes every tab in that project, including pinned tabs.
 
 Sessions are grouped by project in the sidebar; the group lists the same tabs as
 the top strip (file tabs stay in the editor strip), and a running tab shows a
-status dot.
+status dot. A tab whose host is idle but whose extension owns work — for
+example an Orchestrator Build child — keeps the running dot until the extension
+clears the working surface.
 
 ## Terminal tabs
 

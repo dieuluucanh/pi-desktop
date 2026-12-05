@@ -570,6 +570,24 @@ The app treats failure as a first-class state rather than a silent no-op:
   session does not read as inactive. Window focus/visibility and
   `powerMonitor` resume call `sessions.reconcile()`; any interaction calls the
   coalesced `ensureSession()`, which repairs a stopped or sessionless host.
+  The persisted `TabStatus` stays the host lifecycle fact. Every status dot
+  (tab strip, grid-pane header, sidebar session row and the project dot) paints
+  `effectiveTabStatus` instead, which upgrades an `idle` tab to the running
+  accent while `extensionOwnsWork(working)` is true — a non-null message the
+  extension has not hidden (`message != null && visible !== false`). That is
+  the in-process Orchestrator Build child and manual review: the host streams
+  nothing, but the extension owns the tab, so the dot keeps the accent until
+  the extension clears the working surface. Only `idle` is upgraded;
+  `starting`, `running`, `crashed`, `failed` and `stopped` keep their raw
+  meaning, so a stopped host cannot inherit a stale extension message. The
+  predicate is exactly the extension-busy/Escape routing predicate;
+  `WorkingBar`'s extra `frames: []` indicator-visibility rule is deliberately
+  **not** part of the dot contract, so a message with no frames still counts
+  as work ownership and keeps the dot accent. The extension's paused, settling
+  and “Report ready” phases do publish a non-null visible message, but that
+  projection lives in the external `@dieulc/workflow` package, outside this
+  repository: it is covered only by the manual walkthrough, not by a
+  repository test.
 - **Only host-backed tabs receive host RPCs.** `isHostBackedTab(kind)` is true for
   `session` and `office` only. Cross-tab fan-outs (model scope, queue modes,
   project-settings reload) go through `hostBackedTabs()`; an `editor` or `web`

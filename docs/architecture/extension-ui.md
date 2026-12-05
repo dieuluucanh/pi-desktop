@@ -389,6 +389,15 @@ assistive technology reads. `setWorkingVisible(false)` and
 publisher's inline controls, the menu and the lock marker stay, because “hide
 the spinner” is not “remove the controls”.
 
+**The same predicate drives the status dots.** `extensionOwnsWork(working)` —
+a non-null message with `visible !== false` (`src/renderer/src/state/extension-working.ts`)
+— is also the renderer's status-dot work-ownership test: it upgrades an `idle`
+tab's dot to the running accent while an extension owns the work, so the
+in-process Orchestrator Build child and manual review do not read as ready. The
+bar's additional `frames: []` rule is indicator visibility only; the dot
+deliberately ignores it, so a message with no frames still keeps the dot accent
+while the bar may show only its controls.
+
 **Actions may declare a group and a placement.** Optional additive v1 metadata
 on a top-level `kind: "action"` contribution:
 

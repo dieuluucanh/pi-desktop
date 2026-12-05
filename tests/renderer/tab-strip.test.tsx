@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_PREFS } from "../../src/shared/prefs";
+import { EMPTY_EXTENSION_UI } from "../../src/shared/extension-ui";
 import type { TabRecord } from "../../src/shared/session-ipc";
 import { SessionTabStrip } from "../../src/renderer/src/layout/SessionTabStrip";
 import { tabMenuItems } from "../../src/renderer/src/layout/tab-menu";
@@ -83,6 +84,7 @@ function resetStore(): void {
     activeTabId: "tab-1",
     transcripts: {},
     sessionStates: {},
+    extensionUi: {},
   });
 }
 
@@ -174,6 +176,92 @@ describe("SessionTabStrip", () => {
       "aria-keyshortcuts",
       "Shift+F10",
     );
+  });
+
+  it("paints an idle tab as working while an extension owns the work", () => {
+    installBridge();
+    useAppStore.setState({
+      extensionUi: {
+        "tab-1": {
+          ...EMPTY_EXTENSION_UI,
+          working: {
+            message: "Working · ESC to pause",
+            visible: true,
+            frames: null,
+            intervalMs: null,
+          },
+        },
+      },
+    });
+    render(<SessionTabStrip />);
+
+    const chip = screen.getByTestId("tab-tab-1");
+    expect(chip.querySelector("[data-status]")).toHaveAttribute("data-status", "running");
+    // The persisted lifecycle fact stays visible for debugging/E2E.
+    expect(chip).toHaveAttribute("data-host-status", "idle");
+    expect(screen.getByRole("tab", { name: /pi-desktop/ })).toHaveAttribute(
+      "title",
+      expect.stringContaining("working"),
+    );
+  });
+
+  it("returns the green idle dot when the working message is hidden or cleared", () => {
+    installBridge();
+    useAppStore.setState({
+      extensionUi: {
+        "tab-1": {
+          ...EMPTY_EXTENSION_UI,
+          working: {
+            message: "Working · ESC to pause",
+            visible: false,
+            frames: null,
+            intervalMs: null,
+          },
+        },
+      },
+    });
+    const { unmount } = render(<SessionTabStrip />);
+    expect(screen.getByTestId("tab-tab-1").querySelector("[data-status]")).toHaveAttribute(
+      "data-status",
+      "idle",
+    );
+    unmount();
+
+    useAppStore.setState({
+      extensionUi: {
+        "tab-1": {
+          ...EMPTY_EXTENSION_UI,
+          working: { message: null, visible: true, frames: null, intervalMs: null },
+        },
+      },
+    });
+    render(<SessionTabStrip />);
+    expect(screen.getByTestId("tab-tab-1").querySelector("[data-status]")).toHaveAttribute(
+      "data-status",
+      "idle",
+    );
+    expect(screen.getByRole("tab", { name: /pi-desktop/ })).toHaveAttribute(
+      "title",
+      expect.stringContaining("ready"),
+    );
+  });
+
+  it("keeps a host-running tab running when the working row is hidden", () => {
+    installBridge();
+    useAppStore.setState({
+      tabs: [tab({ status: "running" }), tab({ id: "tab-2", title: "second" })],
+      extensionUi: {
+        "tab-1": {
+          ...EMPTY_EXTENSION_UI,
+          working: { message: null, visible: false, frames: null, intervalMs: null },
+        },
+      },
+    });
+    render(<SessionTabStrip />);
+
+    const chip = screen.getByTestId("tab-tab-1");
+    expect(chip.querySelector("[data-status]")).toHaveAttribute("data-status", "running");
+    expect(chip).toHaveAttribute("data-host-status", "running");
   });
 
   it("keeps editor tabs out of the session strip", () => {

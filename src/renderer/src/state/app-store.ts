@@ -48,6 +48,7 @@ import {
   type ScopeDiagnosticInfo,
 } from "../../../shared/model-scope";
 import { mostRecentSessionTabForFolder, sameFolder } from "../../../shared/rail-scope";
+import { extensionOwnsWork } from "./extension-working";
 import {
   assignGridPane,
   gridSurface,
@@ -4450,8 +4451,7 @@ async function requestSessionPage(
 
 /** True while an extension owns a visible working surface for the tab. */
 function extensionWorkingForTab(tabId: string): boolean {
-  const working = useAppStore.getState().extensionUi[tabId]?.working;
-  return working?.message != null && working.visible !== false;
+  return extensionOwnsWork(useAppStore.getState().extensionUi[tabId]?.working);
 }
 
 export const useAppStore = create<AppStateShape>()((set, get) => ({

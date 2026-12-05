@@ -11,6 +11,7 @@ import { languageBadge, languageIdForPath } from "../../../shared/languages";
 import type { GridLayout } from "../../../shared/session-grid";
 import { useAppStore } from "../state/app-store";
 import { clearPane } from "../state/grid-actions";
+import { useEffectiveTabStatus } from "../state/tab-status";
 import { isTabDrag, readTabDrop } from "./tab-drag";
 import { PanePicker } from "./PanePicker";
 import { paneAreaClass } from "./pane-areas";
@@ -177,6 +178,8 @@ export function GridPane({
 
 /** The tab's identity at a glance: the same glyph rules as the tab chip. */
 function TabGlyph({ tab }: { tab: TabRecord }): React.JSX.Element {
+  // Unconditional, so an editor/web tab does not change the hook order.
+  const status = useEffectiveTabStatus(tab);
   if (isEditorTab(tab)) {
     return (
       <span
@@ -192,10 +195,11 @@ function TabGlyph({ tab }: { tab: TabRecord }): React.JSX.Element {
   }
   return (
     <span
-      className={`size-1.5 shrink-0 rounded-full ${STATUS_DOT[tab.status]}`}
+      className={`size-1.5 shrink-0 rounded-full ${STATUS_DOT[status]}`}
       aria-hidden
-      data-status={tab.status}
-      title={SESSION_STATUS_LABEL[tab.status]}
+      data-status={status}
+      data-host-status={tab.status}
+      title={SESSION_STATUS_LABEL[status]}
     />
   );
 }

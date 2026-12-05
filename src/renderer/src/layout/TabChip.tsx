@@ -5,6 +5,7 @@ import { SESSION_STATUS_LABEL, type TabRecord, type TabStatus } from "../../../s
 import { languageBadge, languageIdForPath } from "../../../shared/languages";
 import { useEditorStore } from "../editor/editor-store";
 import { useAppStore } from "../state/app-store";
+import { useEffectiveTabStatus } from "../state/tab-status";
 import { InlineRename } from "../ui/inline-rename";
 import { TabContextMenu } from "./TabMenu";
 import { openTabContextMenuFromKeyboard } from "./tab-menu-keyboard";
@@ -73,6 +74,7 @@ export function TabChip({
 }: TabChipProps): React.JSX.Element {
   const dirty = useEditorStore((state) => state.meta[tab.id]?.dirty === true);
   const needsInput = useAppStore((state) => state.dialogAttention[tab.id] === true);
+  const status = useEffectiveTabStatus(tab);
   const pinned = tab.pinned === true;
 
   return (
@@ -93,6 +95,7 @@ export function TabChip({
         data-dirty={dirty ? "true" : undefined}
         data-pinned={pinned ? "true" : undefined}
         data-attention={needsInput ? "true" : undefined}
+        data-host-status={tab.status}
       >
         {renaming ? (
           <InlineRename
@@ -115,7 +118,7 @@ export function TabChip({
             title={
               tab.kind === "editor"
                 ? `${tab.filePath ?? tab.title}${dirty ? " · unsaved" : ""}`
-                : `${tab.error ?? `${tab.cwd} · ${SESSION_STATUS_LABEL[tab.status]}`}${
+                : `${tab.error ?? `${tab.cwd} · ${SESSION_STATUS_LABEL[status]}`}${
                     needsInput ? " · waiting for your input" : ""
                   }`
             }
@@ -134,15 +137,15 @@ export function TabChip({
               <span className="flex items-center gap-1" aria-hidden>
                 <SquareTerminal className="size-3 shrink-0 text-ink-faint" />
                 <span
-                  className={`size-1.5 rounded-full ${STATUS_DOT[tab.status]}`}
-                  data-status={tab.status}
+                  className={`size-1.5 rounded-full ${STATUS_DOT[status]}`}
+                  data-status={status}
                 />
               </span>
             ) : (
               <span
-                className={`size-1.5 rounded-full ${STATUS_DOT[tab.status]}`}
+                className={`size-1.5 rounded-full ${STATUS_DOT[status]}`}
                 aria-hidden
-                data-status={tab.status}
+                data-status={status}
               />
             )}
             <span className={`max-w-48 truncate ${dirty ? "italic" : ""}`}>{tab.title}</span>
