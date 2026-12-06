@@ -1,8 +1,12 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { CommitBox } from "../../src/renderer/src/rail/CommitBox";
 import { useAppStore } from "../../src/renderer/src/state/app-store";
+import {
+  resolveCommitDraftOwner,
+  type CommitDraftOwner,
+} from "../../src/renderer/src/state/commit-draft";
 import {
   emptyGitSnapshot,
   type GitCommitContext,
@@ -10,6 +14,7 @@ import {
   type GitSnapshot,
 } from "../../src/shared/git";
 import { DEFAULT_PREFS } from "../../src/shared/prefs";
+import type { TabRecord } from "../../src/shared/session-ipc";
 import type { ModelChoice, TextGenerationModelCatalog } from "../../src/shared/text-generation";
 import { installBridge, type BridgeHandles, type BridgeOptions } from "./fixtures";
 
@@ -25,6 +30,8 @@ import { installBridge, type BridgeHandles, type BridgeOptions } from "./fixture
  */
 
 const PROJECT = "/work/app";
+const TAB_A = "tab-a";
+const TAB_B = "tab-b";
 
 const MODEL: ModelChoice = { provider: "openai", id: "gpt-5", name: "GPT-5" };
 const OTHER_MODEL: ModelChoice = {
@@ -73,6 +80,12 @@ const STAGED = snapshot({
 
 /** Changes present, index empty: the case the sparkle must refuse. */
 const UNSTAGED = snapshot({ changed: [file("src/a.ts")] });
+
+/** The same staged repo with an operation in progress: every write is refused. */
+const OPERATING = snapshot({
+  staged: [file("src/a.ts", { staged: true, unstaged: false })],
+  repo: { ...STAGED.repo!, operation: "rebase" },
+});
 
 const CONTEXT: GitCommitContext = {
   projectPath: PROJECT,
@@ -128,16 +141,69 @@ function generationReply(text: string, model: ModelChoice = MODEL) {
   };
 }
 
-function seed(value: GitSnapshot, options: BridgeOptions = {}): BridgeHandles {
+function seed(
+  value: GitSnapshot,
+  options: BridgeOptions = {},
+  tabs: TabRecord[] = [],
+): BridgeHandles {
   const handles = installBridge({ git: value, gitCommitContext: CONTEXT, ...options });
   useAppStore.setState({
     prefs: { ...DEFAULT_PREFS, drafts: {} },
+    tabs,
+    activeTabId: tabs[0]?.id ?? null,
+    commitDrafts: {},
+    commitDraftFallback: {},
     git: { [PROJECT]: value },
     gitErrors: {},
     commitModels: {},
     commitGeneration: {},
+    commitGenerationFallback: {},
   });
   return handles;
+}
+
+function tab(id: string, cwd = PROJECT): TabRecord {
+  return {
+    id,
+    kind: "session",
+    cwd,
+    title: id,
+    sessionFile: null,
+    status: "idle",
+    createdAt: 1,
+    lastActiveAt: 1,
+    model: null,
+  };
+}
+
+/** The commit-draft/generation owner a tab resolves to for this rail folder. */
+function tabOwner(tabId: string): CommitDraftOwner {
+  return resolveCommitDraftOwner({ folder: PROJECT, activeTabId: tabId });
+}
+
+/**
+ * `text.generate` answers that stay pending until the test settles them by the
+ * request id the store posted. Each helper instance is one call sequence, so an
+ * older reply can be resolved after a newer request has started.
+ */
+function deferredGenerations() {
+  const pending: Array<{ requestId: string; resolve: (value: unknown) => void }> = [];
+  return {
+    pending,
+    hostRequest: (input: { method: string; params?: unknown }): unknown => {
+      if (input.method !== "text.generate") return {};
+      const requestId = (input.params as { requestId: string }).requestId;
+      return new Promise((resolve) => {
+        pending.push({ requestId, resolve });
+      });
+    },
+    resolve: (requestId: string, text: string): void => {
+      pending
+        .find((entry) => entry.requestId === requestId)
+        ?.resolve({ requestId, text, model: MODEL });
+    },
+    lastRequestId: (): string => pending.at(-1)?.requestId ?? "",
+  };
 }
 
 function messageBox(): HTMLTextAreaElement {
@@ -316,9 +382,18 @@ describe("generating", () => {
       ),
     );
 
-    // Settle the aborted request so the test leaves nothing pending.
+    // Settle the aborted request: a canceled run is a silent drop, not text.
     resolveGenerate({ requestId, text: "feat: late", model: MODEL });
-    await waitFor(() => expect(messageBox()).toHaveValue("feat: late"));
+    await waitFor(() =>
+      expect(screen.getByTestId("commit-generate")).toHaveAttribute(
+        "aria-label",
+        "Generate commit message",
+      ),
+    );
+    // Reversed from the pre-step-6 expectation: cancelled text must never land.
+    expect(messageBox()).toHaveValue("");
+    expect(successes).toHaveLength(0);
+    expect(failures).toHaveLength(0);
   });
 
   it("refuses to generate while a commit is in flight", async () => {
@@ -353,6 +428,253 @@ describe("generating", () => {
     expect(messageBox()).toHaveValue("my own draft");
     expect(generateRequests(handles)).toHaveLength(1);
     expect(successes).toHaveLength(0);
+  });
+});
+
+describe("generation ownership", () => {
+  it("reserves the request before the staged-context read, so Cancel needs no host abort", async () => {
+    let resolveContext!: (value: GitCommitContext) => void;
+    const contextRead = new Promise<GitCommitContext>((resolve) => {
+      resolveContext = resolve;
+    });
+    const handles = seed(STAGED, { hostRequest: generationReply("feat: never") }, [tab(TAB_A)]);
+    handles.bridge.git.commitContext = vi.fn(() => contextRead);
+    render(<CommitBox projectPath={PROJECT} owner={tabOwner(TAB_A)} />);
+
+    await userEvent.click(screen.getByTestId("commit-generate"));
+
+    // The run is reserved while the context read is deferred: the control is
+    // already Cancel, and nothing has been dispatched to the host.
+    await waitFor(() =>
+      expect(screen.getByTestId("commit-generate")).toHaveAttribute(
+        "aria-label",
+        "Cancel commit message generation",
+      ),
+    );
+    expect(generateRequests(handles)).toHaveLength(0);
+
+    await userEvent.click(screen.getByTestId("commit-generate"));
+    await waitFor(() =>
+      expect(handles.hostRequests.some((call) => call.method === "text.cancel")).toBe(false),
+    );
+
+    // The late context reply must not dispatch a generation for a cancelled run.
+    await act(async () => resolveContext(CONTEXT));
+    expect(generateRequests(handles)).toHaveLength(0);
+    expect(messageBox()).toHaveValue("");
+    expect(successes).toHaveLength(0);
+    expect(failures).toHaveLength(0);
+  });
+
+  it("writes nothing and toasts nothing when the box unmounts before the reply", async () => {
+    const generation = deferredGenerations();
+    seed(STAGED, { hostRequest: generation.hostRequest }, [tab(TAB_A)]);
+    const owner = tabOwner(TAB_A);
+    const view = render(<CommitBox projectPath={PROJECT} owner={owner} />);
+
+    await userEvent.click(screen.getByTestId("commit-generate"));
+    await waitFor(() => expect(generation.pending).toHaveLength(1));
+    const requestId = generation.lastRequestId();
+
+    view.unmount();
+    await act(async () => generation.resolve(requestId, "feat: late"));
+
+    expect(useAppStore.getState().commitDraftFor(owner).text).toBe("");
+    expect(successes).toHaveLength(0);
+    expect(failures).toHaveLength(0);
+  });
+
+  it("never applies a late result to the tab the box was remounted for", async () => {
+    const generation = deferredGenerations();
+    seed(STAGED, { hostRequest: generation.hostRequest }, [tab(TAB_A), tab(TAB_B)]);
+    const ownerA = tabOwner(TAB_A);
+    const ownerB = tabOwner(TAB_B);
+    const view = render(<CommitBox key="a" projectPath={PROJECT} owner={ownerA} />);
+
+    await userEvent.click(screen.getByTestId("commit-generate"));
+    await waitFor(() => expect(generation.pending).toHaveLength(1));
+    const requestId = generation.lastRequestId();
+
+    // The owner switch remounts the box: the old instance must not apply its
+    // reply in the background, and B must never receive A's text.
+    view.rerender(<CommitBox key="b" projectPath={PROJECT} owner={ownerB} />);
+    await act(async () => generation.resolve(requestId, "feat: A only"));
+
+    expect(useAppStore.getState().commitDraftFor(ownerA).text).toBe("");
+    expect(useAppStore.getState().commitDraftFor(ownerB).text).toBe("");
+    expect(messageBox()).toHaveValue("");
+    expect(successes).toHaveLength(0);
+  });
+
+  it("drops a generated message when the draft moved on while it ran", async () => {
+    const generation = deferredGenerations();
+    seed(STAGED, { hostRequest: generation.hostRequest }, [tab(TAB_A)]);
+    render(<CommitBox projectPath={PROJECT} owner={tabOwner(TAB_A)} />);
+
+    await userEvent.type(messageBox(), "my draft");
+    await userEvent.click(screen.getByTestId("commit-generate"));
+    await userEvent.click(await screen.findByRole("button", { name: "Replace draft" }));
+    await waitFor(() => expect(generation.pending).toHaveLength(1));
+    const requestId = generation.lastRequestId();
+
+    // Typing during the run moves the revision past the captured base (an ABA
+    // edit of the original text is the same case).
+    fireEvent.change(messageBox(), { target: { value: "my draft plus more" } });
+
+    await act(async () => generation.resolve(requestId, "feat: generated"));
+
+    expect(messageBox()).toHaveValue("my draft plus more");
+    expect(successes).toHaveLength(0);
+    expect(failures).toHaveLength(0);
+  });
+
+  it("keeps a newer run when the cancelled one settles late", async () => {
+    const generation = deferredGenerations();
+    seed(STAGED, { hostRequest: generation.hostRequest }, [tab(TAB_A)]);
+    render(<CommitBox projectPath={PROJECT} owner={tabOwner(TAB_A)} />);
+
+    await userEvent.click(screen.getByTestId("commit-generate"));
+    await waitFor(() => expect(generation.pending).toHaveLength(1));
+    const first = generation.lastRequestId();
+
+    await userEvent.click(screen.getByTestId("commit-generate"));
+    await waitFor(() =>
+      expect(screen.getByTestId("commit-generate")).toHaveAttribute(
+        "aria-label",
+        "Generate commit message",
+      ),
+    );
+
+    // A second run may start as soon as the first is invalidated.
+    await userEvent.click(screen.getByTestId("commit-generate"));
+    await waitFor(() => expect(generation.pending).toHaveLength(2));
+    const second = generation.lastRequestId();
+    expect(second).not.toBe(first);
+
+    await act(async () => generation.resolve(first, "feat: old"));
+    expect(messageBox()).toHaveValue("");
+    expect(successes).toHaveLength(0);
+
+    await act(async () => generation.resolve(second, "feat: new"));
+    await waitFor(() => expect(messageBox()).toHaveValue("feat: new"));
+    expect(successes).toEqual(["Message generated with openai/gpt-5"]);
+  });
+
+  it("keys two same-repo tabs to their own runs and drafts", async () => {
+    const generation = deferredGenerations();
+    seed(STAGED, { hostRequest: generation.hostRequest }, [tab(TAB_A), tab(TAB_B)]);
+    const ownerA = tabOwner(TAB_A);
+    const ownerB = tabOwner(TAB_B);
+    const view = render(<CommitBox key="a" projectPath={PROJECT} owner={ownerA} />);
+
+    await userEvent.click(screen.getByTestId("commit-generate"));
+    await waitFor(() => expect(generation.pending).toHaveLength(1));
+    const idA = generation.lastRequestId();
+
+    view.rerender(<CommitBox key="b" projectPath={PROJECT} owner={ownerB} />);
+    // B has its own state: A's run does not make B's control a Cancel button.
+    expect(screen.getByTestId("commit-generate")).toHaveAttribute(
+      "aria-label",
+      "Generate commit message",
+    );
+
+    await userEvent.click(screen.getByTestId("commit-generate"));
+    await waitFor(() => expect(generation.pending).toHaveLength(2));
+    const idB = generation.lastRequestId();
+    expect(idB).not.toBe(idA);
+
+    // A's reply lands on an unmounted box: it must leave both drafts empty.
+    await act(async () => generation.resolve(idA, "feat: A"));
+    expect(useAppStore.getState().commitDraftFor(ownerA).text).toBe("");
+    expect(useAppStore.getState().commitDraftFor(ownerB).text).toBe("");
+    expect(successes).toHaveLength(0);
+
+    await act(async () => generation.resolve(idB, "feat: B"));
+    await waitFor(() => expect(messageBox()).toHaveValue("feat: B"));
+    expect(useAppStore.getState().commitDraftFor(ownerB).text).toBe("feat: B");
+    expect(useAppStore.getState().commitDraftFor(ownerA).text).toBe("");
+  });
+
+  it("drops a closed tab's run and never writes into a reused id", async () => {
+    const generation = deferredGenerations();
+    seed(STAGED, { hostRequest: generation.hostRequest }, [tab(TAB_A)]);
+    const owner = tabOwner(TAB_A);
+    const view = render(<CommitBox projectPath={PROJECT} owner={owner} />);
+
+    await userEvent.click(screen.getByTestId("commit-generate"));
+    await waitFor(() => expect(generation.pending).toHaveLength(1));
+    const requestId = generation.lastRequestId();
+
+    act(() => useAppStore.getState().applyTabs({ tabs: [], activeTabId: null, revision: 4242 }));
+    view.unmount();
+    expect(useAppStore.getState().commitGeneration[TAB_A]).toBeUndefined();
+
+    await act(async () => generation.resolve(requestId, "feat: closed"));
+
+    // The id comes back as a new owner; the old attempt must not be inherited.
+    act(() =>
+      useAppStore.getState().applyTabs({
+        tabs: [tab(TAB_A)],
+        activeTabId: TAB_A,
+        revision: 4243,
+      }),
+    );
+    expect(useAppStore.getState().commitGeneration[TAB_A]).toBeUndefined();
+    expect(useAppStore.getState().commitDraftFor(owner).text).toBe("");
+    expect(successes).toHaveLength(0);
+  });
+
+  it("does not launch from an open replace confirmation when a Git operation starts", async () => {
+    const handles = seed(STAGED, { hostRequest: generationReply("feat: never") });
+    render(<CommitBox projectPath={PROJECT} />);
+
+    await userEvent.type(messageBox(), "my own draft");
+    await userEvent.click(screen.getByTestId("commit-generate"));
+    const confirm = await screen.findByRole("button", { name: "Replace draft" });
+
+    // The operation begins while the confirmation is open; confirming it must
+    // revalidate the live Git guard instead of launching into a read-only rail.
+    act(() => useAppStore.setState({ git: { [PROJECT]: OPERATING } }));
+    await userEvent.click(confirm);
+
+    expect(generateRequests(handles)).toHaveLength(0);
+    expect(notices.at(-1)).toMatch(/in progress/i);
+    expect(messageBox()).toHaveValue("my own draft");
+    expect(successes).toHaveLength(0);
+    expect(failures).toHaveLength(0);
+  });
+
+  it("stops a deferred generation when a Git operation starts before dispatch", async () => {
+    let resolveContext!: (value: GitCommitContext) => void;
+    const contextRead = new Promise<GitCommitContext>((resolve) => {
+      resolveContext = resolve;
+    });
+    const handles = seed(STAGED, { hostRequest: generationReply("feat: never") }, [tab(TAB_A)]);
+    handles.bridge.git.commitContext = vi.fn(() => contextRead);
+    render(<CommitBox projectPath={PROJECT} owner={tabOwner(TAB_A)} />);
+
+    await userEvent.click(screen.getByTestId("commit-generate"));
+    // The reservation is live and cancellable while the read is deferred.
+    await waitFor(() =>
+      expect(screen.getByTestId("commit-generate")).toHaveAttribute(
+        "aria-label",
+        "Cancel commit message generation",
+      ),
+    );
+
+    act(() => useAppStore.setState({ git: { [PROJECT]: OPERATING } }));
+    await act(async () => resolveContext(CONTEXT));
+
+    expect(generateRequests(handles)).toHaveLength(0);
+    await waitFor(() =>
+      expect(screen.getByTestId("commit-generate")).toHaveAttribute(
+        "aria-label",
+        "Generate commit message",
+      ),
+    );
+    expect(notices.at(-1)).toMatch(/in progress/i);
+    expect(messageBox()).toHaveValue("");
+    expect(failures).toHaveLength(0);
   });
 });
 

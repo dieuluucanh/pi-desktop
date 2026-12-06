@@ -4,9 +4,15 @@ import { SourceControlPanel } from "../../src/renderer/src/rail/SourceControlPan
 import { recallScroll, resetScrollMemory } from "../../src/renderer/src/rail/scroll-memory";
 import { blockTestId } from "../../src/renderer/src/rail/source-control-view";
 import { useAppStore } from "../../src/renderer/src/state/app-store";
-import { emptyGitSnapshot, type GitRepoInfo, type GitSnapshot } from "../../src/shared/git";
+import {
+  emptyGitSnapshot,
+  type GitAction,
+  type GitRepoInfo,
+  type GitSnapshot,
+} from "../../src/shared/git";
 import { DEFAULT_RAIL_SPLIT, MIN_BLOCK_PX } from "../../src/shared/rail";
 import { DEFAULT_PREFS } from "../../src/shared/prefs";
+import type { TabRecord } from "../../src/shared/session-ipc";
 import { installBridge } from "./fixtures";
 
 /**
@@ -51,18 +57,23 @@ function snapshot(overrides: Partial<GitSnapshot> = {}): GitSnapshot {
   };
 }
 
-function seed(value: GitSnapshot, split = DEFAULT_RAIL_SPLIT, projectPath = PROJECT): void {
-  installBridge({ git: value });
+function seed(value: GitSnapshot, split = DEFAULT_RAIL_SPLIT, projectPath = PROJECT) {
+  const handles = installBridge({ git: value });
   useAppStore.setState({
     prefs: {
       ...DEFAULT_PREFS,
       drafts: {},
       rail: { ...DEFAULT_PREFS.rail, split: { ...split } },
     },
+    tabs: [],
+    activeTabId: null,
+    commitDrafts: {},
+    commitDraftFallback: {},
     git: { [projectPath]: value },
     gitErrors: {},
     gitLog: {},
   });
+  return handles;
 }
 
 /** The rendered `flex` weight of a block, as a number of shares. */
@@ -118,6 +129,178 @@ async function settle(frames = 2): Promise<void> {
 beforeEach(() => {
   resetScrollMemory();
   seed(snapshot());
+});
+
+function tab(id: string, cwd: string, kind: TabRecord["kind"] = "session"): TabRecord {
+  return {
+    id,
+    kind,
+    cwd,
+    title: id,
+    sessionFile: null,
+    status: "idle",
+    createdAt: 1,
+    lastActiveAt: 1,
+    model: null,
+  };
+}
+
+/** The three-block shell stays; only the commit box is scoped to the tab. */
+function expectBlocksWithoutBox(): void {
+  expect(screen.getByTestId("source-control-block")).toBeInTheDocument();
+  expect(screen.getByTestId("changes-block")).toBeInTheDocument();
+  expect(screen.getByTestId("history-block")).toBeInTheDocument();
+  expect(screen.queryByTestId("commit-box")).not.toBeInTheDocument();
+}
+
+describe("commit box ownership", () => {
+  const OTHER = "/work/other";
+
+  function select(tabs: TabRecord[], activeTabId: string | null): void {
+    act(() => useAppStore.setState({ tabs, activeTabId }));
+  }
+
+  function box(): HTMLElement | null {
+    return screen.queryByTestId("commit-box");
+  }
+
+  function messageBox(): HTMLTextAreaElement {
+    return screen.getByLabelText("Commit message") as HTMLTextAreaElement;
+  }
+
+  it("hides the box only while a known non-web cwd disagrees, then shows the tab's own draft", () => {
+    render(<SourceControlPanel projectPath={PROJECT} />);
+    fireEvent.change(messageBox(), { target: { value: "project draft" } });
+
+    select([tab("t1", OTHER)], "t1");
+    expectBlocksWithoutBox();
+
+    // Agreement restores the box, but the project fallback draft is not shown:
+    // the tab owns its own bucket for the same destination.
+    select([tab("t1", PROJECT)], "t1");
+    expect(box()).toBeInTheDocument();
+    expect(messageBox()).toHaveValue("");
+
+    // Genuinely empty selection is the only way back to the fallback.
+    select([], null);
+    expect(messageBox()).toHaveValue("project draft");
+  });
+
+  it("omits the box while a selected id has not resolved", () => {
+    select([], "ghost");
+    render(<SourceControlPanel projectPath={PROJECT} />);
+    expectBlocksWithoutBox();
+
+    select([tab("ghost", PROJECT)], "ghost");
+    expect(box()).toBeInTheDocument();
+  });
+
+  it("gives web and empty-cwd tabs their own drafts instead of the fallback", () => {
+    render(<SourceControlPanel projectPath={PROJECT} />);
+    fireEvent.change(messageBox(), { target: { value: "project draft" } });
+
+    select([tab("e1", "")], "e1");
+    expect(messageBox()).toHaveValue("");
+    fireEvent.change(messageBox(), { target: { value: "empty cwd draft" } });
+
+    // A web tab's cwd is not a working tree, so it never mismatches the rail.
+    select([tab("e1", ""), tab("w1", OTHER, "web")], "w1");
+    expect(messageBox()).toHaveValue("");
+    fireEvent.change(messageBox(), { target: { value: "web draft" } });
+
+    select([], null);
+    expect(messageBox()).toHaveValue("project draft");
+
+    select([tab("e1", "")], "e1");
+    expect(messageBox()).toHaveValue("empty cwd draft");
+    select([tab("w1", OTHER, "web")], "w1");
+    expect(messageBox()).toHaveValue("web draft");
+  });
+
+  it("keeps one web tab's drafts separate across rail destinations", () => {
+    seed(snapshot());
+    useAppStore.setState((state) => ({
+      git: { ...state.git, [OTHER]: { ...snapshot(), projectPath: OTHER } },
+      tabs: [tab("w1", OTHER, "web")],
+      activeTabId: "w1",
+    }));
+    const view = render(<SourceControlPanel projectPath={PROJECT} />);
+
+    fireEvent.change(messageBox(), { target: { value: "app side" } });
+    view.rerender(<SourceControlPanel projectPath={OTHER} />);
+    expect(messageBox()).toHaveValue("");
+    fireEvent.change(messageBox(), { target: { value: "other side" } });
+
+    view.rerender(<SourceControlPanel projectPath={PROJECT} />);
+    expect(messageBox()).toHaveValue("app side");
+    view.rerender(<SourceControlPanel projectPath={OTHER} />);
+    expect(messageBox()).toHaveValue("other side");
+  });
+
+  it("remounts transient identity state on an owner switch but keeps each message", () => {
+    seed(snapshot({ repo: repo({ identity: null }) }));
+    select([tab("a", PROJECT), tab("b", PROJECT)], "a");
+    render(<SourceControlPanel projectPath={PROJECT} />);
+
+    // The box is keyed by owner, so this dialog belongs to tab a only.
+    fireEvent.click(screen.getByRole("button", { name: "Commit options" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Set identity" }));
+    expect(screen.getByTestId("identity-form")).toBeInTheDocument();
+    fireEvent.change(messageBox(), { target: { value: "A message" } });
+    // Amend is transient too; it is not part of the stored draft.
+    fireEvent.click(screen.getByRole("button", { name: "Commit options" }));
+    fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Amend last commit" }));
+    expect(screen.getByRole("button", { name: "Amend commit" })).toBeInTheDocument();
+
+    select([tab("a", PROJECT), tab("b", PROJECT)], "b");
+    expect(screen.queryByTestId("identity-form")).not.toBeInTheDocument();
+    expect(messageBox()).toHaveValue("");
+    fireEvent.change(messageBox(), { target: { value: "B message" } });
+
+    select([tab("a", PROJECT), tab("b", PROJECT)], "a");
+    expect(messageBox()).toHaveValue("A message");
+    // Transient state is not restored with the draft.
+    expect(screen.queryByTestId("identity-form")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Amend commit" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Commit" })).toBeInTheDocument();
+  });
+
+  it("clears only the acting tab's submitted message after switching owners", async () => {
+    const handles = seed(
+      snapshot({
+        staged: [
+          { path: "a.ts", origPath: null, status: "modified", staged: true, unstaged: false },
+        ],
+      }),
+    );
+    select([tab("a", PROJECT), tab("b", PROJECT)], "a");
+    let finishCommit!: (value: { ok: true }) => void;
+    let sent: GitAction | null = null;
+    handles.bridge.git.action = async (_projectPath, action) => {
+      sent = action;
+      if (action.kind !== "commit") return { ok: true };
+      return new Promise((resolve) => {
+        finishCommit = resolve;
+      });
+    };
+    render(<SourceControlPanel projectPath={PROJECT} />);
+
+    fireEvent.change(messageBox(), { target: { value: "A message" } });
+    fireEvent.click(screen.getByRole("button", { name: "Commit" }));
+    await waitFor(() => expect(sent).toMatchObject({ kind: "commit", message: "A message" }));
+
+    select([tab("a", PROJECT), tab("b", PROJECT)], "b");
+    fireEvent.change(messageBox(), { target: { value: "B message" } });
+
+    await act(async () => {
+      finishCommit({ ok: true });
+    });
+
+    await waitFor(() => expect(useAppStore.getState().commitDrafts["a"]?.[PROJECT]?.text).toBe(""));
+    // The other owner's draft was never the commit's to clear.
+    expect(useAppStore.getState().commitDrafts["b"]?.[PROJECT]?.text).toBe("B message");
+    expect(useAppStore.getState().commitDraftFallback[PROJECT]).toBeUndefined();
+  });
 });
 
 describe("the three blocks", () => {

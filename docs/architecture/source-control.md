@@ -556,6 +556,56 @@ message) is explained at the moment the button is pressed, as a notification; th
 button stays pressable and carries the reason in its `title` and `aria-disabled`,
 so no row is spent on a standing warning.
 
+### Commit drafts are owned by a tab (2026-12-05)
+
+`src/renderer/src/state/commit-draft.ts` resolves the owner, and the store keeps
+the records. The owner is the active tab id when the tab is eligible, or a
+separate project fallback for a genuinely empty selection; the **destination** is
+the rail's folder string verbatim. `commitDrafts[tabId][destination]` holds one
+`ComposerDraftState` (message plus selection) per tab and destination, and
+`commitDraftFallback[destination]` holds the no-selection bucket. Nothing is
+normalised or encoded, so two spellings that `sameFolder` treats as equal still
+own separate drafts.
+
+The rail stays project-first. Only the commit box follows the tab, and only when
+the tab and the rail agree: `SourceControlPanel` omits the box while a selected id
+has not resolved or a known non-web cwd differs from `railScopeFolder` under
+`sameFolder`. A web tab or a tab with no meaningful cwd uses its own bucket for
+each destination. The rest of the panel — branch row, sync verbs, Stashes, Changes
+and History — is unchanged and still describes the project.
+
+- **Remounts reset only transient state.** `CommitBox` is keyed by owner and the
+  composer boundary by destination, so dialogs, identity consent, amend and local
+  `busy` reset when the owner or destination changes. The message and textarea
+  selection live in the store and are restored without `focus()`. Collapsing the
+  rail, switching menus, a pane move or a grid re-layout therefore loses nothing
+  unsent; re-enter amend explicitly and it prefills the last message again only
+  while the box is mounted, amend is still selected and the draft is unchanged.
+- **Every async write carries its origin.** Stage-then-commit captures owner,
+  destination, message, revision, amend and (for a tab) `captureDraftLifetime`
+  before the first await, and commits at that destination. Success clears the
+  submitted message only through a revision/lifetime CAS while it is still
+  unchanged; failure, newer typing or another owner keeps its draft. The HEAD
+  prefill and AI generation apply under the same mount/revision fences, so a late
+  reply from a box that unmounted (or was superseded) does nothing. Git
+  mutations stay serialized by the existing repo-root queue in
+  `src/git/service.ts`; there is no second queue and no action token.
+- **Close versus restart.** Closing a tab drops every destination for that tab
+  through `dropClosedTabComposerState`/`TAB_SCOPED_RECORDS`; a failed close keeps
+  them and the project fallback is never touched. Commit drafts are renderer
+  memory only — never written to `prefs`, IPC or disk — so a renderer reload or
+  app restart starts with every box empty. Ordinary prompt text is the durable
+  draft and is persisted separately (see `docs/architecture/app-shell.md`).
+
+The message already obeys `MAX_COMMIT_MESSAGE` before submission
+(`commitReadiness`), so the refusal is explained instead of git truncating the
+text. Tests: `tests/renderer/commit-draft.test.ts` (owners, selection, close,
+no persistence), `source-control-panel.test.tsx` (mismatch, unresolved
+selection, web/empty-cwd buckets, owner-switch remount, submitted-message CAS),
+`project-rail.test.tsx` (collapse and menu remounts), `rail-commit.test.tsx` and
+`commit-ai-store.test.ts`/`rail-commit-ai.test.tsx` (commit and generation
+races), and the real-window `tests/e2e/composer-drafts.spec.ts`.
+
 Checkpoints is deliberately folder-wide rather than per-session: the store is per
 folder, and hiding older folder state behind a session filter would make a
 restore from a new session look impossible. The existing _This session_ /

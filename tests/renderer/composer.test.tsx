@@ -10,6 +10,12 @@ import {
   type PromptHistoryBrowse,
 } from "../../src/renderer/src/session/prompt-history";
 import type { CompletionProvider } from "../../src/renderer/src/completion/types";
+import type { CompletionResult } from "../../src/renderer/src/completion/types";
+import type { CompletionSuggestions } from "../../src/renderer/src/completion/types";
+import {
+  createComposerDraft,
+  withDraftSelection,
+} from "../../src/renderer/src/session/composer-draft";
 import { useAppStore } from "../../src/renderer/src/state/app-store";
 import {
   WORKSPACE_PATH_DRAG_MIME,
@@ -27,8 +33,27 @@ import { TAB_DRAG_MIME, TAB_DRAG_VERSION } from "../../src/shared/tab-drag";
 beforeEach(() => {
   // The revisioned composer draft is tab state on purpose (plan step 18), so it
   // outlives a component. Clear the slice between cases so an image pasted in
-  // one test cannot appear in the next one's composer.
-  useAppStore.setState({ composerDrafts: {} });
+  // one test cannot appear in the next one's composer. The tab itself exists so
+  // a deferred write can be fenced by the real tab lifetime helpers.
+  useAppStore.setState((state) => ({
+    composerDrafts: {},
+    composerCaretRequests: {},
+    prefs: { ...state.prefs, drafts: {} },
+    tabs: [
+      {
+        id: "tab-1",
+        kind: "session",
+        cwd: "C:/work/app",
+        title: "Session",
+        sessionFile: null,
+        status: "idle",
+        createdAt: 1,
+        lastActiveAt: 1,
+        model: null,
+      },
+    ],
+    activeTabId: "tab-1",
+  }));
 });
 
 function renderComposer(overrides: Partial<Parameters<typeof Composer>[0]> = {}) {
@@ -1389,6 +1414,497 @@ describe("sleeping session (2026-10-24 plan)", () => {
     fireEvent.keyDown(screen.getByLabelText("Prompt"), { key: "Tab" });
 
     expect(onInvokeShortcut).toHaveBeenCalledWith("tab");
+  });
+});
+
+/**
+ * One composer per tab id (2026-12-05 per-tab composer plan, step 2).
+ *
+ * `SessionView` keys the composer by tab, so a tab switch is a real remount:
+ * menus, the picked source, a pending caret and the local send lock belong to
+ * one tab only. These cases pin the mount/ownership rules that make that safe
+ * against late replies and restored drafts.
+ */
+describe("per-tab composer mount (plan step 2)", () => {
+  function deferred<T>() {
+    let resolve!: (value: T) => void;
+    const promise = new Promise<T>((done) => {
+      resolve = done;
+    });
+    return { promise, resolve };
+  }
+
+  function slashProvider(): CompletionProvider {
+    return {
+      id: "fake",
+      async getSuggestions(lines, cursorLine, cursorCol) {
+        const line = lines[cursorLine] ?? "";
+        if (cursorLine !== 0 || !line.slice(0, cursorCol).startsWith("/")) return null;
+        return {
+          items: [{ value: "/deploy ", label: "/deploy", source: "extension" }],
+          prefix: line.slice(0, cursorCol),
+        };
+      },
+      applyCompletion: (lines) => ({ lines: [...lines], cursorLine: 0, cursorCol: 8 }),
+    };
+  }
+
+  /** A store-backed composer whose draft changes mint real draft revisions. */
+  function StoreComposer({
+    apply,
+    focused = true,
+    onSend,
+  }: {
+    apply?: () => Promise<CompletionResult | null>;
+    focused?: boolean;
+    onSend: () => Promise<"sent" | "refused">;
+  }) {
+    const draft = useAppStore((state) => state.prefs.drafts["tab-1"] ?? "");
+    const setDraft = useAppStore((state) => state.setDraft);
+    return (
+      <Composer
+        tabId="tab-1"
+        running={false}
+        focused={focused}
+        draft={draft}
+        queue={{ steering: [], followUp: [] }}
+        onDraftChange={(text) => setDraft("tab-1", text)}
+        onSend={async () => onSend()}
+        onStop={() => undefined}
+        onClearQueue={() => undefined}
+        onRestoreQueue={() => undefined}
+        onHistoryStep={() => ({ kind: "none" })}
+        completion={{
+          provider: slashProvider(),
+          ...(apply ? { apply } : {}),
+        }}
+      />
+    );
+  }
+
+  it("does not focus a fresh composer from the previous tab's transcript token", () => {
+    const { props, rerender } = renderComposer({ focusToken: 3 });
+    const box = screen.getByLabelText("Prompt");
+    expect(box).not.toHaveFocus();
+
+    // A later increment is the view's explicit "talk to this session" gesture.
+    rerender(<Composer {...props} focusToken={4} />);
+    expect(box).toHaveFocus();
+  });
+
+  it("restores the tab's own saved selection on mount without focusing", () => {
+    const text = "alpha\nbravo\ncharlie";
+    useAppStore.setState((state) => ({
+      prefs: { ...state.prefs, drafts: { "tab-1": text } },
+      composerDrafts: {
+        "tab-1": withDraftSelection(createComposerDraft(text), { start: 6, end: 11 }),
+      },
+    }));
+
+    renderComposer({ draft: text });
+
+    const box = screen.getByLabelText("Prompt") as HTMLTextAreaElement;
+    expect(box.selectionStart).toBe(6);
+    expect(box.selectionEnd).toBe(11);
+    expect(box).not.toHaveFocus();
+    // The mount-time DOM sync must not replace the restored range.
+    expect(useAppStore.getState().composerDrafts["tab-1"]?.selection).toEqual({
+      start: 6,
+      end: 11,
+    });
+  });
+
+  it("acknowledges a placed caret request and does not replay it on remount", async () => {
+    const request = { token: 2, text: "refined text", caret: 3 };
+    useAppStore.setState((state) => ({
+      prefs: { ...state.prefs, drafts: { "tab-1": "refined text" } },
+      composerCaretRequests: { "tab-1": request },
+    }));
+    const first = renderComposer({ draft: "refined text", caretRequest: request });
+    const box = screen.getByLabelText("Prompt") as HTMLTextAreaElement;
+    await waitFor(() => expect(box).toHaveFocus());
+    expect(box.selectionStart).toBe(3);
+
+    const stored = useAppStore.getState().composerCaretRequests["tab-1"];
+    expect(stored).toEqual({ ...request, applied: true });
+
+    // Leaving the tab and coming back mounts a new composer with the same
+    // (already placed) request: nothing may be replayed and nothing may focus.
+    first.unmount();
+    renderComposer({ draft: "refined text", caretRequest: stored ?? null });
+    const again = screen.getByLabelText("Prompt") as HTMLTextAreaElement;
+    expect(again).not.toHaveFocus();
+    expect(again.selectionStart).toBe(3);
+  });
+
+  it("drops a remote completion fill when its composer unmounted", async () => {
+    const user = userEvent.setup();
+    const pending = deferred<CompletionResult | null>();
+    const onSend = vi.fn(async () => "sent" as const);
+    const view = render(<StoreComposer apply={() => pending.promise} onSend={onSend} />);
+
+    await user.click(screen.getByLabelText("Prompt"));
+    await user.keyboard("/");
+    await screen.findByTestId("completion-overlay");
+    await user.keyboard("{Enter}");
+    view.unmount();
+
+    await act(async () => {
+      pending.resolve({ lines: ["/remote-applied "], cursorLine: 0, cursorCol: 16 });
+    });
+
+    expect(useAppStore.getState().prefs.drafts["tab-1"]).toBe("/");
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
+  it("drops a remote completion fill when focus moved to another pane", async () => {
+    const user = userEvent.setup();
+    const pending = deferred<CompletionResult | null>();
+    const onSend = vi.fn(async () => "sent" as const);
+    const view = render(<StoreComposer apply={() => pending.promise} onSend={onSend} />);
+
+    await user.click(screen.getByLabelText("Prompt"));
+    await user.keyboard("/");
+    await screen.findByTestId("completion-overlay");
+    await user.keyboard("{Enter}");
+
+    view.rerender(<StoreComposer apply={() => pending.promise} focused={false} onSend={onSend} />);
+    await act(async () => {
+      pending.resolve({ lines: ["/remote-applied "], cursorLine: 0, cursorCol: 16 });
+    });
+
+    expect(useAppStore.getState().prefs.drafts["tab-1"]).toBe("/");
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
+  it("drops a remote completion fill when the draft changed while it was in flight", async () => {
+    const user = userEvent.setup();
+    const pending = deferred<CompletionResult | null>();
+    const onSend = vi.fn(async () => "sent" as const);
+    render(<StoreComposer apply={() => pending.promise} onSend={onSend} />);
+
+    await user.click(screen.getByLabelText("Prompt"));
+    await user.keyboard("/");
+    await screen.findByTestId("completion-overlay");
+    await user.keyboard("{Enter}");
+
+    act(() => useAppStore.getState().setDraft("tab-1", "/changed while waiting"));
+    await act(async () => {
+      pending.resolve({ lines: ["/remote-applied "], cursorLine: 0, cursorCol: 16 });
+    });
+
+    expect(useAppStore.getState().prefs.drafts["tab-1"]).toBe("/changed while waiting");
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
+  it("keeps an image added while a successful send was in flight", async () => {
+    const pending = deferred<"sent" | "refused">();
+    const onSend = vi.fn(async () => pending.promise);
+
+    function ImageHarness() {
+      const draft = useAppStore((state) => state.prefs.drafts["tab-1"] ?? "");
+      const setDraft = useAppStore((state) => state.setDraft);
+      return (
+        <Composer
+          tabId="tab-1"
+          running={false}
+          draft={draft}
+          queue={{ steering: [], followUp: [] }}
+          onDraftChange={(text) => setDraft("tab-1", text)}
+          onSend={async () => onSend()}
+          onStop={() => undefined}
+          onClearQueue={() => undefined}
+          onRestoreQueue={() => undefined}
+          onHistoryStep={() => ({ kind: "none" })}
+        />
+      );
+    }
+
+    render(<ImageHarness />);
+    const box = screen.getByLabelText("Prompt");
+    fireEvent.paste(box, {
+      clipboardData: { files: [new File([new Uint8Array([1])], "submitted.png")] },
+    });
+    await screen.findByText("submitted.png");
+
+    fireEvent.click(screen.getByRole("button", { name: /send/i }));
+    expect(onSend).toHaveBeenCalledTimes(1);
+
+    // The send is still awaiting the host; a new image belongs to the newer
+    // draft and must not be consumed by that send's success.
+    fireEvent.paste(box, {
+      clipboardData: { files: [new File([new Uint8Array([2])], "kept.png")] },
+    });
+    await screen.findByText("kept.png");
+
+    await act(async () => pending.resolve("sent"));
+
+    await waitFor(() => expect(screen.queryByText("submitted.png")).toBeNull());
+    expect(screen.getByText("kept.png")).toBeInTheDocument();
+  });
+
+  it("keeps every image when the send is refused", async () => {
+    const pending = deferred<"sent" | "refused">();
+    const onSend = vi.fn(async () => pending.promise);
+
+    function ImageHarness() {
+      const draft = useAppStore((state) => state.prefs.drafts["tab-1"] ?? "");
+      const setDraft = useAppStore((state) => state.setDraft);
+      return (
+        <Composer
+          tabId="tab-1"
+          running={false}
+          draft={draft}
+          queue={{ steering: [], followUp: [] }}
+          onDraftChange={(text) => setDraft("tab-1", text)}
+          onSend={async () => onSend()}
+          onStop={() => undefined}
+          onClearQueue={() => undefined}
+          onRestoreQueue={() => undefined}
+          onHistoryStep={() => ({ kind: "none" })}
+        />
+      );
+    }
+
+    render(<ImageHarness />);
+    fireEvent.paste(screen.getByLabelText("Prompt"), {
+      clipboardData: { files: [new File([new Uint8Array([3])], "refused.png")] },
+    });
+    await screen.findByText("refused.png");
+
+    fireEvent.click(screen.getByRole("button", { name: /send/i }));
+    await act(async () => pending.resolve("refused"));
+
+    expect(await screen.findByText("refused.png")).toBeInTheDocument();
+    expect(useAppStore.getState().composerDrafts["tab-1"]?.attachments).toHaveLength(1);
+  });
+
+  /** A controlled composer whose provider replies on demand. */
+  function DeferredSuggestionHarness({
+    requests,
+    apply,
+    focused = true,
+    onSend,
+  }: {
+    requests: Array<{
+      text: string;
+      signal: AbortSignal;
+      resolve: (value: CompletionSuggestions | null) => void;
+    }>;
+    apply?: () => Promise<CompletionResult | null>;
+    focused?: boolean;
+    onSend: (text: string) => Promise<"sent">;
+  }) {
+    const [draft, setDraft] = useState("");
+    const provider: CompletionProvider = {
+      id: "deferred",
+      getSuggestions(lines, cursorLine, cursorCol, options) {
+        const line = lines[cursorLine] ?? "";
+        if (cursorLine !== 0 || !line.slice(0, cursorCol).startsWith("/"))
+          return Promise.resolve(null);
+        return new Promise((resolve) => {
+          requests.push({ text: lines.join("\n"), signal: options.signal, resolve });
+        });
+      },
+      applyCompletion: (lines, cursorLine, cursorCol, item, prefix) => {
+        const next = [...lines];
+        const line = next[cursorLine] ?? "";
+        const start = Math.max(0, cursorCol - prefix.length);
+        next[cursorLine] = `${line.slice(0, start)}${item.value}${line.slice(cursorCol)}`;
+        return { lines: next, cursorLine, cursorCol: start + item.value.length };
+      },
+    };
+    return (
+      <Composer
+        tabId="tab-1"
+        running={false}
+        focused={focused}
+        draft={draft}
+        queue={{ steering: [], followUp: [] }}
+        onDraftChange={setDraft}
+        onSend={async (text) => onSend(text)}
+        onStop={() => undefined}
+        onClearQueue={() => undefined}
+        onRestoreQueue={() => undefined}
+        onHistoryStep={() => ({ kind: "none" })}
+        completion={{ provider, ...(apply ? { apply } : {}) }}
+      />
+    );
+  }
+
+  it("aborts and drops an old suggestion reply when the draft changes", async () => {
+    const requests: Array<{
+      text: string;
+      signal: AbortSignal;
+      resolve: (value: CompletionSuggestions | null) => void;
+    }> = [];
+    render(<DeferredSuggestionHarness requests={requests} onSend={async () => "sent" as const} />);
+    const user = userEvent.setup();
+    const box = screen.getByLabelText("Prompt");
+    await user.click(box);
+    await user.type(box, "/");
+    await waitFor(() => expect(requests).toHaveLength(1));
+
+    // Typing the next character invalidates the in-flight request immediately,
+    // not only when the replacement debounce fires.
+    await user.type(box, "d");
+    expect(requests[0]!.signal.aborted).toBe(true);
+
+    await act(async () => {
+      requests[0]!.resolve({ prefix: "/", items: [{ value: "/stale", label: "/stale" }] });
+    });
+    expect(screen.queryByTestId("completion-overlay")).toBeNull();
+  });
+
+  it("hides a list built for an older draft as soon as the draft changes", async () => {
+    const requests: Array<{
+      text: string;
+      signal: AbortSignal;
+      resolve: (value: CompletionSuggestions | null) => void;
+    }> = [];
+    render(<DeferredSuggestionHarness requests={requests} onSend={async () => "sent" as const} />);
+    const user = userEvent.setup();
+    const box = screen.getByLabelText("Prompt");
+    await user.click(box);
+    await user.type(box, "/");
+    await waitFor(() => expect(requests).toHaveLength(1));
+    await act(async () => {
+      requests[0]!.resolve({ prefix: "/", items: [{ value: "/deploy", label: "/deploy" }] });
+    });
+    expect(await screen.findByTestId("completion-overlay")).toBeInTheDocument();
+
+    // The list belongs to "/"; the very next draft change hides it without
+    // waiting for the new debounce (and for the reply that would rebuild it).
+    fireEvent.change(box, { target: { value: "/d" } });
+    expect(screen.queryByTestId("completion-overlay")).toBeNull();
+  });
+
+  it("drops a remote fill when focus leaves and returns before the reply", async () => {
+    const user = userEvent.setup();
+    const pending = deferred<CompletionResult | null>();
+    const requests: Array<{
+      text: string;
+      signal: AbortSignal;
+      resolve: (value: CompletionSuggestions | null) => void;
+    }> = [];
+    const onSend = vi.fn(async () => "sent" as const);
+    render(
+      <DeferredSuggestionHarness
+        requests={requests}
+        apply={() => pending.promise}
+        onSend={onSend}
+      />,
+    );
+    const box = screen.getByLabelText("Prompt");
+    await user.click(box);
+    await user.type(box, "/");
+    await waitFor(() => expect(requests).toHaveLength(1));
+    await act(async () => {
+      requests[0]!.resolve({ prefix: "/", items: [{ value: "/deploy ", label: "/deploy" }] });
+    });
+    await screen.findByTestId("completion-overlay");
+    await user.keyboard("{Enter}");
+
+    // Leaving the composer and coming back is not a fresh authorization for a
+    // reply that was requested before the departure.
+    box.blur();
+    act(() => box.focus());
+
+    await act(async () => {
+      pending.resolve({ lines: ["/deploy "], cursorLine: 0, cursorCol: 8 });
+    });
+
+    expect(box).toHaveValue("/");
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
+  it("keeps focus and applies a completion picked with the pointer", async () => {
+    const requests: Array<{
+      text: string;
+      signal: AbortSignal;
+      resolve: (value: CompletionSuggestions | null) => void;
+    }> = [];
+    render(<DeferredSuggestionHarness requests={requests} onSend={async () => "sent" as const} />);
+    const user = userEvent.setup();
+    const box = screen.getByLabelText("Prompt");
+    await user.click(box);
+    await user.type(box, "/");
+    await waitFor(() => expect(requests).toHaveLength(1));
+    await act(async () => {
+      requests[0]!.resolve({ prefix: "/", items: [{ value: "/deploy ", label: "/deploy" }] });
+    });
+    const option = await screen.findByRole("option", { name: /deploy/i });
+
+    // `onMouseDown` + preventDefault keeps the textarea's focus and caret.
+    fireEvent.mouseDown(option);
+
+    await waitFor(() => expect(box).toHaveValue("/deploy "));
+    expect(box).toHaveFocus();
+  });
+
+  it("hides a resolved menu across a focus loss even when focus returns", async () => {
+    const requests: Array<{
+      text: string;
+      signal: AbortSignal;
+      resolve: (value: CompletionSuggestions | null) => void;
+    }> = [];
+    const onSend = vi.fn(async (_text: string) => "sent" as const);
+    const view = render(<DeferredSuggestionHarness requests={requests} onSend={onSend} />);
+    const user = userEvent.setup();
+    const box = screen.getByLabelText("Prompt") as HTMLTextAreaElement;
+    await user.click(box);
+    await user.type(box, "/");
+    await waitFor(() => expect(requests).toHaveLength(1));
+    await act(async () => {
+      requests[0]!.resolve({ prefix: "/", items: [{ value: "/deploy ", label: "/deploy" }] });
+    });
+    expect(await screen.findByTestId("completion-overlay")).toBeInTheDocument();
+
+    // No DOM blur: only the pane focus changes (a grid/menu activation).
+    view.rerender(
+      <DeferredSuggestionHarness requests={requests} focused={false} onSend={onSend} />,
+    );
+    expect(screen.queryByTestId("completion-overlay")).toBeNull();
+    view.rerender(<DeferredSuggestionHarness requests={requests} focused onSend={onSend} />);
+    expect(screen.queryByTestId("completion-overlay")).toBeNull();
+    expect(box).toHaveFocus();
+
+    // Enter sends the raw draft; the old item is not accepted.
+    await user.keyboard("{Enter}");
+    expect(onSend).toHaveBeenCalledTimes(1);
+    expect(onSend.mock.calls[0]?.[0]).toBe("/");
+    expect(box).toHaveValue("/");
+  });
+
+  it("keeps a resolved menu hidden after the draft returns to the same text", async () => {
+    const requests: Array<{
+      text: string;
+      signal: AbortSignal;
+      resolve: (value: CompletionSuggestions | null) => void;
+    }> = [];
+    const onSend = vi.fn(async (_text: string) => "sent" as const);
+    render(<DeferredSuggestionHarness requests={requests} onSend={onSend} />);
+    const user = userEvent.setup();
+    const box = screen.getByLabelText("Prompt") as HTMLTextAreaElement;
+    await user.click(box);
+    await user.type(box, "/");
+    await waitFor(() => expect(requests).toHaveLength(1));
+    await act(async () => {
+      requests[0]!.resolve({ prefix: "/", items: [{ value: "/deploy ", label: "/deploy" }] });
+    });
+    expect(await screen.findByTestId("completion-overlay")).toBeInTheDocument();
+
+    // A→B→A: the text matches again, but the list belongs to the old buffer.
+    fireEvent.change(box, { target: { value: "/x" } });
+    expect(screen.queryByTestId("completion-overlay")).toBeNull();
+    fireEvent.change(box, { target: { value: "/" } });
+    expect(screen.queryByTestId("completion-overlay")).toBeNull();
+
+    // Enter sends "/" instead of accepting the remembered "/deploy" item.
+    await user.keyboard("{Enter}");
+    expect(onSend).toHaveBeenCalledTimes(1);
+    expect(onSend.mock.calls[0]?.[0]).toBe("/");
+    expect(box).toHaveValue("/");
   });
 });
 

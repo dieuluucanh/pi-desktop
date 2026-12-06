@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Paperclip, Send, Sparkles, Square, X } from "lucide-react";
 import { AttachmentTray } from "../attachments/AttachmentTray";
 import type { AttachmentDraftState } from "../attachments/controller";
@@ -77,6 +77,12 @@ export interface ComposerProps {
   sleeping?: boolean;
   /** Ensures the session is ready (activation on focus/pointer-down/typing). */
   onWake?: () => void;
+  /**
+   * True while this pane/tab owns the app-wide focus. A deferred completion
+   * result is dropped when focus moved to another pane between the request and
+   * its reply; solo callers default to true.
+   */
+  focused?: boolean;
   /** Incremented by the view to put the caret in the composer (transcript click). */
   focusToken?: number;
   /**
@@ -376,6 +382,7 @@ export function Composer({
   tabId,
   running,
   enabled = true,
+  focused = true,
   sleeping = false,
   onWake,
   focusToken = 0,
@@ -436,11 +443,32 @@ export function Composer({
   const attachments = draftRecord?.attachments ?? NO_ATTACHMENTS;
   const addDraftImages = useAppStore((state) => state.addDraftImages);
   const removeDraftImage = useAppStore((state) => state.removeDraftImage);
-  const clearDraftImages = useAppStore((state) => state.clearDraftImages);
+  const removeDraftImages = useAppStore((state) => state.removeDraftImages);
+  const captureDraftLifetime = useAppStore((state) => state.captureDraftLifetime);
+  const acknowledgeComposerCaretRequest = useAppStore(
+    (state) => state.acknowledgeComposerCaretRequest,
+  );
   const setDraftSelection = useAppStore((state) => state.setDraftSelection);
   const [dragging, setDragging] = useState(false);
   const [busy, setBusy] = useState(false);
   const [suggestions, setSuggestions] = useState<CompletionSuggestions | null>(null);
+  // The draft text the visible list was computed from. A later draft change
+  // makes the list stale immediately, without waiting for the next debounce.
+  const [suggestionsOrigin, setSuggestionsOrigin] = useState<string | null>(null);
+  // The draft/focus identity the list was built under. Each transition gets a
+  // fresh object identity, so a list cannot come back when the text goes A→B→A
+  // or focus goes true→false→true: the round trip is a new identity even though
+  // the value matches again.
+  const draftIdentity = useMemo(() => ({ value: draft }), [draft]);
+  const focusIdentity = useMemo(() => ({ value: focused }), [focused]);
+  const [suggestionsDraftIdentity, setSuggestionsDraftIdentity] = useState<{
+    value: string;
+  } | null>(null);
+  const [suggestionsFocusIdentity, setSuggestionsFocusIdentity] = useState<{
+    value: boolean;
+  } | null>(null);
+  const draftIdentityRef = useRef(draftIdentity);
+  const focusIdentityRef = useRef(focusIdentity);
   const [activeIndex, setActiveIndex] = useState(0);
   // The source of the item the user picked, when a name was ambiguous. It is
   // cleared as soon as they type, so it only ever describes the current token.
@@ -452,13 +480,39 @@ export function Composer({
   const [caret, setCaret] = useState<CaretPosition>({ line: 1, column: 1 });
   const completionAbortRef = useRef<AbortController | null>(null);
   const completionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // The buffer a suggestion request (or the list it produced) was built from. A
+  // reply for an older buffer is dropped instead of replacing a newer list.
+  const completionRequestOriginRef = useRef<string | null>(null);
+  // Bumped whenever keyboard focus leaves this composer. A deferred reply
+  // captured under an older epoch is stale even when focus came back before it
+  // resolved, so leaving and returning is not a fresh authorization.
+  const focusEpochRef = useRef(0);
+  const lastDraftRef = useRef(draft);
   // A mention insertion updates the controlled draft and then needs to put the
   // DOM caret after the new text. The ref survives the React commit; the effect
   // below applies it once the textarea carries the new value.
   const pendingCaretRef = useRef<{ text: string; caret: number } | null>(null);
   const handledMentionRef = useRef<number | null>(null);
+  // A tab switch remounts this composer (`key={tabId}` in SessionView), so a
+  // deferred reply can outlive the mount that asked for it. The mount and pane
+  // focus flags make that reply a no-op: it never edits, submits or focuses.
+  const mountedRef = useRef(false);
+  const focusedRef = useRef(focused);
+  useEffect(() => {
+    focusedRef.current = focused;
+  }, [focused]);
 
   const queued = [...queue.steering, ...queue.followUp];
+  // A list is only actionable while it still belongs to the current buffer and
+  // focus period. The identity comparison keeps it hidden after a round trip
+  // (A→B→A, or focus true→false→true), not just while the values differ.
+  const liveSuggestions =
+    suggestions !== null &&
+    suggestionsOrigin === draft &&
+    suggestionsDraftIdentity === draftIdentity &&
+    suggestionsFocusIdentity === focusIdentity
+      ? suggestions
+      : null;
   const bashMode = isShellCommand(draft);
   const shellExcluded = isExcludedShellCommand(draft);
   const registerPaste = useAppStore((state) => state.registerPaste);
@@ -495,8 +549,44 @@ export function Composer({
 
   const closeCompletion = useCallback(() => {
     setSuggestions(null);
+    setSuggestionsOrigin(null);
+    setSuggestionsDraftIdentity(null);
+    setSuggestionsFocusIdentity(null);
     setActiveIndex(0);
   }, []);
+
+  /** Stops the pending debounce and any in-flight suggestion request. */
+  const cancelCompletionWork = useCallback(() => {
+    if (completionTimerRef.current) {
+      clearTimeout(completionTimerRef.current);
+      completionTimerRef.current = null;
+    }
+    completionAbortRef.current?.abort();
+    completionAbortRef.current = null;
+    completionRequestOriginRef.current = null;
+  }, []);
+
+  /** Abandons the menu *and* the work that could reopen it (blur, pane loss). */
+  const dismissCompletion = useCallback(() => {
+    cancelCompletionWork();
+    closeCompletion();
+  }, [cancelCompletionWork, closeCompletion]);
+
+  // Losing the pane is leaving the composer for this buffer: abandon its
+  // requests. The epoch bump keeps a reply from before the loss stale even when
+  // the pane regains focus before that reply resolves. The rendered list is
+  // invalidated by its identity (see `liveSuggestions`), so a later focus
+  // return never revives it.
+  useEffect(() => {
+    focusIdentityRef.current = focusIdentity;
+    draftIdentityRef.current = draftIdentity;
+  }, [draftIdentity, focusIdentity]);
+
+  useEffect(() => {
+    if (focused) return;
+    focusEpochRef.current += 1;
+    cancelCompletionWork();
+  }, [cancelCompletionWork, focused]);
 
   /**
    * Mirrors the DOM caret into the completion engine (`caretRef`) and into the
@@ -528,6 +618,11 @@ export function Composer({
         completionAbortRef.current?.abort();
         const controller = new AbortController();
         completionAbortRef.current = controller;
+        const originText = textareaRef.current?.value ?? draft;
+        completionRequestOriginRef.current = originText;
+        const requestDraftIdentity = draftIdentityRef.current;
+        const requestFocusIdentity = focusIdentityRef.current;
+        const epoch = focusEpochRef.current;
         const { lines, position } = currentBuffer();
         void completion.provider
           .getSuggestions(lines, position.line, position.col, {
@@ -536,38 +631,65 @@ export function Composer({
           })
           .then((result) => {
             if (controller.signal.aborted) return;
+            // A reply belongs to one buffer, one mount and one focus period. A
+            // newer edit, a remount or a leave-and-return makes it stale.
+            if (completionRequestOriginRef.current !== originText) return;
+            if ((textareaRef.current?.value ?? draft) !== originText) return;
+            if (!mountedRef.current || !focusedRef.current) return;
+            if (focusEpochRef.current !== epoch) return;
+            if (draftIdentityRef.current !== requestDraftIdentity) return;
+            if (focusIdentityRef.current !== requestFocusIdentity) return;
             if (!result || result.items.length === 0) {
               closeCompletion();
               return;
             }
             setSuggestions(result);
+            setSuggestionsOrigin(originText);
+            setSuggestionsDraftIdentity(requestDraftIdentity);
+            setSuggestionsFocusIdentity(requestFocusIdentity);
             setActiveIndex(0);
           })
           .catch(() => {
-            if (!controller.signal.aborted) closeCompletion();
+            if (controller.signal.aborted) return;
+            if (completionRequestOriginRef.current !== originText) return;
+            closeCompletion();
           });
       }, COMPLETION_DEBOUNCE_MS);
     },
-    [closeCompletion, completion, currentBuffer],
+    [closeCompletion, completion, currentBuffer, draft],
   );
 
   const applySuggestion = useCallback(
     async (item: CompletionItem): Promise<{ text: string; source?: CompletionSource } | null> => {
-      if (!completion || !suggestions) return null;
+      if (!completion || !liveSuggestions) return null;
+      // Capture the origin the menu belongs to: one buffer, one revision and one
+      // focus period. A reply may only land while all three are unchanged.
+      const originText = textareaRef.current?.value ?? draft;
+      if (suggestionsOrigin !== originText) return null;
+      const originRevision = useAppStore.getState().composerDrafts[tabId]?.revision;
+      const originEpoch = focusEpochRef.current;
       const { lines, position } = currentBuffer();
       let next = completion.provider.applyCompletion(
         lines,
         position.line,
         position.col,
         item,
-        suggestions.prefix,
+        liveSuggestions.prefix,
       );
       if (completion.apply) {
-        const remote = await completion.apply(item, suggestions, {
+        const remote = await completion.apply(item, liveSuggestions, {
           lines,
           line: position.line,
           col: position.col,
         });
+        // The mount can be gone (a tab switch), focus can have moved to another
+        // pane (and come back), or the draft can have moved on while the host
+        // replied. In every case the stale fill must neither apply nor submit
+        // or move the caret.
+        if (!mountedRef.current || !focusedRef.current) return null;
+        if (focusEpochRef.current !== originEpoch) return null;
+        if ((textareaRef.current?.value ?? draft) !== originText) return null;
+        if (useAppStore.getState().composerDrafts[tabId]?.revision !== originRevision) return null;
         if (remote) next = remote;
       }
       const text = joinBuffer(next.lines);
@@ -578,6 +700,8 @@ export function Composer({
       // The caret has to move after React commits the new value, or the DOM
       // selection would be clamped to the old text length.
       queueMicrotask(() => {
+        if (!mountedRef.current || !focusedRef.current) return;
+        if (focusEpochRef.current !== originEpoch) return;
         const node = textareaRef.current;
         if (!node) return;
         node.focus();
@@ -587,17 +711,55 @@ export function Composer({
       });
       return { text, ...(item.source ? { source: item.source } : {}) };
     },
-    [closeCompletion, completion, currentBuffer, onDraftChange, suggestions],
+    [
+      closeCompletion,
+      completion,
+      currentBuffer,
+      draft,
+      liveSuggestions,
+      onDraftChange,
+      suggestionsOrigin,
+      tabId,
+    ],
   );
 
   // A pending debounce or an in-flight request must not outlive the composer.
-  useEffect(
-    () => () => {
-      if (completionTimerRef.current) clearTimeout(completionTimerRef.current);
-      completionAbortRef.current?.abort();
-    },
-    [],
-  );
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      cancelCompletionWork();
+    };
+  }, [cancelCompletionWork]);
+
+  // Any change of the visible buffer invalidates a list built for the previous
+  // one, and an in-flight request must not land after the user typed. The new
+  // debounce scheduled by the change handler is kept; only the old work is
+  // dropped. The list itself is hidden by `liveSuggestions` at render time.
+  useEffect(() => {
+    if (lastDraftRef.current === draft) return;
+    lastDraftRef.current = draft;
+    completionAbortRef.current?.abort();
+    completionAbortRef.current = null;
+    completionRequestOriginRef.current = null;
+  }, [draft]);
+
+  // A remount (a tab switch) restores this tab's own selection before the
+  // effect below can write the fresh DOM's default range back to the store. It
+  // never calls `focus()`: restoring a draft is not a focus gesture.
+  const restoredSelectionRef = useRef(false);
+  useEffect(() => {
+    if (restoredSelectionRef.current) return;
+    restoredSelectionRef.current = true;
+    const node = textareaRef.current;
+    const saved = useAppStore.getState().composerDrafts[tabId]?.selection;
+    if (!node || !saved) return;
+    const start = Math.max(0, Math.min(saved.start, node.value.length));
+    const end = Math.max(0, Math.min(saved.end, node.value.length));
+    node.setSelectionRange(start, end);
+    caretRef.current = start;
+    setCaret(caretPosition(node.value, start));
+  }, [tabId]);
 
   // A draft that changed from outside the textarea (the history walk, a
   // restored draft) moves the caret too, so the readout is re-read once the
@@ -626,10 +788,13 @@ export function Composer({
   // A successful draft apply replaces the text from outside the textarea and
   // hands focus back to the composer (plan step 19). The token makes the
   // request one-shot and the text guard means a newer edit wins: the caret is
-  // only placed when the DOM carries exactly the applied draft.
+  // only placed when the DOM carries exactly the applied draft. A background
+  // pane waits for focus instead of stealing it.
   const caretRequestTokenRef = useRef(0);
   useEffect(() => {
-    if (!caretRequest || caretRequest.token <= caretRequestTokenRef.current) return;
+    if (!focused) return;
+    if (!caretRequest || caretRequest.applied === true) return;
+    if (caretRequest.token <= caretRequestTokenRef.current) return;
     const node = textareaRef.current;
     if (!node || node.disabled || node.value !== caretRequest.text) return;
     caretRequestTokenRef.current = caretRequest.token;
@@ -639,12 +804,19 @@ export function Composer({
     caretRef.current = caret;
     setCaret(caretPosition(node.value, caret));
     setDraftSelection(tabId, { start: caret, end: caret });
-  }, [caretRequest, draft, setDraftSelection, tabId]);
+    // The token is consumed only after the caret was actually placed: a remount
+    // cannot replay it and a newer request keeps its own token.
+    acknowledgeComposerCaretRequest(tabId, caretRequest.token);
+  }, [acknowledgeComposerCaretRequest, caretRequest, draft, focused, setDraftSelection, tabId]);
 
   // Clicking the transcript background is an explicit "talk to this session"
   // gesture; the view increments the token instead of reaching into the DOM.
+  // The token is seeded at mount: a value carried over from the previous tab
+  // (the view is reused across tabs) must not focus a fresh textarea.
+  const lastFocusTokenRef = useRef(focusToken);
   useEffect(() => {
-    if (focusToken <= 0) return;
+    if (focusToken <= lastFocusTokenRef.current) return;
+    lastFocusTokenRef.current = focusToken;
     const node = textareaRef.current;
     if (node && !node.disabled) node.focus();
   }, [focusToken]);
@@ -680,6 +852,10 @@ export function Composer({
       )
         return "refused";
       setBusy(true);
+      // The cleanup below belongs to the owner this send was started for. A tab
+      // closed (or reopened under the same id) while the host was answering
+      // must not have images removed from whatever now owns that id.
+      const originLifetime = captureDraftLifetime(tabId);
       try {
         const disposition = await onSend(text, attachments, {
           ...(source ? { preferredSource: source } : {}),
@@ -689,7 +865,14 @@ export function Composer({
         // rules. A transformation keeps text/attachments until its CAS apply;
         // a refusal preserves them by definition (plan step 20).
         if (composerSendConsumesDraft(disposition)) {
-          clearDraftImages(tabId);
+          // A successful send consumes exactly the images it submitted. An image
+          // added while the send was in flight belongs to the newer draft and
+          // survives.
+          removeDraftImages(
+            tabId,
+            attachments.map((attachment) => attachment.id),
+            originLifetime,
+          );
           setPickedSource(undefined);
           closeCompletion();
         }
@@ -702,11 +885,12 @@ export function Composer({
       attachmentState?.descriptors.length,
       attachments,
       busy,
-      clearDraftImages,
+      captureDraftLifetime,
       closeCompletion,
       enabled,
       managedAttachmentBlocked,
       onSend,
+      removeDraftImages,
       tabId,
     ],
   );
@@ -724,23 +908,27 @@ export function Composer({
       }
       const images = files.filter((file) => isImageFile(file));
       if (images.length === 0) return;
+      // The lifetime is captured before the async conversion: if the tab closes
+      // (or its id is reused) while the image is being read, the late write is
+      // dropped instead of landing in another owner's draft.
+      const lifetime = captureDraftLifetime(tabId);
       const added: ImageAttachment[] = [];
       for (const file of images) {
         const attachment = await fileToAttachment(file);
         if (attachment) added.push(attachment);
       }
-      if (added.length > 0) addDraftImages(tabId, added);
+      if (added.length > 0) addDraftImages(tabId, added, lifetime);
     },
-    [addDraftImages, onAttachmentFiles, tabId],
+    [addDraftImages, captureDraftLifetime, onAttachmentFiles, tabId],
   );
 
   const insertMention = useCallback(
     (path: string, kind: WorkspaceEntryKind): boolean => {
       const node = textareaRef.current;
       if (!node || !enabled) return false;
-      const focused = document.activeElement === node;
-      const start = focused ? (node.selectionStart ?? node.value.length) : node.value.length;
-      const end = focused ? (node.selectionEnd ?? start) : start;
+      const hasFocus = document.activeElement === node;
+      const start = hasFocus ? (node.selectionStart ?? node.value.length) : node.value.length;
+      const end = hasFocus ? (node.selectionEnd ?? start) : start;
       const next = insertWorkspaceMention(node.value, start, end, workspaceMention(path, kind));
       pendingCaretRef.current = { text: next.text, caret: next.caret };
       onDraftChange(next.text);
@@ -841,9 +1029,9 @@ export function Composer({
 
       {completionSlot}
 
-      {suggestions && suggestions.items.length > 0 ? (
+      {liveSuggestions && liveSuggestions.items.length > 0 ? (
         <CompletionOverlay
-          items={suggestions.items}
+          items={liveSuggestions.items}
           activeIndex={activeIndex}
           onHover={setActiveIndex}
           onPick={applySuggestion}
@@ -899,6 +1087,13 @@ export function Composer({
             }}
             onFocus={() => {
               onWake?.();
+            }}
+            onBlur={() => {
+              // Leaving the composer (another pane, a button, a dialog) abandons
+              // the menu and any request it started. A pointer pick on the
+              // overlay prevents this blur, so mouse selection still works.
+              focusEpochRef.current += 1;
+              dismissCompletion();
             }}
             onPointerDown={() => {
               onWake?.();
@@ -969,7 +1164,7 @@ export function Composer({
                 }
               }
 
-              const menu = suggestions;
+              const menu = liveSuggestions;
               const menuOpen = Boolean(menu && menu.items.length > 0);
               // The keys an open completion menu owns. Everything *else* still
               // reaches an extension shortcut, and a closed menu blocks nothing.
@@ -1020,7 +1215,8 @@ export function Composer({
                 }
                 if (event.key === "Escape") {
                   event.preventDefault();
-                  closeCompletion();
+                  // Dismiss the menu *and* abort a request that could reopen it.
+                  dismissCompletion();
                   return;
                 }
                 if (event.key === "Tab" || event.key === "Enter") {
@@ -1032,9 +1228,16 @@ export function Composer({
                     // only; the user keeps finishing the command line. Tab never
                     // submits.
                     if (event.key === "Enter" && menu.prefix.startsWith("/")) {
+                      const originEpoch = focusEpochRef.current;
                       void (async () => {
                         const applied = await applySuggestion(item);
-                        if (applied) await submitText(applied.text, applied.source);
+                        // The fill and the submit belong to the mount, pane and
+                        // focus period that asked; a reply after a switch (or a
+                        // leave-and-return) must not send.
+                        if (!applied) return;
+                        if (!mountedRef.current || !focusedRef.current) return;
+                        if (focusEpochRef.current !== originEpoch) return;
+                        await submitText(applied.text, applied.source);
                       })();
                     } else {
                       void applySuggestion(item);

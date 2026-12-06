@@ -124,7 +124,6 @@ export async function launchApp(options: LaunchOptions = {}): Promise<LaunchedAp
   let window: Page;
   try {
     window = await app.firstWindow({ timeout: 30_000 });
-    await window.waitForLoadState("domcontentloaded", { timeout: 20_000 });
     // `use.actionTimeout` in playwright.config.ts never reaches an Electron page
     // (the Electron app builds its own context, outside Playwright's browser
     // launcher), so the core 30 s default still capped every click and a slow
@@ -132,6 +131,49 @@ export async function launchApp(options: LaunchOptions = {}): Promise<LaunchedAp
     // than sprinkling explicit timeouts through the specs. Assertions keep their
     // own budgets, so a genuinely missing element still fails.
     window.setDefaultTimeout(60_000);
+
+    // Retained traces show the first click after a launch sometimes waiting
+    // forever on Playwright's two-frame "stable" check while the page was fully
+    // painted. The app creates its window with `show: false` and shows it on
+    // `ready-to-show`; when another OS window covers/focuses away first, that
+    // event can be delayed and Chromium stops producing frames. Present and
+    // focus this test launch explicitly, turn off Electron's per-window
+    // visibility throttle, and require a visible page whose animation frames
+    // run before handing the window to a test. This is launch readiness in the
+    // harness: it does not retry an action or relax an assertion, and the app's
+    // production window options are unchanged.
+    await app.evaluate(({ BrowserWindow }) => {
+      const testWindow = BrowserWindow.getAllWindows()[0];
+      if (!testWindow || testWindow.isDestroyed()) return;
+      testWindow.webContents.setBackgroundThrottling(false);
+      if (!testWindow.isVisible()) testWindow.show();
+      testWindow.focus();
+    });
+    await window.waitForLoadState("domcontentloaded", { timeout: 20_000 });
+    await window.bringToFront();
+    await window.waitForFunction(() => document.visibilityState === "visible", null, {
+      timeout: 20_000,
+      polling: 200,
+    });
+    // Two frames is exactly Playwright's stable-position requirement, so a
+    // renderer that is not presenting fails here with a clear message instead
+    // of as a mystery click timeout later. The timer also runs when frames do
+    // not, which is what makes the failure actionable.
+    await window.evaluate(
+      () =>
+        new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(
+            () => reject(new Error("the E2E renderer produced no animation frames")),
+            10_000,
+          );
+          requestAnimationFrame(() =>
+            requestAnimationFrame(() => {
+              clearTimeout(timer);
+              resolve();
+            }),
+          );
+        }),
+    );
   } catch (cause) {
     const detail = output.join("").trim();
     await app.close().catch(() => undefined);

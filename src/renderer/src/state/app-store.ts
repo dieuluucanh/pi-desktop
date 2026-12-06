@@ -288,7 +288,10 @@ import {
   addDraftAttachments,
   clearDraftAttachments,
   createComposerDraft,
+  createDraftSnapshot,
+  draftMatchesSnapshot,
   removeDraftAttachment,
+  withDraftAttachments,
   withDraftSelection,
   withDraftText,
   withPasteExpansionChanged,
@@ -296,6 +299,14 @@ import {
   type ComposerDraftState,
   type ComposerSelection,
 } from "../session/composer-draft";
+import {
+  commitDraftForOwner,
+  updateCommitDraftIfCurrent,
+  withCommitDraftSelection as withCommitDraftSelectionMap,
+  withCommitDraftText as withCommitDraftTextMap,
+  type CommitDraftOwner,
+} from "./commit-draft";
+import { gitWriteBlockReason, gitWritesBlocked } from "../rail/changes-view";
 import {
   applyDraftCandidate as evaluateDraftCandidate,
   captureDraftOperation,
@@ -601,14 +612,35 @@ function dropClosedTabComposerState(tabId: string): void {
   // Held frames belong to the closed tab's request and must not survive it.
   discardComposerEarlyFrames(tabId);
   useAppStore.setState((state) => {
-    if (!state.composerOperations[tabId] && !state.composerDrafts[tabId]) return state;
+    if (
+      !state.composerOperations[tabId] &&
+      !state.composerDrafts[tabId] &&
+      !state.commitDrafts[tabId] &&
+      !state.commitGeneration[tabId]
+    ) {
+      return state;
+    }
     const composerOperations = { ...state.composerOperations };
     const composerApplyReceipts = { ...state.composerApplyReceipts };
     const composerDrafts = { ...state.composerDrafts };
+    // Every destination of a retired tab dies with it; the project fallback is
+    // a different owner and is deliberately left alone.
+    const commitDrafts = { ...state.commitDrafts };
+    // A closed tab's generation is dead too: its settlement fails the lifetime
+    // fence, and the record must not be inherited by a reused id.
+    const commitGeneration = { ...state.commitGeneration };
     delete composerOperations[tabId];
     delete composerApplyReceipts[tabId];
     delete composerDrafts[tabId];
-    return { composerOperations, composerApplyReceipts, composerDrafts };
+    delete commitDrafts[tabId];
+    delete commitGeneration[tabId];
+    return {
+      composerOperations,
+      composerApplyReceipts,
+      composerDrafts,
+      commitDrafts,
+      commitGeneration,
+    };
   });
 }
 
@@ -638,6 +670,8 @@ const TAB_SCOPED_RECORDS = [
   "historyBrowse",
   "pasteBodies",
   "composerDrafts",
+  "commitDrafts",
+  "commitGeneration",
   "composerApplyReceipts",
   "composerCaretRequests",
   "composerOperations",
@@ -755,6 +789,14 @@ const closingTabPromises = new Map<string, Promise<void>>();
 let tabLifetimeSeq = 0;
 const tabLifetimeTokens = new Map<string, number>();
 const MAX_CLOSED_TAB_IDS = 100;
+/**
+ * The current expanded-editor interaction (in-app dialog or OS editor).
+ * `expandedEditorTabId` says which tab owns the visible/pending state; this
+ * counter says whether a deferred OS reply still belongs to that interaction.
+ * Cancel, Save, a fallback dialog and a newer Ctrl+G advance it, so an older
+ * promise can neither settle a newer interaction nor reopen a cancelled one.
+ */
+let expandedEditorRequestSeq = 0;
 
 function captureTabLifetime(tabId: string): number {
   let token = tabLifetimeTokens.get(tabId);
@@ -771,6 +813,17 @@ function invalidateTabLifetime(tabId: string): void {
 
 function tabLifetimeIsCurrent(tabId: string, token: number): boolean {
   return tabLifetimeTokens.get(tabId) === token && tabLifetimeIsLive(tabId);
+}
+
+/**
+ * A deferred write still belongs to the owner it starts under: the same
+ * lifetime token and no close in progress. Tab presence is deliberately not
+ * required, so a lazily mounted surface (or a unit-test composer with no tab
+ * table) still works; a closed tab loses its token and a reused id gets a new
+ * one, so both fail the comparison.
+ */
+function tabLifetimeStillOwns(tabId: string, token: number): boolean {
+  return !closingTabIds.has(tabId) && tabLifetimeTokens.get(tabId) === token;
 }
 
 function tabLifetimeIsLive(tabId: string): boolean {
@@ -942,22 +995,38 @@ export interface GitSyncState {
 export const MAX_GIT_SNAPSHOTS = 5;
 
 /**
- * One folder's commit-message generation (2026-11-25 plan step 17).
+ * One commit-message generation (2026-11-25 plan step 17, per-draft in step 6).
  *
  * `requestId` is the live `text.generate` id, kept so the sparkle can become a
  * Cancel button; `error` is the last failure, cleared when a new run starts.
+ *
+ * `dispatched` says whether `text.generate` was already posted for that id. The
+ * id is reserved before the staged-context read, so a cancel that happens while
+ * the read is still in flight must invalidate the run without posting a
+ * `text.cancel` for a request the host never saw.
  */
 export interface CommitGenerationState {
   phase: "idle" | "running";
   requestId: string | null;
+  dispatched: boolean;
   error: string | null;
 }
 
 const IDLE_COMMIT_GENERATION: CommitGenerationState = {
   phase: "idle",
   requestId: null,
+  dispatched: false,
   error: null,
 };
+
+/**
+ * A generation attempt's outcome. `canceled` is deliberate: the user's cancel
+ * or a superseded run is not a failure and must raise no notification.
+ */
+export type CommitGenerationResult =
+  | { ok: true; message: string; model: ModelChoice }
+  | { ok: false; canceled: true }
+  | { ok: false; error: string; canceled?: false; blocked?: true };
 
 /**
  * Validates a `text.models` reply into a catalogue, or null when it is not one.
@@ -1059,6 +1128,27 @@ function boundByRecent<T>(map: Record<string, T>): Record<string, T> {
   if (keys.length <= MAX_GIT_SNAPSHOTS) return map;
   const next = { ...map };
   for (const stale of keys.slice(0, keys.length - MAX_GIT_SNAPSHOTS)) delete next[stale];
+  return next;
+}
+
+/**
+ * Trims one owner's generation map to the snapshot bound, but never evicts a
+ * run that is still live: losing that record would strand the sparkle as a
+ * spinner with no cancel target. Only settled (idle) entries are candidates.
+ */
+function boundCommitGenerations(
+  map: Record<string, CommitGenerationState>,
+): Record<string, CommitGenerationState> {
+  const keys = Object.keys(map);
+  let excess = keys.length - MAX_GIT_SNAPSHOTS;
+  if (excess <= 0) return map;
+  const next = { ...map };
+  for (const key of keys) {
+    if (excess <= 0) break;
+    if (next[key]?.phase === "running") continue;
+    delete next[key];
+    excess -= 1;
+  }
   return next;
 }
 
@@ -1223,6 +1313,12 @@ export interface AppStateShape {
 
   /** Expanded editor (plan step 21): a large in-app textarea for the draft. */
   expandedEditorOpen: boolean;
+  /**
+   * The tab the open dialog was opened for (per-tab draft plan step 3). Save,
+   * Ctrl+Enter and the OS editor all target this captured origin instead of the
+   * live `activeTabId`, so switching tabs cannot write A's text into B.
+   */
+  expandedEditorTabId: string | null;
   expandedEditorError: string | null;
   expandedEditorBusy: boolean;
   openExpandedEditor: (tabId: string) => void;
@@ -1434,6 +1530,19 @@ export interface AppStateShape {
    */
   composerDrafts: Record<string, ComposerDraftState>;
   /**
+   * Renderer-only commit-message drafts per tab, keyed by tab id and then by
+   * the exact rail destination string (per-tab composer drafts plan step 4).
+   * Every tab kind owns its own bucket, so two tabs in the same repo never
+   * share a message. Never persisted; the project fallback is separate.
+   */
+  commitDrafts: Record<string, Record<string, ComposerDraftState>>;
+  /**
+   * Project-only commit drafts for a genuine no-tab selection, keyed verbatim
+   * by rail destination. Nothing is ever copied between this record and a tab
+   * bucket, and closing a tab never touches it.
+   */
+  commitDraftFallback: Record<string, ComposerDraftState>;
+  /**
    * Applied operation receipts per tab, newest last (plan step 19). They make a
    * duplicate completion/application idempotent and let a reconciled host learn
    * that this candidate already landed. Renderer memory only; bounded per tab.
@@ -1506,15 +1615,60 @@ export interface AppStateShape {
   /** True while the live refinement owns Esc/Stop for this tab. */
   composerOperationOwnsStop: (tabId: string) => boolean;
   /** Appends image attachments, preserving every existing one and its identity. */
-  addDraftImages: (tabId: string, images: readonly ImageAttachment[]) => void;
+  addDraftImages: (
+    tabId: string,
+    images: readonly ImageAttachment[],
+    /** The lifetime captured before an await; a stale owner drops the write. */
+    lifetime?: number,
+  ) => void;
   /** Removes one attachment by its instance id (not by name). */
   removeDraftImage: (tabId: string, id: string) => void;
-  /** Drops every attachment of a tab (a successful send). */
+  /**
+   * Removes only the given attachment ids (a successful send consumes exactly
+   * the images it submitted, never one added while it was in flight). A
+   * lifetime captured before the send drops the cleanup when its tab closed or
+   * its id was reused.
+   */
+  removeDraftImages: (tabId: string, ids: readonly string[], lifetime?: number) => void;
+  /** Drops every attachment of a tab (an explicit reset). */
   clearDraftImages: (tabId: string) => void;
+  /**
+   * The tab's lifetime token, captured before deferred work (image conversion)
+   * so a late write cannot land in a closed or reused tab.
+   */
+  captureDraftLifetime: (tabId: string) => number;
+  /**
+   * Marks the tab's caret request as placed when its token still matches. A
+   * remount then cannot replay it, and a newer request is never cleared.
+   */
+  acknowledgeComposerCaretRequest: (tabId: string, token: number) => void;
   /** Records the caret/selection; never a content revision. */
   setDraftSelection: (tabId: string, selection: ComposerSelection) => void;
   /** The live draft capture a composer operation starts from (plan step 19). */
   draftSnapshot: (tabId: string) => ComposerDraftSnapshot;
+  /** The live commit draft an owner shows (stable empty record when untouched). */
+  commitDraftFor: (owner: CommitDraftOwner) => ComposerDraftState;
+  /**
+   * Writes the exact commit message. A tab owner must still be live; a closed
+   * tab, a close in progress or a reused id silently drops the write.
+   */
+  writeCommitDraft: (owner: CommitDraftOwner, text: string) => void;
+  /** Records the commit textarea selection; never a content revision. */
+  setCommitDraftSelection: (owner: CommitDraftOwner, selection: ComposerSelection) => void;
+  /** The capture a deferred commit/AI generation starts from. */
+  commitDraftSnapshot: (owner: CommitDraftOwner) => ComposerDraftSnapshot;
+  /**
+   * CAS write for a deferred result: applies `text` only while `base` still
+   * describes the owner's draft. Async tab work passes the lifetime token it
+   * captured before awaiting; a closed or reused tab drops the write instead of
+   * resurrecting its old bucket. Returns false for a stale base or owner.
+   */
+  applyCommitDraftText: (
+    owner: CommitDraftOwner,
+    base: Pick<ComposerDraftSnapshot, "revision" | "attachmentRevision">,
+    text: string,
+    lifetime?: number,
+  ) => boolean;
   /**
    * Applies one returned candidate to its exact still-current base (plan step
    * 19). `base` is the capture the candidate was computed from; when the draft
@@ -1983,8 +2137,13 @@ export interface AppStateShape {
    * the list survives a menu close.
    */
   commitModels: Record<string, TextGenerationModelCatalog>;
-  /** One generation per folder: its phase, live request id and last failure. */
-  commitGeneration: Record<string, CommitGenerationState>;
+  /**
+   * One generation per open tab and destination, plus a separate project
+   * fallback map. The buckets are the commit-draft buckets: two tabs sharing a
+   * repo never share a run, and a closed tab's records are pruned with it.
+   */
+  commitGeneration: Record<string, Record<string, CommitGenerationState>>;
+  commitGenerationFallback: Record<string, CommitGenerationState>;
   /**
    * Reads the model catalogue for one folder (`text.models`). Returns null and
    * records the failure when the host refuses, so the picker can explain it.
@@ -1995,16 +2154,17 @@ export interface AppStateShape {
    * the global saved default).
    */
   setCommitMessageModel: (model: CommitMessageModelRef | null) => void;
+  /** The generation state for one owner, or undefined when it never ran. */
+  commitGenerationFor: (owner: CommitDraftOwner) => CommitGenerationState | undefined;
   /**
    * Generates a commit message from the staged diff. Staged-only: nothing staged
    * is a refusal, never an implicit stage. Resolves with the clean message and
-   * the model that wrote it, or the failure to show.
+   * the model that wrote it, the failure to show, or `canceled` when the run was
+   * cancelled or superseded (a silent drop, never a toast).
    */
-  generateCommitMessage: (
-    projectPath: string,
-  ) => Promise<{ ok: true; message: string; model: ModelChoice } | { ok: false; error: string }>;
-  /** Aborts the live generation for a folder, if any. */
-  cancelCommitMessage: (projectPath: string) => Promise<void>;
+  generateCommitMessage: (owner: CommitDraftOwner) => Promise<CommitGenerationResult>;
+  /** Aborts the live generation for one owner, if any. */
+  cancelCommitMessage: (owner: CommitDraftOwner) => Promise<void>;
   /** Dismisses one folder's rail error line. */
   clearGitError: (projectPath: string) => void;
   /** Dismisses one folder's sync status line. */
@@ -2963,6 +3123,112 @@ export function composerDraftFor(state: AppStateShape, tabId: string): ComposerD
 }
 
 /**
+ * The destination map a commit-draft owner writes into. A tab and the project
+ * fallback are different owners, so their records are never merged.
+ */
+function commitDraftDestinationMap(
+  state: AppStateShape,
+  owner: CommitDraftOwner,
+): Record<string, ComposerDraftState> | undefined {
+  return owner.kind === "tab" ? state.commitDrafts[owner.tabId] : state.commitDraftFallback;
+}
+
+/**
+ * The destination map a commit-generation owner writes into. It is the same
+ * bucket shape as the drafts: a tab and the project fallback are different
+ * owners, and so are two tabs sharing a repo.
+ */
+function commitGenerationDestinationMap(
+  state: AppStateShape,
+  owner: CommitDraftOwner,
+): Record<string, CommitGenerationState> | undefined {
+  return owner.kind === "tab"
+    ? state.commitGeneration[owner.tabId]
+    : state.commitGenerationFallback;
+}
+
+/** The generation state one owner currently holds, if any. */
+function commitGenerationForOwner(
+  state: AppStateShape,
+  owner: CommitDraftOwner,
+): CommitGenerationState | undefined {
+  return commitGenerationDestinationMap(state, owner)?.[owner.destination];
+}
+
+/** Writes one owner's generation state into its own bucket. */
+function storeCommitGeneration(owner: CommitDraftOwner, next: CommitGenerationState): void {
+  const state = useAppStore.getState();
+  const current = commitGenerationDestinationMap(state, owner);
+  const map = boundCommitGenerations({ ...(current ?? {}), [owner.destination]: next });
+  if (owner.kind === "tab") {
+    useAppStore.setState({ commitGeneration: { ...state.commitGeneration, [owner.tabId]: map } });
+    return;
+  }
+  useAppStore.setState({ commitGenerationFallback: map });
+}
+
+/**
+ * Reserves or stores one owner's run, guarded by the tab lifetime. A retired or
+ * closing tab can neither start a new run nor have one written into it.
+ */
+function writeCommitGeneration(owner: CommitDraftOwner, next: CommitGenerationState): void {
+  if (owner.kind === "tab" && !tabLifetimeIsLive(owner.tabId)) return;
+  storeCommitGeneration(owner, next);
+}
+
+/**
+ * Settles one reserved request. A cancellation, a newer run, or a closed /
+ * reused tab is not this attempt's to update: the returned `false` tells the
+ * caller to drop the result silently instead of reporting it.
+ *
+ * The lifetime check runs first because a failed close invalidates the token
+ * but leaves the tab and its record in place. In that window the reply still
+ * belongs to this exact request, so a matching record is released to idle
+ * rather than left "running" with no reply left to settle it. A pruned record
+ * is never recreated, and a reused owner's newer request id is left alone.
+ */
+function settleCommitGeneration(
+  owner: CommitDraftOwner,
+  requestId: string,
+  lifetime: number | undefined,
+  next: CommitGenerationState,
+): boolean {
+  if (owner.kind === "tab") {
+    if (lifetime === undefined || !tabLifetimeIsCurrent(owner.tabId, lifetime)) {
+      releaseCommitGenerationRequest(owner, requestId);
+      return false;
+    }
+  }
+  const current = commitGenerationForOwner(useAppStore.getState(), owner);
+  if (current?.phase !== "running" || current.requestId !== requestId) return false;
+  storeCommitGeneration(owner, next);
+  return true;
+}
+
+/**
+ * Clears one owner's record when it still describes exactly this request. It
+ * reads the existing bucket first, so a closed tab's pruned map is not
+ * resurrected and a reused tab id's newer run is untouched.
+ */
+function releaseCommitGenerationRequest(owner: CommitDraftOwner, requestId: string): void {
+  const current = commitGenerationForOwner(useAppStore.getState(), owner);
+  if (current?.phase !== "running" || current.requestId !== requestId) return;
+  storeCommitGeneration(owner, { ...IDLE_COMMIT_GENERATION });
+}
+
+/**
+ * Clears a request the user cancelled. It deliberately does not require the tab
+ * to still be live: a failed close invalidates the lifetime but leaves the tab
+ * (and its Cancel affordance) in place, so the run must still leave "running".
+ * The request-id CAS keeps a newer run's state intact.
+ */
+function invalidateCommitGeneration(owner: CommitDraftOwner, requestId: string): void {
+  const current = commitGenerationForOwner(useAppStore.getState(), owner);
+  if (current?.phase !== "running" || current.requestId !== requestId) return;
+  storeCommitGeneration(owner, { ...IDLE_COMMIT_GENERATION });
+}
+
+/**
  * The session binding a composer operation belongs to (plan step 20). The
  * renderer knows the live session id and attachment epoch; the binding id and
  * host generation are local identity, because the host fences on session and
@@ -3301,10 +3567,14 @@ function writeComposerDraft(tabId: string, text: string): void {
   // One state transition: the visible text and the revisioned draft record can
   // never disagree, and a content change (typing, mentions, a host edit, a
   // history preview) mints the next monotonic revision.
-  const previousDraft = composerDraftFor(current, tabId);
-  const nextDraft = withDraftText(previousDraft, text);
+  // Compare against the stored record, not the lazy `composerDraftFor`
+  // fallback: the first explicit write (an empty clear included) must
+  // materialize a record so it takes precedence over later saved text, while a
+  // repeated identical write to an existing record stays a no-op.
+  const stored = current.composerDrafts[tabId];
+  const nextDraft = withDraftText(stored ?? createComposerDraft(), text);
   const composerDrafts =
-    nextDraft === previousDraft
+    nextDraft === stored
       ? current.composerDrafts
       : { ...current.composerDrafts, [tabId]: nextDraft };
   useAppStore.setState({ prefs: { ...current.prefs, drafts }, composerDrafts });
@@ -4511,11 +4781,14 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
   importPrompt: null,
   pasteBodies: {},
   composerDrafts: {},
+  commitDrafts: {},
+  commitDraftFallback: {},
   composerApplyReceipts: {},
   composerOperations: {},
   composerCaretRequests: {},
   pasteCounter: 1,
   expandedEditorOpen: false,
+  expandedEditorTabId: null,
   expandedEditorError: null,
   expandedEditorBusy: false,
   shareOpen: false,
@@ -4614,6 +4887,7 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
   gitBranches: {},
   commitModels: {},
   commitGeneration: {},
+  commitGenerationFallback: {},
   checkpoints: {},
   checkpointsError: null,
   checkpointsUndoRef: {},
@@ -4684,8 +4958,9 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
     if (!api?.prefs) return terminal;
     try {
       const saved = await api.prefs.set({ terminal });
-      const composerDrafts = syncDraftRecords(get(), saved.drafts);
-      set(composerDrafts ? { prefs: saved, composerDrafts } : { prefs: saved });
+      // An echo of this write, not a hydration: merge only the owned field so a
+      // debounced draft save that landed meanwhile is never rolled back.
+      set({ prefs: { ...get().prefs, terminal: saved.terminal } });
       return saved.terminal;
     } catch (error) {
       get().noteFailure(error);
@@ -4700,9 +4975,10 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
     if (!api?.prefs) return get().prefs;
     try {
       const saved = await api.prefs.set({ editor });
-      const composerDrafts = syncDraftRecords(get(), saved.drafts);
-      set(composerDrafts ? { prefs: saved, composerDrafts } : { prefs: saved });
-      return saved;
+      // As with terminal: adopt the normalized editor field only; the reply
+      // carries stale drafts that must not overwrite live composer text.
+      set({ prefs: { ...get().prefs, editor: saved.editor } });
+      return get().prefs;
     } catch (error) {
       get().noteFailure(error);
       throw error;
@@ -5200,12 +5476,29 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
     }
     try {
       const prefs = await api.prefs.get();
-      const composerDrafts = syncDraftRecords(get(), prefs.drafts);
-      set(
-        composerDrafts
-          ? { prefs, prefsLoaded: true, composerDrafts }
-          : { prefs, prefsLoaded: true },
-      );
+      // Hydration can land after the user typed (or started a history walk):
+      // those tabs own a record/browse the saved map must not overwrite.
+      const localDraftIds = new Set([
+        ...Object.keys(get().composerDrafts),
+        ...Object.keys(get().historyBrowse),
+      ]);
+      if (localDraftIds.size === 0) {
+        // No local draft state to lose: the saved map is the truth.
+        const composerDrafts = syncDraftRecords(get(), prefs.drafts);
+        set(
+          composerDrafts
+            ? { prefs, prefsLoaded: true, composerDrafts }
+            : { prefs, prefsLoaded: true },
+        );
+      } else {
+        // Adopt saved entries only for untouched tabs; every touched tab keeps
+        // its visible text, history stash and revision.
+        const drafts = { ...get().prefs.drafts };
+        for (const [tabId, text] of Object.entries(prefs.drafts)) {
+          if (!localDraftIds.has(tabId)) drafts[tabId] = text;
+        }
+        set({ prefs: { ...prefs, drafts }, prefsLoaded: true });
+      }
       // Preferences can arrive after a transcript was already hydrated (tabs and
       // history load independently). Re-annotate it, so a reopened command
       // prompt is collapsed without fetching history again.
@@ -9362,74 +9655,136 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
     get().setPrefs({ commitMessage: { model } });
   },
 
-  generateCommitMessage: async (projectPath) => {
-    if (get().commitGeneration[projectPath]?.phase === "running") {
+  commitGenerationFor: (owner) => commitGenerationForOwner(get(), owner),
+
+  generateCommitMessage: async (owner) => {
+    if (commitGenerationForOwner(get(), owner)?.phase === "running") {
       return { ok: false, error: "already running" };
     }
-    const context = await get().loadCommitContext(projectPath);
+    // The live Git snapshot is the same gate every write uses: an operation
+    // that is already in progress (or an unreadable repository) must refuse a
+    // generation even when the caller raced an open confirmation dialog.
+    const startGit = get().git[owner.destination];
+    if (gitWritesBlocked(startGit)) {
+      return { ok: false, blocked: true, error: gitWriteBlockReason(startGit) };
+    }
+    // A retired tab cannot reserve a run: its own writes are fenced below, and
+    // this avoids leaving a spinner behind in a table that no longer holds it.
+    if (owner.kind === "tab" && !tabLifetimeIsLive(owner.tabId)) {
+      return { ok: false, canceled: true };
+    }
+    const requestId = commitRequestId();
+    if (!requestId) return { ok: false, error: "This build cannot start a generation." };
+    const lifetime = owner.kind === "tab" ? captureTabLifetime(owner.tabId) : undefined;
+
+    // Reserve synchronously, before the staged-context read: a second start is
+    // rejected while the read is deferred, and Cancel has a live record to
+    // invalidate even though the host has not seen a request yet.
+    writeCommitGeneration(owner, {
+      phase: "running",
+      requestId,
+      dispatched: false,
+      error: null,
+    });
+
+    const context = await get().loadCommitContext(owner.destination);
     // Staged-only (plan decision D10): an empty index is an explanation, never an
     // implicit `git add -u`.
     if (!context || context.files === 0) {
-      return { ok: false, error: "Stage the changes you want to commit first." };
+      const settled = settleCommitGeneration(owner, requestId, lifetime, {
+        ...IDLE_COMMIT_GENERATION,
+      });
+      return settled
+        ? { ok: false, error: "Stage the changes you want to commit first." }
+        : { ok: false, canceled: true };
     }
     const api = bridge()?.sessions;
-    if (!api) return { ok: false, error: "The preload bridge is unavailable." };
-    const requestId = commitRequestId();
-    if (!requestId) return { ok: false, error: "This build cannot start a generation." };
+    if (!api) {
+      const settled = settleCommitGeneration(owner, requestId, lifetime, {
+        ...IDLE_COMMIT_GENERATION,
+      });
+      return settled
+        ? { ok: false, error: "The preload bridge is unavailable." }
+        : { ok: false, canceled: true };
+    }
+    // Revalidate at the dispatch boundary: an operation can start while the
+    // staged-context read is deferred. The reservation is still live here (so
+    // the sparkle remained cancellable), and it is settled back to idle.
+    const dispatchGit = get().git[owner.destination];
+    if (gitWritesBlocked(dispatchGit)) {
+      const settled = settleCommitGeneration(owner, requestId, lifetime, {
+        ...IDLE_COMMIT_GENERATION,
+      });
+      return settled
+        ? { ok: false, blocked: true, error: gitWriteBlockReason(dispatchGit) }
+        : { ok: false, canceled: true };
+    }
 
     const { system, prompt } = buildCommitMessagePrompt(context);
     const model = get().prefs.commitMessage.model;
-    const writeGeneration = (state: CommitGenerationState): void => {
-      set({
-        commitGeneration: boundByRecent({ ...get().commitGeneration, [projectPath]: state }),
-      });
-    };
+    // Mark the dispatch. A cancel that landed during the context read already
+    // cleared the reservation, so nothing is posted for a cancelled run.
+    if (
+      !settleCommitGeneration(owner, requestId, lifetime, {
+        phase: "running",
+        requestId,
+        dispatched: true,
+        error: null,
+      })
+    ) {
+      return { ok: false, canceled: true };
+    }
 
-    writeGeneration({ phase: "running", requestId, error: null });
     try {
       const result = await api.request({
         tabId: CONTROL_TAB_ID,
         method: "text.generate",
-        params: { requestId, cwd: projectPath, model, system, prompt },
+        params: { requestId, cwd: owner.destination, model, system, prompt },
       });
       const parsed = parseGenerationResult(result);
       if (!parsed) throw new Error("The host returned an unexpected generation result.");
       const message = cleanCommitMessage(parsed.text);
       if (!message) throw new Error("The model returned no usable commit message.");
-      writeGeneration({ ...IDLE_COMMIT_GENERATION });
+      // The finalizer is fenced like the reply: a cancelled run, a newer run or a
+      // closed/reused tab keeps its own state and drops this one silently.
+      if (!settleCommitGeneration(owner, requestId, lifetime, { ...IDLE_COMMIT_GENERATION })) {
+        return { ok: false, canceled: true };
+      }
       return { ok: true, message, model: parsed.model };
     } catch (error) {
       const message = errorMessage(error);
-      writeGeneration({ phase: "idle", requestId: null, error: message });
+      if (
+        !settleCommitGeneration(owner, requestId, lifetime, {
+          ...IDLE_COMMIT_GENERATION,
+          error: message,
+        })
+      ) {
+        return { ok: false, canceled: true };
+      }
       return { ok: false, error: message };
     }
   },
 
-  cancelCommitMessage: async (projectPath) => {
-    const generation = get().commitGeneration[projectPath];
+  cancelCommitMessage: async (owner) => {
+    const generation = commitGenerationForOwner(get(), owner);
     if (!generation || generation.phase !== "running" || !generation.requestId) return;
+    const requestId = generation.requestId;
+    // Invalidate before awaiting: a deferred context read sees the reservation
+    // gone and never dispatches, and a reply already on the wire fails its CAS.
+    invalidateCommitGeneration(owner, requestId);
+    // A run still reading staged context has no host request to abort.
+    if (!generation.dispatched) return;
     const api = bridge()?.sessions;
     try {
       await api?.request({
         tabId: CONTROL_TAB_ID,
         method: "text.cancel",
-        params: { requestId: generation.requestId },
+        params: { requestId },
       });
     } catch (error) {
       // `text.cancel` is idempotent on the host; a refused abort must still leave
       // the button clickable.
       get().noteFailure(error);
-    } finally {
-      const live = get().commitGeneration[projectPath];
-      // A second generation that started while the abort flew keeps its own id.
-      if (live?.requestId === generation.requestId) {
-        set({
-          commitGeneration: boundByRecent({
-            ...get().commitGeneration,
-            [projectPath]: { ...IDLE_COMMIT_GENERATION },
-          }),
-        });
-      }
     }
   },
 
@@ -10919,33 +11274,115 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
   },
 
   openExpandedEditor: (tabId) => {
-    const draft = get().prefs.drafts[tabId] ?? "";
-    set({ expandedEditorOpen: true, expandedEditorError: null, expandedEditorBusy: false });
-    void draft;
+    // A visible dialog supersedes any pending OS-editor reply.
+    expandedEditorRequestSeq += 1;
+    set({
+      expandedEditorOpen: true,
+      expandedEditorTabId: tabId,
+      expandedEditorError: null,
+      expandedEditorBusy: false,
+    });
   },
 
-  closeExpandedEditor: () =>
-    set({ expandedEditorOpen: false, expandedEditorError: null, expandedEditorBusy: false }),
+  closeExpandedEditor: () => {
+    // Cancel/Save end the interaction: a late OS reply must not reopen it.
+    expandedEditorRequestSeq += 1;
+    set({
+      expandedEditorOpen: false,
+      expandedEditorTabId: null,
+      expandedEditorError: null,
+      expandedEditorBusy: false,
+    });
+  },
 
   saveExpandedEditor: (tabId, text) => {
+    // A synchronous save belongs to the tab the dialog was opened for. If that
+    // tab closed while the dialog stayed open there is nothing left to write, so
+    // the dialog is dismissed instead of registering a paste or drafting into a
+    // retired (possibly reused) owner.
+    expandedEditorRequestSeq += 1;
+    if (!tabLifetimeIsLive(tabId)) {
+      get().closeExpandedEditor();
+      return;
+    }
     // A pasted document edited in the dialog is collapsed again on the way back,
     // so the composer never holds a multi-MB buffer (plan step 20's rule).
     const collapsed = collapsePastes(text, (body) => get().registerPaste(tabId, body));
     get().setDraft(tabId, collapsed);
-    set({ expandedEditorOpen: false, expandedEditorError: null, expandedEditorBusy: false });
+    set({
+      expandedEditorOpen: false,
+      expandedEditorTabId: null,
+      expandedEditorError: null,
+      expandedEditorBusy: false,
+    });
   },
 
   openExternalEditor: async (tabId) => {
+    const starting = get();
+    // A dialog already open for another tab owns this interaction, including its
+    // busy flag and any pending OS request. Do not invalidate its sequence, touch
+    // its state, or launch a second editor from this shortcut.
+    if (starting.expandedEditorOpen && starting.expandedEditorTabId !== tabId) return;
+    // A closed or reused tab has no live draft to edit.
+    if (!tabLifetimeIsLive(tabId)) return;
     const api = bridge();
     const setting = get().effectiveSetting("externalEditor");
     if (!api?.share) {
       get().openExpandedEditor(tabId);
       return;
     }
-    const draft = get().expandPastes(tabId, get().prefs.drafts[tabId] ?? "");
-    set({ expandedEditorBusy: true, expandedEditorError: null });
+    // Capture the origin before the first await: a tab switch, a close or new
+    // typing while the OS editor is open must leave this invocation behind.
+    const request = (expandedEditorRequestSeq += 1);
+    const lifetime = captureTabLifetime(tabId);
+    // Claim the pending interaction even when no dialog is open (a shortcut
+    // invocation): a stale reply still has to free its own busy state.
+    set({ expandedEditorTabId: tabId, expandedEditorBusy: true, expandedEditorError: null });
+    // A lazily hydrated draft is materialized once, so the snapshot taken here
+    // and the live record compared after the await share one set of revisions.
+    // `composerDraftFor` mints a fresh record per read, which would otherwise
+    // never match its own capture.
+    const before = get();
+    if (!before.composerDrafts[tabId]) {
+      set({
+        composerDrafts: { ...before.composerDrafts, [tabId]: composerDraftFor(before, tabId) },
+      });
+    }
+    const capture = get().draftSnapshot(tabId);
+    // This invocation still owns the pending state: same interaction, same
+    // origin. A Cancel/Save/superseding interaction or another tab's dialog
+    // fails here and is left completely untouched.
+    const pendingOriginsOwn = (): boolean =>
+      expandedEditorRequestSeq === request && get().expandedEditorTabId === tabId;
+    const originOwnsResult = (): boolean => {
+      const state = get();
+      return (
+        pendingOriginsOwn() &&
+        tabLifetimeIsCurrent(tabId, lifetime) &&
+        draftMatchesSnapshot(composerDraftFor(state, tabId), capture)
+      );
+    };
+    const settleStaleResult = (): void => {
+      if (!pendingOriginsOwn()) return;
+      // No dialog to repair, or the origin tab is gone: release the claim
+      // entirely (this is what clears a stale shortcut invocation's busy flag).
+      if (!get().expandedEditorOpen || !tabLifetimeIsLive(tabId)) {
+        get().closeExpandedEditor();
+        return;
+      }
+      // The origin's dialog stays (it may hold newer text); only the busy state
+      // from this invocation is released.
+      set({ expandedEditorBusy: false });
+    };
     try {
-      const result = await api.share.editor(draft, typeof setting === "string" ? setting : null);
+      const result = await api.share.editor(
+        capture.expandedText,
+        typeof setting === "string" ? setting : null,
+      );
+      if (!originOwnsResult()) {
+        settleStaleResult();
+        return;
+      }
       if (result.ok && typeof result.text === "string") {
         get().saveExpandedEditor(tabId, result.text);
         return;
@@ -10956,6 +11393,10 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
       get().openExpandedEditor(tabId);
       set({ expandedEditorBusy: false, expandedEditorError: result.error ?? "The editor failed." });
     } catch (error) {
+      if (!originOwnsResult()) {
+        settleStaleResult();
+        return;
+      }
       get().openExpandedEditor(tabId);
       set({ expandedEditorBusy: false, expandedEditorError: errorMessage(error) });
     }
@@ -10986,8 +11427,11 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
     return map.size === 0 ? text : expandPasteMarkers(text, map);
   },
 
-  addDraftImages: (tabId, images) => {
+  addDraftImages: (tabId, images, lifetime) => {
     if (images.length === 0) return;
+    // A conversion awaited before this call may finish after its tab closed or
+    // was replaced by a new owner reusing the id: the late result is dropped.
+    if (lifetime !== undefined && !tabLifetimeStillOwns(tabId, lifetime)) return;
     const state = get();
     const draft = addDraftAttachments(composerDraftFor(state, tabId), images);
     if (draft === state.composerDrafts[tabId]) return;
@@ -11003,6 +11447,20 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
     set({ composerDrafts: { ...state.composerDrafts, [tabId]: draft } });
   },
 
+  removeDraftImages: (tabId, ids, lifetime) => {
+    if (lifetime !== undefined && !tabLifetimeStillOwns(tabId, lifetime)) return;
+    const state = get();
+    const record = state.composerDrafts[tabId];
+    if (!record || ids.length === 0) return;
+    const consumed = new Set(ids);
+    const draft = withDraftAttachments(
+      record,
+      record.attachments.filter((attachment) => !consumed.has(attachment.id)),
+    );
+    if (draft === record) return;
+    set({ composerDrafts: { ...state.composerDrafts, [tabId]: draft } });
+  },
+
   clearDraftImages: (tabId) => {
     const state = get();
     const record = state.composerDrafts[tabId];
@@ -11010,6 +11468,22 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
     const draft = clearDraftAttachments(record);
     if (draft === record) return;
     set({ composerDrafts: { ...state.composerDrafts, [tabId]: draft } });
+  },
+
+  captureDraftLifetime: (tabId) => captureTabLifetime(tabId),
+
+  acknowledgeComposerCaretRequest: (tabId, token) => {
+    const state = get();
+    const request = state.composerCaretRequests[tabId];
+    // Only the token that was actually placed is acknowledged; a newer request
+    // (or another tab's) stays untouched.
+    if (!request || request.token !== token || request.applied === true) return;
+    set({
+      composerCaretRequests: {
+        ...state.composerCaretRequests,
+        [tabId]: { ...request, applied: true },
+      },
+    });
   },
 
   setDraftSelection: (tabId, selection) => {
@@ -11027,6 +11501,68 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
     // `expandPastes` reads the tab's paste table, so the snapshot carries the
     // canonical text a send would use, not just the visible markers.
     return captureDraftOperation(record, state.expandPastes(tabId, record.text));
+  },
+
+  commitDraftFor: (owner) => commitDraftForOwner(get(), owner),
+
+  writeCommitDraft: (owner, text) => {
+    // A tab owner must still own the id: closing/closed/reused ids never
+    // receive a late write. The project fallback has no tab lifetime.
+    if (owner.kind === "tab" && !tabLifetimeIsLive(owner.tabId)) return;
+    const state = get();
+    const current = commitDraftDestinationMap(state, owner);
+    const next = withCommitDraftTextMap(current, owner.destination, text);
+    if (next === current) return;
+    if (owner.kind === "tab") {
+      set({ commitDrafts: { ...state.commitDrafts, [owner.tabId]: next ?? {} } });
+      return;
+    }
+    set({ commitDraftFallback: next ?? {} });
+  },
+
+  setCommitDraftSelection: (owner, selection) => {
+    if (owner.kind === "tab" && !tabLifetimeIsLive(owner.tabId)) return;
+    const state = get();
+    const current = commitDraftDestinationMap(state, owner);
+    const next = withCommitDraftSelectionMap(current, owner.destination, selection);
+    if (next === current) return;
+    if (owner.kind === "tab") {
+      set({ commitDrafts: { ...state.commitDrafts, [owner.tabId]: next ?? {} } });
+      return;
+    }
+    set({ commitDraftFallback: next ?? {} });
+  },
+
+  commitDraftSnapshot: (owner) => {
+    // Commit messages have no paste markers, so the visible text is also the
+    // canonical text a send/commit would use.
+    const draft = get().commitDraftFor(owner);
+    return createDraftSnapshot(draft, draft.text);
+  },
+
+  applyCommitDraftText: (owner, base, text, lifetime) => {
+    if (owner.kind === "tab") {
+      const owns =
+        lifetime === undefined
+          ? tabLifetimeIsLive(owner.tabId)
+          : tabLifetimeIsCurrent(owner.tabId, lifetime);
+      if (!owns) return false;
+    }
+    const state = get();
+    const current = commitDraftDestinationMap(state, owner);
+    const next = updateCommitDraftIfCurrent(current, owner.destination, base, (draft) =>
+      withDraftText(draft, text),
+    );
+    // A null result is a stale base: the draft moved on (typing, ABA, a newer
+    // write), so a deferred result must not replace it.
+    if (next === null) return false;
+    if (next === current) return true;
+    if (owner.kind === "tab") {
+      set({ commitDrafts: { ...state.commitDrafts, [owner.tabId]: next ?? {} } });
+      return true;
+    }
+    set({ commitDraftFallback: next ?? {} });
+    return true;
   },
 
   applyDraftCandidate: (tabId, request) =>

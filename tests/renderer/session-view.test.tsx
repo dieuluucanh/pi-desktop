@@ -3,12 +3,17 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { useAppStore } from "../../src/renderer/src/state/app-store";
+import type { AppStateShape } from "../../src/renderer/src/state/app-store";
 import {
   SESSION_FOOTER_REGION_CLASS,
   SESSION_FOOTER_REGION_TEST_ID,
 } from "../../src/renderer/src/session/footer-layout";
 import { SessionView } from "../../src/renderer/src/views/SessionView";
 import { ShortcutDispatcher } from "../../src/renderer/src/shortcuts/ShortcutDispatcher";
+import {
+  createComposerDraft,
+  withDraftSelection,
+} from "../../src/renderer/src/session/composer-draft";
 import { DEFAULT_PREFS } from "../../src/shared/prefs";
 import { EMPTY_EXTENSION_UI } from "../../src/shared/extension-ui";
 import { EMPTY_TUI_SURFACE } from "../../src/shared/tui-surface";
@@ -771,6 +776,317 @@ describe("two panes at once", () => {
     fireEvent.click(within(tools[0]!).getByRole("button", { name: "Change model" }));
 
     expect(useAppStore.getState().pickerTabId).toBe(TAB);
+  });
+});
+
+/**
+ * One composer per tab id (2026-12-05 per-tab composer plan, step 2).
+ *
+ * `TabSurface` reuses `SessionView` across same-kind tabs (the solo view and a
+ * reused grid slot), so these cases drive a real view through tab switches: the
+ * composer must be remounted by key, keep each tab's own text/range/focus, and
+ * let no late reply cross into another tab.
+ */
+describe("composer ownership per tab (plan step 2)", () => {
+  const A = "tab-a";
+  const B = "tab-b";
+  const TEXT = "alpha\nbravo\ncharlie";
+
+  function sessionTab(id: string, title: string) {
+    return {
+      id,
+      kind: "session" as const,
+      cwd: "C:/work/app",
+      title,
+      sessionFile: null,
+      status: "idle" as const,
+      createdAt: 1,
+      lastActiveAt: 1,
+      model: null,
+    };
+  }
+
+  /** Two same-kind tabs with identical text but different saved ranges. */
+  function seedPair(overrides: Partial<AppStateShape> = {}): void {
+    useAppStore.setState({
+      prefs: { ...DEFAULT_PREFS, drafts: { [A]: TEXT, [B]: TEXT } },
+      tabs: [sessionTab(A, "First session"), sessionTab(B, "Second session")],
+      activeTabId: A,
+      transcripts: {},
+      sessionStates: {},
+      extensionUi: {},
+      tuiSurfaces: {},
+      picker: null,
+      pickerTabId: null,
+      draftHistory: {},
+      historySeed: {},
+      historyBrowse: {},
+      composerDrafts: {
+        [A]: withDraftSelection(createComposerDraft(TEXT), { start: 6, end: 11 }),
+        [B]: withDraftSelection(createComposerDraft(TEXT), { start: 0, end: 5 }),
+      },
+      composerCaretRequests: {},
+      ...overrides,
+    });
+  }
+
+  function deferred<T>() {
+    let resolve!: (value: T) => void;
+    let reject!: (error: unknown) => void;
+    const promise = new Promise<T>((done, fail) => {
+      resolve = done;
+      reject = fail;
+    });
+    return { promise, resolve, reject };
+  }
+
+  it("restores each tab's exact range on A→B→A without focusing", () => {
+    seedPair();
+    const view = render(<SessionView tabId={A} />);
+    const first = screen.getByLabelText("Prompt") as HTMLTextAreaElement;
+    expect(first.value).toBe(TEXT);
+    expect([first.selectionStart, first.selectionEnd]).toEqual([6, 11]);
+    expect(first).not.toHaveFocus();
+
+    act(() => useAppStore.setState({ activeTabId: B }));
+    view.rerender(<SessionView tabId={B} />);
+    const second = screen.getByLabelText("Prompt") as HTMLTextAreaElement;
+    expect(second.value).toBe(TEXT);
+    expect([second.selectionStart, second.selectionEnd]).toEqual([0, 5]);
+    expect(second).not.toHaveFocus();
+
+    act(() => useAppStore.setState({ activeTabId: A }));
+    view.rerender(<SessionView tabId={A} />);
+    const again = screen.getByLabelText("Prompt") as HTMLTextAreaElement;
+    expect([again.selectionStart, again.selectionEnd]).toEqual([6, 11]);
+    expect(again).not.toHaveFocus();
+    expect(useAppStore.getState().composerDrafts[A]?.selection).toEqual({ start: 6, end: 11 });
+  });
+
+  it("does not hand a fresh tab the previous tab's transcript-focus token", () => {
+    seedPair();
+    const view = render(
+      <>
+        <button type="button" data-testid="nav">
+          nav
+        </button>
+        <SessionView tabId={A} />
+      </>,
+    );
+    const nav = screen.getByTestId("nav");
+
+    // The transcript click is the explicit "talk to this session" gesture; an
+    // empty transcript renders its own empty state under the same handler.
+    fireEvent.click(screen.getByText("This session is ready"));
+    expect(screen.getByLabelText("Prompt")).toHaveFocus();
+
+    // The user tabs to navigation and the view switches tabs: the token left
+    // over from A must not pull focus back into B's fresh composer.
+    nav.focus();
+    act(() => useAppStore.setState({ activeTabId: B }));
+    view.rerender(
+      <>
+        <button type="button" data-testid="nav">
+          nav
+        </button>
+        <SessionView tabId={B} />
+      </>,
+    );
+
+    expect(nav).toHaveFocus();
+    expect(screen.getByLabelText("Prompt")).not.toHaveFocus();
+  });
+
+  it("honours a caret request once and does not replay it when the tab returns", async () => {
+    seedPair();
+    const user = userEvent.setup();
+    const view = render(<SessionView tabId={A} />);
+    await user.click(screen.getByLabelText("Prompt"));
+
+    const refined = "refined alpha\nbravo\ncharlie";
+    act(() => {
+      const store = useAppStore.getState();
+      const base = store.draftSnapshot(A);
+      store.applyDraftCandidate(A, {
+        base: { revision: base.revision, attachmentRevision: base.attachmentRevision },
+        candidate: { operationId: "op-1", candidateRevision: 1, text: refined },
+      });
+    });
+
+    const box = screen.getByLabelText("Prompt") as HTMLTextAreaElement;
+    await waitFor(() => expect(box.value).toBe(refined));
+    await waitFor(() => expect(box).toHaveFocus());
+    expect([box.selectionStart, box.selectionEnd]).toEqual([refined.length, refined.length]);
+    expect(useAppStore.getState().composerCaretRequests[A]).toMatchObject({
+      token: 1,
+      applied: true,
+    });
+
+    // Leave and return: the acknowledged request must not focus or move again.
+    act(() => useAppStore.setState({ activeTabId: B }));
+    view.rerender(<SessionView tabId={B} />);
+    act(() => useAppStore.setState({ activeTabId: A }));
+    view.rerender(<SessionView tabId={A} />);
+    const returned = screen.getByLabelText("Prompt") as HTMLTextAreaElement;
+    expect(returned).not.toHaveFocus();
+    expect(returned.value).toBe(refined);
+    expect([returned.selectionStart, returned.selectionEnd]).toEqual([
+      refined.length,
+      refined.length,
+    ]);
+  });
+
+  it("drops a completion reply that arrives after the view switched tabs", async () => {
+    const pending = deferred<{ lines: string[]; cursorLine: number; cursorCol: number } | null>();
+    const handles = installBridge({
+      hostRequest: (input) => {
+        if (input.method === "completion.suggest") {
+          return {
+            prefix: "/",
+            items: [{ value: "/deploy ", label: "/deploy", source: "extension" }],
+          };
+        }
+        if (input.method === "completion.apply") return pending.promise;
+        return {};
+      },
+    });
+    seedPair({
+      prefs: { ...DEFAULT_PREFS, drafts: { [A]: "", [B]: TEXT } },
+      composerDrafts: {
+        [A]: createComposerDraft(""),
+        [B]: withDraftSelection(createComposerDraft(TEXT), { start: 0, end: 5 }),
+      },
+    });
+    const user = userEvent.setup();
+    const view = render(<SessionView tabId={A} />);
+
+    const box = screen.getByLabelText("Prompt");
+    await user.click(box);
+    await user.keyboard("/");
+    await screen.findByTestId("completion-overlay");
+    await user.keyboard("{Enter}");
+
+    // Switch before the host answers the remote apply.
+    act(() => useAppStore.setState({ activeTabId: B }));
+    view.rerender(<SessionView tabId={B} />);
+    await act(async () => {
+      pending.resolve({ lines: ["/deploy "], cursorLine: 0, cursorCol: 8 });
+    });
+
+    expect(useAppStore.getState().prefs.drafts[A]).toBe("/");
+    expect(useAppStore.getState().prefs.drafts[B]).toBe(TEXT);
+    expect(handles.hostRequests.filter((request) => request.method === "prompt")).toHaveLength(0);
+    expect(screen.getByLabelText("Prompt")).toHaveValue(TEXT);
+  });
+
+  it("keeps a refusal on the tab that sent, leaving the other tab's draft alone", async () => {
+    const promptCalls: Array<{ reject: (error: unknown) => void }> = [];
+    installBridge({
+      hostRequest: (input) => {
+        if (input.method === "prompt") {
+          return new Promise((_resolve, reject) => {
+            promptCalls.push({ reject });
+          });
+        }
+        return {};
+      },
+    });
+    seedPair({ prefs: { ...DEFAULT_PREFS, drafts: { [A]: "", [B]: TEXT } } });
+    const user = userEvent.setup();
+    const view = render(<SessionView tabId={A} />);
+
+    const box = screen.getByLabelText("Prompt");
+    await user.click(box);
+    await user.type(box, "please keep me");
+    await user.keyboard("{Enter}");
+    expect(useAppStore.getState().prefs.drafts[A]).toBe("");
+
+    // The host is still deciding while the user looks at the other tab.
+    act(() => useAppStore.setState({ activeTabId: B }));
+    view.rerender(<SessionView tabId={B} />);
+    await waitFor(() => expect(promptCalls).toHaveLength(1));
+
+    await act(async () => promptCalls[0]!.reject(new Error("host refused")));
+
+    await waitFor(() => expect(useAppStore.getState().prefs.drafts[A]).toBe("please keep me"));
+    expect(useAppStore.getState().prefs.drafts[B]).toBe(TEXT);
+    // B's composer is untouched by A's refusal.
+    expect(screen.getByLabelText("Prompt")).toHaveValue(TEXT);
+  });
+
+  it("keeps a multi-line draft, its collapsed paste body and attachment isolated per tab", async () => {
+    const A_BODY = "alpha-body-line\n".repeat(12);
+    const B_BODY = "second-body-line\n".repeat(12);
+    seedPair({
+      prefs: { ...DEFAULT_PREFS, drafts: { [A]: "", [B]: "" } },
+      composerDrafts: {},
+    });
+    const user = userEvent.setup();
+    const view = render(<SessionView tabId={A} />);
+    const boxA = screen.getByLabelText("Prompt") as HTMLTextAreaElement;
+
+    // Real interactions on A: a multi-line prompt, a collapsed large paste at
+    // the end, an image attachment, and an explicit saved range.
+    await user.click(boxA);
+    await user.type(boxA, "alpha{Shift>}{Enter}{/Shift}bravo{Shift>}{Enter}{/Shift}charlie");
+    boxA.setSelectionRange(boxA.value.length, boxA.value.length);
+    fireEvent.paste(boxA, {
+      clipboardData: { files: [], getData: () => A_BODY },
+    });
+    fireEvent.paste(boxA, {
+      clipboardData: { files: [new File([new Uint8Array([7])], "alpha.png")] },
+    });
+    await screen.findByText("alpha.png");
+
+    const draftA = useAppStore.getState().prefs.drafts[A] ?? "";
+    expect(draftA.startsWith("alpha\nbravo\ncharlie")).toBe(true);
+    expect(draftA).toContain("[paste #");
+    expect(draftA).not.toContain("alpha-body-line");
+    boxA.setSelectionRange(6, 11);
+    fireEvent.select(boxA);
+    expect(useAppStore.getState().composerDrafts[A]?.selection).toEqual({ start: 6, end: 11 });
+    const attachmentA = useAppStore.getState().composerDrafts[A]?.attachments[0]?.id;
+    expect(attachmentA).toBeDefined();
+
+    // Switch to B: nothing from A is shown or writable there.
+    act(() => useAppStore.setState({ activeTabId: B }));
+    view.rerender(<SessionView tabId={B} />);
+    const boxB = screen.getByLabelText("Prompt") as HTMLTextAreaElement;
+    expect(boxB).toHaveValue("");
+    expect(screen.queryByText("alpha.png")).toBeNull();
+    await user.click(boxB);
+    await user.type(boxB, "delta{Shift>}{Enter}{/Shift}bravo{Shift>}{Enter}{/Shift}charlie");
+    boxB.setSelectionRange(boxB.value.length, boxB.value.length);
+    fireEvent.paste(boxB, { clipboardData: { files: [], getData: () => B_BODY } });
+    fireEvent.paste(boxB, {
+      clipboardData: { files: [new File([new Uint8Array([8])], "beta.png")] },
+    });
+    await screen.findByText("beta.png");
+    boxB.setSelectionRange(0, 5);
+    fireEvent.select(boxB);
+
+    // A's buffer, paste body and attachment stayed exactly as they were.
+    const state = useAppStore.getState();
+    expect(state.prefs.drafts[A]).toBe(draftA);
+    expect(state.composerDrafts[A]?.selection).toEqual({ start: 6, end: 11 });
+    expect(state.composerDrafts[A]?.attachments.map((entry) => entry.id)).toEqual([attachmentA]);
+    expect(state.expandPastes(A, state.prefs.drafts[A] ?? "")).toContain(A_BODY);
+    expect(state.expandPastes(B, state.prefs.drafts[B] ?? "")).toContain(B_BODY);
+    expect(state.expandPastes(A, state.prefs.drafts[A] ?? "")).not.toContain("second-body-line");
+
+    // Return to A: its text, range, marker and attachment come back; B's do not.
+    act(() => useAppStore.setState({ activeTabId: A }));
+    view.rerender(<SessionView tabId={A} />);
+    const returned = screen.getByLabelText("Prompt") as HTMLTextAreaElement;
+    expect(returned.value).toBe(draftA);
+    expect(returned.value).toContain("[paste #");
+    expect(returned).not.toHaveFocus();
+    expect([returned.selectionStart, returned.selectionEnd]).toEqual([6, 11]);
+    expect(screen.getByText("alpha.png")).toBeInTheDocument();
+    expect(screen.queryByText("beta.png")).toBeNull();
+    expect(useAppStore.getState().composerDrafts[A]?.attachments.map((entry) => entry.id)).toEqual([
+      attachmentA,
+    ]);
   });
 });
 

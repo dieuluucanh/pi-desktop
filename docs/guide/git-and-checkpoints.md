@@ -71,6 +71,28 @@ the tab that happens to be on screen. Selecting a project jumps to its most
 recently active open session; selecting a session selects its project. The panel
 header shows the folder's name beside the menu title; hover it for the full path.
 
+**The commit message is per tab, not per repository.** Two sessions in one
+project keep two different unsent messages, and a tab in another project keeps
+its own. While the selected project and a non-web tab disagree, the commit box
+is hidden instead of showing another project's draft or an empty box that would
+write to the wrong repository; select the tab's project in the sidebar and the
+box returns with that tab's message. The box also waits while a selected tab id
+has not resolved.
+
+Collapsing the rail, switching to Checkpoints and back, or moving the tab through
+solo/grid remounts the box without losing the message or its selection. Amend,
+the options menu, identity consent and a running commit are transient and reset
+on return: re-enter amend explicitly and the last message is prefilled again.
+A successful commit clears only the message that was submitted for that tab,
+and only while it is still unchanged; failure or newer typing keeps it. Closing
+a tab discards its unsent message, while a failed close preserves it.
+
+Commit messages are **renderer memory only**: after a renderer reload or an app
+restart every commit box starts empty, including the project-only fallback.
+Ordinary prompt text in the session composer is the durable draft (persisted
+with the rest of the desktop state); the two lifetimes are deliberately
+different.
+
 _Commit_ stays pressable even when something is missing. It explains what (stage
 something, write a message, set a git identity) only when you press it, as a
 notification, instead of printing a standing warning above the button.

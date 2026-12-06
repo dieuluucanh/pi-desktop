@@ -404,7 +404,10 @@ renderer's Tailwind scan root, so `styles.css` also declares them with
   the active tab when the folder has none — so Welcome shows while the rail keeps
   the project's source control and checkpoints. Selecting a session selects its
   project. The rail is hidden on Settings, Extensions, Connections, Skills and
-  Diagnostics, which get the full width.
+  Diagnostics, which get the full width. The **commit composer** is the one part
+  of the rail that follows the tab instead of the project: its owner, the
+  mismatch rule and its renderer-only lifetime are in
+  `docs/architecture/source-control.md`.
 - **No scope row.** The panel header names the folder in its `title`
   (`RailMenuSpec.scopeTitle`); there is no per-menu project line and no
   _Go to project_ button, because the panel and the sidebar always agree now.
@@ -1130,6 +1133,47 @@ Closing a tab drops its record with the other tab-scoped caches
 `tests/renderer/composer-draft-store.test.tsx` (store, remount, duplicates,
 close-tab cleanup, host-failure restore) and the existing composer/completion
 suites.
+
+### One draft per open tab (2026-12-05)
+
+A tab id, not a repository, pane slot or session-file path, is the draft owner.
+`SessionView` renders the composer with `key={tabId}` in both solo and grid, so a
+switch is a real remount and an in-flight completion from the old surface cannot
+apply to the new one.
+
+- **Component state is transient by design.** Suggestions, the picked completion
+  source, a pending caret and the local send lock reset on remount; text,
+  attachments and selection live in `composerDrafts[tabId]`.
+- **Focus and selection are restored deliberately.** The mount seeds its
+  last-seen `composerFocusToken` from the prop and focuses only on a later
+  increment, so a token carried over from the previous tab cannot pull focus.
+  The saved `selection` is applied without `focus()` and before the mount-time
+  caret sync, and a matching `composerCaretRequests[tabId]` is acknowledged
+  after placement so a remount cannot replay it or clear a newer request.
+- **Hydration never erases recent typing.** `loadPrefs` adopts a whole saved
+  draft map only when there is no local draft record and no history browse;
+  otherwise saved entries are adopted only for untouched ids. The terminal and
+  editor preference replies never adopt `saved.drafts`. `writeComposerDraft`
+  compares against the stored record (not the lazy fallback), so an explicit
+  clear materialises an empty record that wins over later saved text; writing
+  identical content is still a no-op.
+- **Late writers carry their origin.** The expanded editor stores
+  `expandedEditorTabId` and carries it through the OS-editor fallback; image
+  conversion and other deferred work use `captureTabLifetime` /
+  `tabLifetimeIsCurrent` (including `closedTabIds`/`closingTabIds`) so a closed
+  or reused owner cannot receive a result. A successful send clears only the
+  submitted images, never images added to a newer draft.
+- **Close versus restart.** Closing a tab prunes its live record; the persisted
+  `prefs.drafts` text survives (a restored tab can still offer it), while
+  attachments and paste bodies do not. A restart restores prompt text but starts
+  with no live attachments. The commit composer's separate renderer-only slice
+  is documented in `docs/architecture/source-control.md`.
+
+Tests: `tests/renderer/composer.test.tsx` (mount focus, saved selection, caret
+acknowledgement, stale completion after unmount/focus move, image lifecycle),
+`tests/renderer/composer-draft-store.test.tsx` (hydration and echoes),
+`tests/renderer/expanded-editor.test.tsx` (origin capture) and the real-window
+`tests/e2e/composer-drafts.spec.ts`.
 
 ### Atomic snapshot capture and CAS application (2026-11-22, row 19)
 

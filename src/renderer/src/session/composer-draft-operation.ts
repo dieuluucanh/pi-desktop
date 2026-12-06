@@ -86,6 +86,12 @@ export interface ComposerCaretRequest {
   token: number;
   text: string;
   caret: number;
+  /**
+   * The composer that owns this token already placed it. A remount must not
+   * replay the placement (and so must not steal focus again), while a newer
+   * request keeps a higher token and still applies.
+   */
+  applied?: boolean;
 }
 
 /**

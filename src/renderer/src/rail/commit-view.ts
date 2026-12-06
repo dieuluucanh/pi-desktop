@@ -52,6 +52,11 @@ export function commitReadiness(
   if (message.trim().length === 0) {
     return { canCommit: false, reason: "Write a commit message." };
   }
+  if (message.length > MAX_COMMIT_MESSAGE) {
+    // Refuse before `src/shared/git.ts` would truncate the text: a commit that
+    // silently loses the end of its message is worse than a refused click.
+    return { canCommit: false, reason: "The commit message is longer than the limit." };
+  }
   return { canCommit: true, reason: null };
 }
 

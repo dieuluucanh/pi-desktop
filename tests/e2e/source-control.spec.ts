@@ -158,6 +158,23 @@ async function waitForDiffContent(window: Page): Promise<void> {
 }
 
 /**
+ * Escape belongs to the dialog only once its focus scope has mounted. The
+ * content text can be in the DOM one effect earlier, and a key pressed in that
+ * gap is silently lost. Wait for focus to land inside, then press it.
+ */
+async function waitForDiffDialogFocus(window: Page): Promise<void> {
+  await expect
+    .poll(
+      () =>
+        window.evaluate(() =>
+          Boolean(document.activeElement?.closest('[data-testid="diff-dialog"]')),
+        ),
+      { timeout: 10_000 },
+    )
+    .toBe(true);
+}
+
+/**
  * The geometry of every completed interval, as a stable string. Rows above the
  * last loaded row must not change when the next page is appended.
  */
@@ -512,6 +529,7 @@ test.describe("source control", () => {
     await app.window.keyboard.press("Enter");
     await expect(app.window.getByTestId("diff-dialog")).toBeVisible({ timeout: 20_000 });
     await waitForDiffContent(app.window);
+    await waitForDiffDialogFocus(app.window);
     await app.window.keyboard.press("Escape");
     await expect(app.window.getByTestId("diff-dialog")).toHaveCount(0);
 
@@ -526,6 +544,7 @@ test.describe("source control", () => {
     await app.window.keyboard.press("Enter");
     await expect(app.window.getByTestId("diff-dialog")).toBeVisible({ timeout: 20_000 });
     await waitForDiffContent(app.window);
+    await waitForDiffDialogFocus(app.window);
     await app.window.keyboard.press("Escape");
     await expect(app.window.getByTestId("diff-dialog")).toHaveCount(0);
   });

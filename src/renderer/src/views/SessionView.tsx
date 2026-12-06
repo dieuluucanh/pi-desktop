@@ -881,7 +881,13 @@ export function SessionView({ tabId }: { tabId: string }) {
               ) : null}
               <ComposerRefinementStatus operation={composerOperation} />
               <Composer
+                // One composer per tab id: `TabSurface` reuses this view across
+                // same-kind tabs (solo and a reused grid slot), so the key makes
+                // a switch a real remount. Menus, a picked source, a pending
+                // caret and the local send lock then belong to one tab only.
+                key={active.id}
                 tabId={active.id}
+                focused={paneFocused}
                 running={active.status === "running"}
                 enabled={active.status !== "crashed" && active.status !== "failed"}
                 sleeping={active.status === "stopped"}

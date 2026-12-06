@@ -248,6 +248,20 @@ The composer is a plain text area with Pi’s autocomplete contract:
   interrupted text into the composer — the same recipe terminal Pi uses.
 - Drafts are kept per tab, so switching tabs or restarting the app does not lose
   an unfinished prompt.
+- **Each tab owns its draft.** The text (newlines included), attachments and the
+  last caret/range belong to that tab's id — not to the repository, pane slot or
+  session file. Two sessions in one project therefore never see each other's
+  prompt. Returning by the tab strip or the tab shortcuts restores the exact text
+  and selection without stealing focus. A docked review/permission dialog, a
+  pane move, a grid re-layout, a rail collapse or a menu switch remounts the
+  composer without losing the draft; only closing the tab discards the live
+  record.
+- Prompt text is persisted with the rest of the desktop state after a short
+  debounce, so a restart restores it. Attachments and collapsed paste bodies are
+  renderer memory: after a restart the marker says its content is gone. A host
+  restart inside the same tab is not a new draft owner.
+- Completion menus, the picked completion source and an interrupted send are
+  transient, not part of the draft: a remount starts them clear.
 - `↑` recalls prompts already sent in this tab, newest first, once the caret is
   on the first **displayed** row — a long soft-wrapped prompt moves the caret up
   one row at a time first; `↓` mirrors this from the last displayed row and
