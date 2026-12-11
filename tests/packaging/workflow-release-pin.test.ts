@@ -85,18 +85,15 @@ describe("release pin gate", () => {
     expect(checkReleasePin({ package: "other", version: "1.0.0" }).length).toBeGreaterThan(0);
   });
 
-  it("reads the repository lock and reports the shipped development pin as blocked", () => {
-    // The gate must be exercised against the actual tracked lock: it exists,
-    // is a development pin today, and is therefore not shippable yet.
+  it("reads the repository lock and accepts the shipped release pin", () => {
+    // The gate must be exercised against the actual tracked lock: it is a
+    // published release pin now, so it is shippable.
     const result = verifyReleasePin({ root: repoRoot });
     expect(result.lockPath.endsWith("workflow.lock.json")).toBe(true);
-    expect(result.ok).toBe(false);
-    expect(result.version).toBe("0.17.10-dev.0");
-    expect(result.sourceKind).toBe("tarball");
-    // The remediation must name the real next step instead of guessing.
-    expect(result.problems.join("\n")).toMatch(
-      /publish the Workflow package and re-pin the release/,
-    );
+    expect(result.ok).toBe(true);
+    expect(result.version).toBe("0.21.0");
+    expect(result.sourceKind).toBe("release");
+    expect(result.problems).toEqual([]);
   });
 
   it("passes for a release-kind lock file on disk", () => {
@@ -143,14 +140,17 @@ describe("workflow release gate wiring", () => {
     }
   });
 
-  it("stages offline so a clean checkout needs no network or author cache", () => {
-    const stage = "npm run workflow:stage -- --offline";
+  it("fetches the pinned release artifact in ordinary and release CI", () => {
+    const stage = "npm run workflow:stage";
     expect(checksYaml.split(stage).length - 1).toBe(2);
     expect(releaseYaml.split(stage).length - 1).toBe(3);
+    // A release pin has no tracked tarball, so offline staging is not an option.
+    expect(checksYaml).not.toMatch(/workflow:stage -- --offline/);
+    expect(releaseYaml).not.toMatch(/workflow:stage -- --offline/);
   });
 
   it("keeps ordinary checks free of the release-only gate", () => {
-    // Development CI and private E2E intentionally use the tracked dev pin.
+    // Ordinary CI stages the release pin but does not run the release-only gate.
     expect(checksYaml).not.toMatch(/workflow:release:verify/);
   });
 });

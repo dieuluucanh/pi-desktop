@@ -183,7 +183,15 @@ describe("Workflow bundle staging", () => {
   }, 180_000);
 });
 
-describe("tarball-kind pin portability", () => {
+// The repository pins a published release now; these cases still cover the
+// supported tarball-kind layout and run again if a pin ever goes back to it.
+const repoPinKind = (
+  JSON.parse(readFileSync(join(repoRoot, WORKFLOW_LOCK_FILE), "utf8")) as {
+    source: { kind: string };
+  }
+).source.kind;
+
+describe.skipIf(repoPinKind !== "tarball")("tarball-kind pin portability", () => {
   it("stages a clean root from only the lock and the tracked artifact, offline", async () => {
     // A tarball-kind lock is only reproducible if the artifact travels with the
     // lock. Simulate a clean checkout: a fresh root with the repository lock and

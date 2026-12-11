@@ -17,8 +17,8 @@
 - [`releases/v0.13.0.md`](releases/v0.13.0.md) — v0.13.0 release notes (prepared, not
   yet published: composer and commit drafts, fenced prompt refinement, the expanded Git
   rail and commit graph, zoom-aware web-tab bounds, session footer and status dots),
-  install table, known limitations and verification status. The release is blocked by
-  the development Workflow pin.
+  install table, known limitations and verification status. Ships
+  `@dieulc/workflow` 0.21.0.
 - [`releases/v0.12.0.md`](releases/v0.12.0.md) — v0.12.0 release notes (managed file
   attachments and document extraction, the generic extension contribution contract and
   related sessions, the experimental Orchestrator, one working bar and mode cycle, prompt

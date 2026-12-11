@@ -255,7 +255,7 @@ jobs:
       - name: Stage and verify the Workflow bundle
         run: |
           set -euo pipefail
-          npm run workflow:stage -- --offline
+          npm run workflow:stage
           npm run workflow:verify -- --offline --require-dev
 
       - name: Fetch the bundled runtime
@@ -412,7 +412,7 @@ jobs:
       - name: Stage and verify the Workflow bundle
         run: |
           set -euo pipefail
-          npm run workflow:stage -- --offline
+          npm run workflow:stage
           npm run workflow:verify -- --offline --require-dev
 
       # Fetch order matters: `runtime:fetch` writes `resources/runtime/bin` for
@@ -662,7 +662,7 @@ jobs:
       - name: Stage and verify the Workflow bundle
         run: |
           set -euo pipefail
-          npm run workflow:stage -- --offline
+          npm run workflow:stage
           npm run workflow:verify -- --offline --require-dev
 
       # Same ordering rule as linux: foreign x64 first without shims, host arm64
@@ -696,22 +696,29 @@ jobs:
           x64_node="$x64_app/Contents/Resources/runtime/node/darwin-x64/bin/node"
 
           npm run workflow:package:verify -- \
-            --resources "$arm_app/Contents/Resources" --platform darwin --arch arm64
+            --resources "$arm_app/Contents/Resources" \
+            --platform darwin --arch arm64
 
-          # afterPack prunes each bundle to its own runtime. The x64 app's node is
-          # a thin x64 binary: it only runs under Rosetta, which the hosted image
-          # does not install. Verify the bundle content either way.
+          # afterPack prunes each bundle to its own runtime. The x64 app's
+          # node is a thin x64 binary: it only runs under Rosetta, which the
+          # hosted image does not install. Verify the bundle content either way.
           test -f "$x64_node"
           if arch -x86_64 /usr/bin/true >/dev/null 2>&1; then
             arch -x86_64 "$x64_node" --version
             npm run workflow:package:verify -- \
-              --resources "$x64_app/Contents/Resources" --platform darwin --arch x64 \
+              --resources "$x64_app/Contents/Resources" \
+              --platform darwin --arch x64 \
               --timeout 180000
           else
-            echo "::warning::Rosetta is unavailable; x64 Workflow bundle verified with the arm64 interpreter"
-            echo "x64 Workflow bundle: arm64 interpreter; its own darwin-x64 node was present but not executed" >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning::Rosetta is unavailable; x64 Workflow bundle" \
+              "verified with the arm64 interpreter"
+            {
+              echo "x64 Workflow bundle: arm64 interpreter;"
+              echo "its own darwin-x64 node was present but not executed"
+            } >> "$GITHUB_STEP_SUMMARY"
             npm run workflow:package:verify -- \
-              --resources "$x64_app/Contents/Resources" --platform darwin --arch x64 \
+              --resources "$x64_app/Contents/Resources" \
+              --platform darwin --arch x64 \
               --timeout 180000 --node "$arm_node"
           fi
 

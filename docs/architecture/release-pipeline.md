@@ -74,16 +74,12 @@ before their build step and rejects a development pin:
 - the release source must carry an http(s) URL, a tag and a `sha512-` integrity,
   and must not carry a local repo-relative path.
 
-The repository currently pins a **repository-tracked development tarball**
-(`resources/workflow/dieulc-workflow-0.17.10-dev.0.tgz`, the single `.gitignore`
-exception) so a clean checkout and CI can stage offline. That pin is for
-development and private E2E only: the gate intentionally fails, so no `v*`
-release is permitted until a separate, authorized release-preparation changeset
-publishes the Workflow package, re-pins a genuine release URL/version/integrity
-through `workflow:lock`, re-runs staging, verification and packaged acceptance,
-and reverts the offline staging flags where fetching is required. Packaged
-acceptance and release records must report the actual bundled Workflow version
-and source kind from verified metadata.
+The repository pins `@dieulc/workflow@0.21.0` from the public npm tarball, so
+the gate accepts the tracked lock. `workflow:stage` now fetches that URL in CI
+(the offline staging flags were removed with the re-pin); a developer without
+network can still pass `--tarball <file>` for a local copy. Packaged acceptance
+and release records must report the actual bundled Workflow version and source
+kind from verified metadata.
 
 `workflow:package:verify` (`scripts/verify-packaged-workflow.mjs`) runs the
 packaged bytes: the bundled Node, the unpacked host bundle and a clean profile,

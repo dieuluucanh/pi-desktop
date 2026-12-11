@@ -16,10 +16,9 @@ skills, themes and settings are managed through a UI, using the **same
 > workflow, source-control and reliability release. Composer and commit drafts, fenced
 > prompt refinement, the expanded Git rail with a paginated commit graph, zoom-aware
 > web-tab bounds, a fixed-height session footer and extension-aware status dots. The
-> bundled Pi SDK is 1.7.0 and the bundled Workflow is 0.17.10-dev.0, a development pin
-> that blocks the release gate. Windows, Linux and macOS installers are built and
-> published from CI on a version tag; Windows is the primary artefact, macOS and Linux
-> are beta, and builds are unsigned. Known limitations and the deferred backlog are
+> bundled Pi SDK is 1.7.0 and the bundled Workflow is 0.21.0. Windows, Linux and macOS
+> installers are built and published from CI on a version tag; Windows is the primary
+> artefact, macOS and Linux are beta, and builds are unsigned. Known limitations and the deferred backlog are
 > recorded in [docs/releases/v0.13.0.md](docs/releases/v0.13.0.md) and
 > [docs/product/backlog.md](docs/product/backlog.md).
 >
