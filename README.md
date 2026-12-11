@@ -5,22 +5,22 @@
 [Website](https://dieuluucanh.github.io/pi-desktop/) ·
 [Installation](https://dieuluucanh.github.io/pi-desktop/#installation) ·
 [Documentation](https://dieuluucanh.github.io/pi-desktop/docs/) ·
-[Release notes](https://dieuluucanh.github.io/pi-desktop/releases/v0.12.0/)
+[Release notes](https://dieuluucanh.github.io/pi-desktop/releases/v0.13.0/)
 
 A desktop app for the [Pi coding agent](https://pi.dev) — no terminal, no global
 installs. Projects, sessions, chat, providers, models, extensions, packages,
 skills, themes and settings are managed through a UI, using the **same
 `~/.pi/agent` profile as terminal Pi**, so the two are interchangeable.
 
-> **Status:** v0.12.0 — the eleventh public release, a workspace and extension release.
-> Managed file attachments and document extraction; the generic extension contribution
-> contract, related sessions and the experimental Orchestrator; one working bar with a
-> mode cycle; prompt refinement; a full-width editor, rail scroll memory and native
-> commit-message generation; and session-reliability fixes. The bundled Pi SDK is 1.7.0
-> and the bundled Workflow is 0.17.5. Windows, Linux and macOS installers are built and
+> **Status:** v0.13.0 (prepared, not yet published) — the twelfth public release, a
+> workflow, source-control and reliability release. Composer and commit drafts, fenced
+> prompt refinement, the expanded Git rail with a paginated commit graph, zoom-aware
+> web-tab bounds, a fixed-height session footer and extension-aware status dots. The
+> bundled Pi SDK is 1.7.0 and the bundled Workflow is 0.17.10-dev.0, a development pin
+> that blocks the release gate. Windows, Linux and macOS installers are built and
 > published from CI on a version tag; Windows is the primary artefact, macOS and Linux
 > are beta, and builds are unsigned. Known limitations and the deferred backlog are
-> recorded in [docs/releases/v0.12.0.md](docs/releases/v0.12.0.md) and
+> recorded in [docs/releases/v0.13.0.md](docs/releases/v0.13.0.md) and
 > [docs/product/backlog.md](docs/product/backlog.md).
 >
 > **Pi for Office is an optional integration.** It installs from Extensions →

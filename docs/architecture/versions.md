@@ -91,11 +91,15 @@ never installs those dependencies. `docs/` remains the single docs source and
 ## Bundled Workflow extension
 
 `@dieulc/workflow` is bundled by path, not an app dependency pin.
-`resources/workflow.lock.json` pins **0.17.5** from the public npm tarball
-(`https://registry.npmjs.org/@dieulc/workflow/-/workflow-0.17.5.tgz`), with the
-per-file sha256 manifest and the sha512 integrity checked by
-`npm run workflow:stage` / `workflow:verify`. CI stages the artifact after the
-host build and verifies both staged copies before packaging.
+`resources/workflow.lock.json` currently pins **0.17.10-dev.0** from the
+repository-tracked development tarball
+(`resources/workflow/dieulc-workflow-0.17.10-dev.0.tgz`), with the per-file
+sha256 manifest and the sha512 integrity checked by `npm run workflow:stage` /
+`workflow:verify`. CI stages the artifact after the host build and verifies both
+staged copies before packaging. A `v*` release is refused while this is a
+development pin: `workflow:release:verify` requires `source.kind: "release"`, a
+non-development version and an http(s) release URL (see
+`docs/architecture/release-pipeline.md`).
 
 ## Published extension (independent version)
 
