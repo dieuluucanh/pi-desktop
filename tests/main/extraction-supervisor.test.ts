@@ -213,6 +213,45 @@ describe("extraction supervisor", () => {
     expect(h.removed).toContain("/tmp/extract/job-1");
   });
 
+  it("retries a transient temp-dir delete instead of leaving the job directory behind", async () => {
+    // A just-killed worker can keep its cwd/staging handle for a few ms, so the
+    // recursive delete fails with EBUSY on Windows under load; the disposable
+    // directory has to be gone before the job's promise settles.
+    const attempts: string[] = [];
+    const h = deps(new FakeChild(), {
+      removeTempDir: async (path) => {
+        attempts.push(path);
+        if (attempts.length < 3) throw Object.assign(new Error("busy"), { code: "EBUSY" });
+      },
+    });
+    const supervisor = createExtractionSupervisor(h.deps);
+    await expect(supervisor.extract({ request, bytes })).resolves.toEqual(proposalResult);
+    expect(attempts).toEqual(["/tmp/extract/job-1", "/tmp/extract/job-1", "/tmp/extract/job-1"]);
+  });
+
+  it("does not retry a permanent delete failure and keeps the job's error code", async () => {
+    const attempts: string[] = [];
+    const h = deps(new FakeChild({ silent: true }), {
+      deadlineMs: 20,
+      removeTempDir: async (path) => {
+        attempts.push(path);
+        throw Object.assign(new Error("denied"), { code: "EIO" });
+      },
+    });
+    const supervisor = createExtractionSupervisor(h.deps);
+    await expect(supervisor.extract({ request, bytes })).rejects.toMatchObject({ code: "timeout" });
+    expect(attempts).toEqual(["/tmp/extract/job-1"]);
+  });
+
+  it("disposes a job once when the deadline and the caller both clean up", async () => {
+    const h = deps(new FakeChild({ silent: true }), { deadlineMs: 20 });
+    const supervisor = createExtractionSupervisor(h.deps);
+    await expect(supervisor.extract({ request, bytes })).rejects.toMatchObject({ code: "timeout" });
+    expect(h.killed).toEqual([4242]);
+    expect(h.removed).toEqual(["/tmp/extract/job-1"]);
+    expect(supervisor.stats()).toEqual({ active: 0, queued: 0 });
+  });
+
   it("kills a worker whose RSS exceeds the ceiling", async () => {
     const h = deps(new FakeChild({ silent: true }), {
       deadlineMs: 5_000,

@@ -8,8 +8,9 @@
  * unit-testable; the Node adapter lives in `extraction-node.ts`.
  *
  * A killed/failed job never yields partial content: the promise rejects and the
- * temp directory is always removed. This is a resource boundary, not an OS
- * sandbox.
+ * temp directory is always removed — including the handle-release window a
+ * just-killed worker leaves on Windows (see `removeJobDir`). This is a resource
+ * boundary, not an OS sandbox.
  */
 
 import {
@@ -109,7 +110,17 @@ interface RunningJob {
   readonly pending: Map<number, PendingResponse>;
   outputBytes: number;
   settled: boolean;
+  /** Set by the first disposal; later callers await the same cleanup. */
+  cleanup: Promise<void> | null;
 }
+
+/**
+ * Recursive-delete failures that mean "not yet", not "never": a worker that was
+ * just killed can keep its cwd and staging-file handle for a few milliseconds.
+ */
+const RETRYABLE_DELETE_CODES = new Set(["EBUSY", "EPERM", "ENOTEMPTY", "EACCES"]);
+/** Bounded linear backoff (~1.6 s in total) for a transient delete failure. */
+const DELETE_RETRY_DELAYS_MS = [0, 25, 50, 100, 200, 400, 800] as const;
 
 export function createExtractionSupervisor(deps: ExtractionSupervisorDeps): ExtractionSupervisor {
   const maxJobs = deps.maxJobs ?? EXTRACTION_BUDGETS.globalJobs;
@@ -141,6 +152,31 @@ export function createExtractionSupervisor(deps: ExtractionSupervisorDeps): Extr
   const makeTempDir = deps.makeTempDir;
   const removeTempDir = deps.removeTempDir;
 
+  /**
+   * Removes one disposable per-job directory, retrying the transient failure a
+   * just-killed worker causes. `killTree` is a hard kill (taskkill /F,
+   * SIGKILL), so the child cannot run its own cleanup and the OS may still hold
+   * its cwd/staging handle when this runs: the delete then fails with EBUSY on
+   * Windows and the `job-*` directory survives. Under the parallel full-suite
+   * load that leftover is what made
+   * tests/main/extraction-worker.integration.test.ts fail its "no temp state"
+   * assertion; the observed EBUSY clears within ~100 ms, so a short retry is
+   * enough. A terminal failure is swallowed on purpose: cleanup must never mask
+   * the job's own error code.
+   */
+  const removeJobDir = async (path: string): Promise<void> => {
+    for (const delay of DELETE_RETRY_DELAYS_MS) {
+      if (delay > 0) await new Promise<void>((resolve) => schedule(delay, resolve));
+      try {
+        await removeTempDir(path);
+        return;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException | undefined)?.code ?? "";
+        if (!RETRYABLE_DELETE_CODES.has(code)) return;
+      }
+    }
+  };
+
   let nextId = 1;
   const running = new Set<RunningJob>();
   const queue: Array<() => void> = [];
@@ -160,6 +196,30 @@ export function createExtractionSupervisor(deps: ExtractionSupervisorDeps): Extr
       const start = queue.shift();
       start?.();
     }
+  };
+
+  /**
+   * Ends one job: rejects whatever is still pending, kills the worker and
+   * removes its disposable directory. Idempotent, and the returned promise
+   * covers the whole cleanup — callers (and so the job's own promise) never
+   * settle before the temp directory is gone.
+   */
+  const disposeJob = (job: RunningJob, code?: ExtractionSupervisorErrorCode): Promise<void> => {
+    if (job.cleanup) return job.cleanup;
+    job.settled = true;
+    job.cancelDeadline();
+    job.cancelRss();
+    running.delete(job);
+    for (const entry of job.pending.values()) {
+      entry.reject(new ExtractionSupervisorError(code ?? "unavailable"));
+    }
+    job.pending.clear();
+    job.cleanup = (async () => {
+      await killTree(job.child.pid).catch(() => undefined);
+      await removeJobDir(job.tempDir);
+      releaseSlot();
+    })();
+    return job.cleanup;
   };
 
   const startWorker = async (): Promise<RunningJob> => {
@@ -185,7 +245,7 @@ export function createExtractionSupervisor(deps: ExtractionSupervisorDeps): Extr
         windowsHide: true,
       });
     } catch {
-      await removeTempDir(tempDir).catch(() => undefined);
+      await removeJobDir(tempDir);
       return reject("unavailable");
     }
     const pending = new Map<number, PendingResponse>();
@@ -197,31 +257,18 @@ export function createExtractionSupervisor(deps: ExtractionSupervisorDeps): Extr
       cancelRss: () => {},
       outputBytes: 0,
       settled: false,
+      cleanup: null,
     };
     running.add(job);
-    const settle = async (code?: ExtractionSupervisorErrorCode): Promise<void> => {
-      if (job.settled) return;
-      job.settled = true;
-      job.cancelDeadline();
-      job.cancelRss();
-      running.delete(job);
-      for (const entry of pending.values()) {
-        entry.reject(new ExtractionSupervisorError(code ?? "unavailable"));
-      }
-      pending.clear();
-      await killTree(child.pid).catch(() => undefined);
-      await removeTempDir(tempDir).catch(() => undefined);
-      releaseSlot();
-    };
-    child.on("exit", () => void settle("unavailable"));
-    child.on("error", () => void settle("internal_error"));
-    job.cancelDeadline = schedule(deadlineMs, () => void settle("timeout"));
+    child.on("exit", () => void disposeJob(job, "unavailable"));
+    child.on("error", () => void disposeJob(job, "internal_error"));
+    job.cancelDeadline = schedule(deadlineMs, () => void disposeJob(job, "timeout"));
     job.cancelRss = schedule(rssSampleMs, function sample(): void {
       if (job.settled || child.pid === null) return;
       void readRss(child.pid)
         .then((rss) => {
           if (job.settled || rss === null) return;
-          if (rss > maxRssBytes) void settle("limit_exceeded");
+          if (rss > maxRssBytes) void disposeJob(job, "limit_exceeded");
           else job.cancelRss = schedule(rssSampleMs, sample);
         })
         .catch(() => {
@@ -235,17 +282,17 @@ export function createExtractionSupervisor(deps: ExtractionSupervisorDeps): Extr
       const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
       job.outputBytes += Buffer.byteLength(text, "utf8");
       if (job.outputBytes > maxStreamBytes) {
-        void settle("output_too_large");
+        void disposeJob(job, "output_too_large");
         return;
       }
       const decoded = decoder.push(text);
       if (decoded.tooLarge) {
-        void settle("frame_too_large");
+        void disposeJob(job, "frame_too_large");
         return;
       }
       for (const value of decoded.frames) {
         if (value === null) {
-          void settle("protocol");
+          void disposeJob(job, "protocol");
           return;
         }
         const frame = value as Partial<ExtractionWorkerResponseFrame>;
@@ -255,7 +302,7 @@ export function createExtractionSupervisor(deps: ExtractionSupervisorDeps): Extr
           typeof frame.id !== "number" ||
           typeof frame.ok !== "boolean"
         ) {
-          void settle("protocol");
+          void disposeJob(job, "protocol");
           return;
         }
         const entry = pending.get(frame.id);
@@ -366,16 +413,7 @@ export function createExtractionSupervisor(deps: ExtractionSupervisorDeps): Extr
       return validated;
     } finally {
       // The worker has no reason to stay alive between jobs.
-      job.settled = true;
-      job.cancelDeadline();
-      job.cancelRss();
-      running.delete(job);
-      await killTree(job.child.pid).catch(() => undefined);
-      await removeTempDir(job.tempDir).catch(() => undefined);
-      for (const entry of job.pending.values())
-        entry.reject(new ExtractionSupervisorError("unavailable"));
-      job.pending.clear();
-      releaseSlot();
+      await disposeJob(job);
     }
   };
 
@@ -393,13 +431,7 @@ export function createExtractionSupervisor(deps: ExtractionSupervisorDeps): Extr
         }
         return hello;
       } finally {
-        job.settled = true;
-        job.cancelDeadline();
-        job.cancelRss();
-        running.delete(job);
-        await killTree(job.child.pid).catch(() => undefined);
-        await removeTempDir(job.tempDir).catch(() => undefined);
-        releaseSlot();
+        await disposeJob(job);
       }
     },
     inventory: (input) => call("inventory", input, validateExtractionInventory),
@@ -407,14 +439,7 @@ export function createExtractionSupervisor(deps: ExtractionSupervisorDeps): Extr
     stats: () => ({ active: running.size, queued: queue.length }),
     dispose: () => {
       disposed = true;
-      for (const job of [...running]) {
-        job.settled = true;
-        job.cancelDeadline();
-        job.cancelRss();
-        void killTree?.(job.child.pid).catch(() => undefined);
-        void removeTempDir?.(job.tempDir).catch(() => undefined);
-      }
-      running.clear();
+      for (const job of [...running]) void disposeJob(job, "unavailable");
       for (const start of queue.splice(0)) start();
     },
   };

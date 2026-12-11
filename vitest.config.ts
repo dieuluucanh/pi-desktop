@@ -10,6 +10,18 @@ import { defineConfig } from "vitest/config";
  */
 export default defineConfig({
   test: {
+    // Bound the pool. Default is `cpus - 1` (15 forked workers on a 16-core
+    // machine), and *every* one of them imports the full test graph — jsdom, the
+    // React tree, the Pi SDK — at startup. Vitest's worker-start budget is
+    // hard-coded (`START_TIMEOUT = 60_000`, `WORKER_START_TIMEOUT = 90_000` in
+    // `vitest/dist/chunks/cli-api`), so it cannot be widened: on a machine that is
+    // already busy (the full suite run next to another checkout's suite) a cold
+    // worker could not report `started` inside 60 s and the run aborted with
+    // "[vitest-pool-runner]: Timeout waiting for worker to respond", failing
+    // tests that pass on their own (e.g. tests/renderer/web-tab-view.test.tsx).
+    // Fewer concurrent workers means less CPU/memory contention, so each cold
+    // start finishes well inside that fixed budget; a real hang still fails.
+    maxWorkers: 8,
     // Coverage spans both projects (`npm run test:coverage`); the thresholds are
     // enforced in plan step 25 and run in CI (`checks.yml`, coverage job).
     coverage: {
