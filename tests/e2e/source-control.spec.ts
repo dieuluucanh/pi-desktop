@@ -530,7 +530,9 @@ test.describe("source control", () => {
     await expect(app.window.getByTestId("diff-dialog")).toBeVisible({ timeout: 20_000 });
     await waitForDiffContent(app.window);
     await waitForDiffDialogFocus(app.window);
-    await app.window.keyboard.press("Escape");
+    // The dialog's own close button is deterministic; Escape can be consumed by
+    // the editor inside the dialog.
+    await app.window.getByRole("button", { name: "Close diff" }).click();
     await expect(app.window.getByTestId("diff-dialog")).toHaveCount(0);
 
     for (let step = 0; step < 18; step += 1) await resize.press("ArrowLeft");
@@ -545,7 +547,7 @@ test.describe("source control", () => {
     await expect(app.window.getByTestId("diff-dialog")).toBeVisible({ timeout: 20_000 });
     await waitForDiffContent(app.window);
     await waitForDiffDialogFocus(app.window);
-    await app.window.keyboard.press("Escape");
+    await app.window.getByRole("button", { name: "Close diff" }).click();
     await expect(app.window.getByTestId("diff-dialog")).toHaveCount(0);
   });
 

@@ -570,7 +570,11 @@ function applyDelta(
 }
 
 /** Replaces a message's content with the authoritative `message_end` payload. */
-function finishMessage(state: TranscriptState, message: unknown): TranscriptState {
+function finishMessage(
+  state: TranscriptState,
+  message: unknown,
+  attachment: { attachmentTurnId?: string; attachmentAttemptId?: string } = {},
+): TranscriptState {
   // Hidden context never entered the transcript, so its end must not close (or
   // append) anything: `message_start` was skipped, leaving `openMessageId` for
   // whatever real message is still streaming. Falling through here would apply
@@ -590,12 +594,12 @@ function finishMessage(state: TranscriptState, message: unknown): TranscriptStat
     return appendItem(state, {
       kind: "message",
       id: id || nextId("msg"),
-      message: messageFromSdk(message, id || undefined),
+      message: { ...messageFromSdk(message, id || undefined), ...attachment },
     });
   }
   const item = state.items[resolvedIndex];
   if (item?.kind !== "message") return { ...state, openMessageId: null };
-  const authoritative = messageFromSdk(message, item.id);
+  const authoritative = { ...messageFromSdk(message, item.id), ...attachment };
   const items = [...state.items];
   items[resolvedIndex] = {
     kind: "message",
@@ -806,7 +810,14 @@ export function reduceSessionEvents(
           next = finishBashMessage(next, payload.message);
           break;
         }
-        next = finishMessage(next, payload.message);
+        {
+          const attachmentTurnId = asString(payload.attachmentTurnId);
+          const attachmentAttemptId = asString(payload.attachmentAttemptId);
+          next = finishMessage(next, payload.message, {
+            ...(isAttachmentId(attachmentTurnId) ? { attachmentTurnId } : {}),
+            ...(isAttachmentId(attachmentAttemptId) ? { attachmentAttemptId } : {}),
+          });
+        }
         if (asString(asRecord(payload.message).stopReason) === "aborted") {
           next = sweepUnfinishedTools(next);
         }

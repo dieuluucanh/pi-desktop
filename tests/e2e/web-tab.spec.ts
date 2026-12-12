@@ -329,7 +329,20 @@ test("keeps the native review view inside its tab at every display zoom", async 
   });
   await expect(launched.window.getByTestId("rail-strip")).toBeVisible();
 
+  const dismissToasts = async (): Promise<void> => {
+    const toasts = launched.window.locator("[data-sonner-toast]");
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      const count = await toasts.count();
+      if (count === 0) return;
+      // A toast is a top-layer overlay: the native view is correctly hidden
+      // while one is up, so clear it before sampling geometry.
+      await toasts.first().locator("[data-close-button]").click();
+      await expect(toasts).toHaveCount(count - 1, { timeout: 5_000 });
+    }
+  };
+
   const expectAligned = async (factor: number): Promise<void> => {
+    await dismissToasts();
     await expect
       .poll(
         async () => {

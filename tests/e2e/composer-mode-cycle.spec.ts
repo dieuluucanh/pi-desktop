@@ -169,7 +169,10 @@ function modeText(current: FakeApp) {
 }
 
 test("click and Tab walk the same cycle and the label follows published state", async () => {
-  app = await launchFakeApp({ launch: { extensions: { "mode-cycle.js": MODE_EXTENSION } } });
+  app = await launchFakeApp({
+    settings: { extensions: ["-builtin:workflow"] },
+    launch: { extensions: { "mode-cycle.js": MODE_EXTENSION } },
+  });
   await openSession(app);
 
   const button = modeText(app);
@@ -203,7 +206,10 @@ test("click and Tab walk the same cycle and the label follows published state", 
 });
 
 test("clicking the control preserves the prompt draft and caret", async () => {
-  app = await launchFakeApp({ launch: { extensions: { "mode-cycle.js": MODE_EXTENSION } } });
+  app = await launchFakeApp({
+    settings: { extensions: ["-builtin:workflow"] },
+    launch: { extensions: { "mode-cycle.js": MODE_EXTENSION } },
+  });
   await openSession(app);
 
   const prompt = app.window.getByLabel("Prompt", { exact: true });
@@ -222,7 +228,10 @@ test("clicking the control preserves the prompt draft and caret", async () => {
 });
 
 test("the control is keyboard reachable, does not trap focus and does not overlap text", async () => {
-  app = await launchFakeApp({ launch: { extensions: { "mode-cycle.js": MODE_EXTENSION } } });
+  app = await launchFakeApp({
+    settings: { extensions: ["-builtin:workflow"] },
+    launch: { extensions: { "mode-cycle.js": MODE_EXTENSION } },
+  });
   await openSession(app);
 
   const button = modeText(app);
@@ -296,7 +305,10 @@ test("the control is keyboard reachable, does not trap focus and does not overla
 });
 
 test("the chevron opens upward and selecting a mode runs its referenced action", async () => {
-  app = await launchFakeApp({ launch: { extensions: { "mode-cycle.js": MODE_EXTENSION } } });
+  app = await launchFakeApp({
+    settings: { extensions: ["-builtin:workflow"] },
+    launch: { extensions: { "mode-cycle.js": MODE_EXTENSION } },
+  });
   await openSession(app);
 
   const button = modeText(app);

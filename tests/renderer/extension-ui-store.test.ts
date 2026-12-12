@@ -715,13 +715,19 @@ describe("contribution read fencing and honest action results", () => {
     const loadA = useAppStore.getState().loadExtensionUi(TAB);
     // Wait until A has actually issued its contributions request, so the two
     // loads overlap in a defined order.
-    await vi.waitFor(() => expect(pending.length).toBe(1));
+    await vi.waitFor(() => expect(pending.length).toBeGreaterThanOrEqual(1));
+    // Attribute by generation, not by an exact request count: everything issued
+    // before B belongs to an older read, everything after it belongs to B's
+    // generation. Another guarded read in flight can add requests without
+    // invalidating the property under test.
+    const olderRequests = pending.slice();
     const loadB = useAppStore.getState().loadExtensionUi(TAB);
-    await vi.waitFor(() => expect(pending.length).toBe(2));
-    pending[1]!.resolve(snapshotOf("Newer"));
+    await vi.waitFor(() => expect(pending.length).toBeGreaterThan(olderRequests.length));
+    const newerRequests = pending.slice(olderRequests.length);
+    for (const request of newerRequests) request.resolve(snapshotOf("Newer"));
     await loadB;
     // The earlier load settles last; its token is stale, so it must not win.
-    pending[0]!.resolve(snapshotOf("Older"));
+    for (const request of olderRequests) request.resolve(snapshotOf("Older"));
     await loadA;
     expect(useAppStore.getState().contributions[TAB]?.contributions[0]?.text).toBe("Newer");
   });

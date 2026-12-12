@@ -83,7 +83,11 @@ test("@smoke aborts a running reply and returns the session to idle", async () =
   // second, unrelated Stop in the status bar).
   const stop = app.window.locator('button[title="Esc"]');
   await expect(stop).toBeVisible({ timeout: 30_000 });
-  await stop.click();
+  // Abort through the keyboard path the button advertises. A warning toast is a
+  // top-layer overlay and can intercept the pointer at any moment (and the
+  // button detaches as the stream settles), while Escape always reaches the
+  // focused composer.
+  await composer.press("Escape");
 
   // The session leaves the streaming state: the Stop button disappears.
   await expect(stop).toBeHidden({ timeout: 30_000 });

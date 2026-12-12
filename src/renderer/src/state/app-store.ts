@@ -6,6 +6,7 @@ import type { BlobRef, HostMethod } from "../../../shared/host-protocol";
 import {
   validateAttachmentTranscriptCard,
   type AttachmentPromptResult,
+  type AttachmentTranscriptCard,
 } from "../../../shared/attachments";
 import { DEFAULT_PREFS, type PackageCheckPrefs, type UiPrefs } from "../../../shared/prefs";
 import { mergeTerminalPrefs, type TerminalPrefs } from "../../../shared/terminal-prefs";
@@ -600,6 +601,65 @@ function orphanTabIds(open: ReadonlySet<string>): string[] {
     if (!open.has(dialog.tabId)) ids.add(dialog.tabId);
   }
   return [...ids];
+}
+
+interface PendingAttachmentCard {
+  readonly tabId: string;
+  readonly card: AttachmentTranscriptCard;
+  readonly sessionEpoch: number;
+}
+
+/** Cards accepted before their live message was folded; oldest entry first. */
+const pendingAttachmentCards = new Map<string, PendingAttachmentCard>();
+const MAX_PENDING_ATTACHMENT_CARDS = 32;
+
+function pendingAttachmentCardKey(tabId: string, turnId: string): string {
+  return `${tabId}:${turnId}`;
+}
+
+/** Remembers one card, re-inserting it so the cap evicts the oldest entry. */
+export function rememberPendingAttachmentCard(entry: PendingAttachmentCard): void {
+  const key = pendingAttachmentCardKey(entry.tabId, entry.card.turnId);
+  pendingAttachmentCards.delete(key);
+  pendingAttachmentCards.set(key, entry);
+  while (pendingAttachmentCards.size > MAX_PENDING_ATTACHMENT_CARDS) {
+    const oldest = pendingAttachmentCards.keys().next().value;
+    if (oldest === undefined) break;
+    pendingAttachmentCards.delete(oldest);
+  }
+}
+
+/** Applies every remembered card whose message is now in the transcript. */
+export function flushPendingAttachmentCards(
+  tabId: string,
+  transcript: TranscriptState,
+): TranscriptState {
+  let next = transcript;
+  for (const [key, entry] of pendingAttachmentCards) {
+    if (entry.tabId !== tabId) continue;
+    const applied = applyAttachmentTranscriptCard(next, entry.card);
+    if (applied === next) continue;
+    next = applied;
+    pendingAttachmentCards.delete(key);
+  }
+  return next;
+}
+
+/**
+ * Drops a tab's cards. With `sessionEpoch`, entries remembered for that epoch
+ * survive and the ones a replaced session can no longer match are dropped.
+ */
+export function clearPendingAttachmentCards(tabId: string, sessionEpoch?: number): void {
+  for (const [key, entry] of pendingAttachmentCards) {
+    if (entry.tabId !== tabId) continue;
+    if (sessionEpoch !== undefined && entry.sessionEpoch === sessionEpoch) continue;
+    pendingAttachmentCards.delete(key);
+  }
+}
+
+/** Read-only size for diagnostics and tests. */
+export function pendingAttachmentCardCount(): number {
+  return pendingAttachmentCards.size;
 }
 
 /**
@@ -5581,6 +5641,7 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
       if (ids.has(tab.id)) continue;
       closedTabIds.add(tab.id);
       tabLifetimeTokens.delete(tab.id);
+      clearPendingAttachmentCards(tab.id);
       closedIds.push(tab.id);
       // A response for a closed tab must never land in its (soon pruned) slot.
       invalidateContributionReads(tab.id);
@@ -5872,10 +5933,11 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
       originsChanged = true;
     }
     if (originsChanged) get().setPrefs({ promptOrigins });
+    const reduced = reduceSessionEvents(current, rest, envelope.seq);
     set({
       transcripts: {
         ...get().transcripts,
-        [envelope.tabId]: reduceSessionEvents(current, rest, envelope.seq),
+        [envelope.tabId]: flushPendingAttachmentCards(envelope.tabId, reduced),
       },
     });
   },
@@ -5892,6 +5954,10 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
     }
     const previousEpoch = get().sessionEpochs[envelope.tabId] ?? 0;
     if (typeof envelope.sessionEpoch === "number") {
+      if (envelope.sessionEpoch !== previousEpoch) {
+        // A replaced session can never match a card accepted by the old one.
+        clearPendingAttachmentCards(envelope.tabId, envelope.sessionEpoch);
+      }
       set({
         sessionEpochs: { ...get().sessionEpochs, [envelope.tabId]: envelope.sessionEpoch },
       });
@@ -5944,7 +6010,10 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
         if (isTabClosedCancellation(result)) return;
         transcriptHydrateNoted.delete(tabId);
         const base = get().transcripts[tabId] ?? createTranscriptState();
-        const hydrated = hydrateMessages(base, result.messages ?? [], get().prefs.promptOrigins);
+        const hydrated = flushPendingAttachmentCards(
+          tabId,
+          hydrateMessages(base, result.messages ?? [], get().prefs.promptOrigins),
+        );
         set({
           transcripts: { ...get().transcripts, [tabId]: hydrated },
           // A resumed session rebuilds history from its user messages, exactly
@@ -5982,13 +6051,22 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
     const api = bridge();
     if (!api?.sessions) return;
     try {
-      const response = (await api.sessions.request({
-        tabId,
-        method: "messages.get",
-        params: { attachmentTurnId: result.turnId },
-      })) as { attachmentCard?: unknown };
+      // The association is persisted as part of the send, but the response can
+      // beat that write; a bounded backoff retry is cheaper than losing the card.
+      let card: AttachmentTranscriptCard | null = null;
+      for (const delay of [0, 25, 50, 100, 200, 400, 800] as const) {
+        if (delay > 0) {
+          await new Promise<void>((resolve) => setTimeout(resolve, delay));
+        }
+        const response = (await api.sessions.request({
+          tabId,
+          method: "messages.get",
+          params: { attachmentTurnId: result.turnId },
+        })) as { attachmentCard?: unknown };
+        card = validateAttachmentTranscriptCard(response.attachmentCard);
+        if (card) break;
+      }
       if (closedTabIds.has(tabId) || !get().tabs.some((tab) => tab.id === tabId)) return;
-      const card = validateAttachmentTranscriptCard(response.attachmentCard);
       if (
         !card ||
         card.turnId !== result.turnId ||
@@ -5996,11 +6074,20 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
       )
         return;
       const transcript = get().transcripts[tabId];
-      if (!transcript) return;
-      const reconciled = applyAttachmentTranscriptCard(transcript, card);
-      if (reconciled !== transcript) {
-        set({ transcripts: { ...get().transcripts, [tabId]: reconciled } });
+      if (transcript) {
+        const reconciled = applyAttachmentTranscriptCard(transcript, card);
+        if (reconciled !== transcript) {
+          set({ transcripts: { ...get().transcripts, [tabId]: reconciled } });
+          return;
+        }
       }
+      // The live message (or the transcript itself) has not been folded yet:
+      // keep the card until it is.
+      rememberPendingAttachmentCard({
+        tabId,
+        card,
+        sessionEpoch: get().sessionEpochs[tabId] ?? 0,
+      });
     } catch {
       // History hydration remains authoritative; reconciliation is best-effort.
     }
