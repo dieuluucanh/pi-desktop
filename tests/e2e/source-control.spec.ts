@@ -76,14 +76,19 @@ interface GraphReading {
     color: string | null;
   }>;
   hitInsideRow: boolean;
+  /** What `elementFromPoint` actually found at the gutter probe, for diagnostics. */
+  hitElement: string | null;
 }
 
 async function readGraph(history: Locator): Promise<GraphReading | null> {
   return history.evaluate((block: HTMLElement): GraphReading | null => {
     const svg = block.querySelector<SVGSVGElement>('[data-testid="commit-graph"]');
     if (svg === null) return null;
-    const svgBox = svg.getBoundingClientRect();
     const rows = [...block.querySelectorAll<HTMLButtonElement>('button[data-testid^="commit-"]')];
+    // The graph is painted over the list; make sure the row we probe is actually
+    // in the scroller's viewport before measuring anything.
+    rows[0]?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    const svgBox = svg.getBoundingClientRect();
     const markers = [...svg.querySelectorAll<SVGGElement>('[data-testid^="commit-graph-"]')];
     const paths = [...svg.querySelectorAll<SVGPathElement>("path[data-graph-kind]")].map((path) => {
       const start = path.getPointAtLength(0);
@@ -116,13 +121,22 @@ async function readGraph(history: Locator): Promise<GraphReading | null> {
     });
 
     const firstRow = rows[0]?.getBoundingClientRect();
-    const gutterPoint =
-      firstRow === undefined
-        ? null
-        : document.elementFromPoint(
-            svgBox.left + svgBox.width / 2,
-            firstRow.top + firstRow.height / 2,
-          );
+    const scroller = block.getBoundingClientRect();
+    const describeHit = (element: Element | null): string | null => {
+      if (element === null) return null;
+      const testId = element.getAttribute("data-testid");
+      return `${element.tagName.toLowerCase()}${testId ? `[data-testid="${testId}"]` : ""}`;
+    };
+    let gutterPoint: Element | null = null;
+    if (firstRow !== undefined) {
+      const left = Math.max(svgBox.left, firstRow.left, scroller.left);
+      const right = Math.min(svgBox.right, firstRow.right, scroller.right);
+      const top = Math.max(firstRow.top, scroller.top);
+      const bottom = Math.min(firstRow.bottom, scroller.bottom);
+      if (right > left && bottom > top) {
+        gutterPoint = document.elementFromPoint((left + right) / 2, (top + bottom) / 2);
+      }
+    }
 
     return {
       width: Number(svg.getAttribute("width")),
@@ -136,6 +150,7 @@ async function readGraph(history: Locator): Promise<GraphReading | null> {
         gutterPoint !== null && rows[0] !== undefined
           ? gutterPoint === rows[0] || rows[0].contains(gutterPoint)
           : false,
+      hitElement: describeHit(gutterPoint),
     };
   });
 }
@@ -476,7 +491,7 @@ test.describe("source control", () => {
     expect(laneOneDot?.fill).toBe(strokeByColor.get("1"));
 
     // The gutter is a hit-test hole: the row button still owns every pointer.
-    expect(pageOne.hitInsideRow).toBe(true);
+    expect(pageOne.hitInsideRow, `hit ${pageOne.hitElement}`).toBe(true);
 
     // Completed geometry and colours must survive appending the next page.
     const beforeAppend = completedGeometry(pageOne, pageOne.rowCount - 1);
@@ -602,7 +617,7 @@ test.describe("source control", () => {
       if (color === "neutral") continue;
       expect(stroke).toBe(tokens.lanes[Number(color)]);
     }
-    expect(reading!.hitInsideRow).toBe(true);
+    expect(reading!.hitInsideRow, `hit ${reading!.hitElement}`).toBe(true);
   });
 
   test("offers the AI commit controls and opens the model picker", async () => {

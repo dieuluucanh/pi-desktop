@@ -224,10 +224,51 @@ const RACE_IDS = {
   authorityId: "123e4567-e89b-42d3-a456-426614174107",
 } as const;
 
+interface MutableBranchManager {
+  entries: Array<{ id: string; parentId: string | null }>;
+  leafId: string | null;
+  getLeafId(): string | undefined;
+  getBranch?: () => readonly { id: string; parentId: string | null }[];
+  append(id: string): void;
+  checkout(id: string | null): void;
+}
+
+/** A session tree that tests can advance or switch, unlike the `{ id: "new" }` default. */
+function mutableBranchManager(leafId: string | null = "A"): MutableBranchManager {
+  const manager: MutableBranchManager = {
+    entries: leafId === null ? [] : [{ id: leafId, parentId: null }],
+    leafId,
+    getLeafId: () => manager.leafId ?? undefined,
+    getBranch: () => {
+      const path: Array<{ id: string; parentId: string | null }> = [];
+      let current = manager.leafId
+        ? manager.entries.find((entry) => entry.id === manager.leafId)
+        : undefined;
+      while (current) {
+        path.push(current);
+        current = current.parentId
+          ? manager.entries.find((entry) => entry.id === current?.parentId)
+          : undefined;
+      }
+      return path.reverse();
+    },
+    append(id) {
+      manager.entries.push({ id, parentId: manager.leafId });
+      manager.leafId = id;
+    },
+    checkout(id) {
+      manager.leafId = id;
+    },
+  };
+  return manager;
+}
+
 async function stageAttachmentPlan(
   dispatchAttachmentPrompt: NonNullable<SessionCoreDeps["dispatchAttachmentPrompt"]>,
+  options: { sessionManager?: MutableBranchManager } = {},
 ) {
   const h = harness({
+    ...(options.sessionManager ? { newSessionManager: () => options.sessionManager as never } : {}),
     createAttachmentTransferStore: (current) =>
       createAttachmentTransferStore({
         now: () => 1_000,
@@ -375,6 +416,119 @@ describe("private attachment transfer handlers", () => {
     ).resolves.toMatchObject({ outcome: "blocked", reasons: ["busy"] });
     expect(dispatch).toHaveBeenCalledOnce();
     expect(h.primary.prompts).toEqual([]);
+    await h.core.dispose();
+  });
+
+  it("keeps a branch witness valid while the same branch advances and rejects a sibling", async () => {
+    const manager = mutableBranchManager();
+    const seen: boolean[] = [];
+    const dispatch = vi.fn(async (input) => {
+      expect(await input.revalidate()).toBe(true);
+      seen.push(input.isCurrent());
+      manager.append("B");
+      seen.push(input.isCurrent());
+      manager.entries.push({ id: "C", parentId: null });
+      manager.checkout("C");
+      seen.push(input.isCurrent());
+      return {
+        outcome: "accepted" as const,
+        turnId: input.turnId,
+        attemptId: input.attemptId,
+        userEntryId: "user-entry-1",
+        associationEntryId: "association-entry-1",
+      };
+    });
+    const { h, planId } = await stageAttachmentPlan(dispatch, { sessionManager: manager });
+
+    await expect(
+      h.call("attachments.prompt", {
+        version: 1,
+        transferId: RACE_IDS.transferId,
+        planId,
+        turnId: RACE_IDS.turnId,
+        attemptId: RACE_IDS.attemptId,
+        text: "Read this attachment",
+      }),
+    ).resolves.toMatchObject({ outcome: "accepted" });
+    expect(seen).toEqual([true, true, false]);
+    await h.core.dispose();
+  });
+
+  it("keeps a captured null witness valid when the session gains its first entry", async () => {
+    const manager = mutableBranchManager(null);
+    const seen: boolean[] = [];
+    const dispatch = vi.fn(async (input) => {
+      expect(await input.revalidate()).toBe(true);
+      seen.push(input.isCurrent());
+      manager.append("A");
+      seen.push(input.isCurrent());
+      return {
+        outcome: "blocked" as const,
+        reasons: ["unavailable"] as const,
+        turnId: input.turnId,
+        attemptId: input.attemptId,
+      };
+    });
+    const { h, planId } = await stageAttachmentPlan(dispatch, { sessionManager: manager });
+
+    await expect(
+      h.call("attachments.prompt", {
+        version: 1,
+        transferId: RACE_IDS.transferId,
+        planId,
+        turnId: RACE_IDS.turnId,
+        attemptId: RACE_IDS.attemptId,
+        text: "Read this attachment",
+      }),
+    ).resolves.toMatchObject({ outcome: "blocked" });
+    expect(seen).toEqual([true, true]);
+    await h.core.dispose();
+  });
+
+  const failClosedBranchCases: Array<[string, (manager: MutableBranchManager) => void]> = [
+    [
+      "getBranch is missing",
+      (manager) => {
+        manager.getBranch = undefined;
+      },
+    ],
+    [
+      "getBranch throws",
+      (manager) => {
+        manager.getBranch = () => {
+          throw new Error("branch read failed");
+        };
+      },
+    ],
+    ["the current leaf is gone", (manager) => manager.checkout(null)],
+  ];
+  it.each(failClosedBranchCases)("fails closed when %s", async (_name, mutate) => {
+    const manager = mutableBranchManager();
+    const seen: boolean[] = [];
+    const dispatch = vi.fn(async (input) => {
+      expect(await input.revalidate()).toBe(true);
+      mutate(manager);
+      seen.push(input.isCurrent());
+      return {
+        outcome: "blocked" as const,
+        reasons: ["unavailable"] as const,
+        turnId: input.turnId,
+        attemptId: input.attemptId,
+      };
+    });
+    const { h, planId } = await stageAttachmentPlan(dispatch, { sessionManager: manager });
+
+    await expect(
+      h.call("attachments.prompt", {
+        version: 1,
+        transferId: RACE_IDS.transferId,
+        planId,
+        turnId: RACE_IDS.turnId,
+        attemptId: RACE_IDS.attemptId,
+        text: "Read this attachment",
+      }),
+    ).resolves.toMatchObject({ outcome: "blocked" });
+    expect(seen).toEqual([false]);
     await h.core.dispose();
   });
 

@@ -1143,6 +1143,28 @@ export function createSessionCore(deps: SessionCoreDeps): SessionCore {
       return undefined;
     }
   };
+  /**
+   * A delivery scope captures the leaf at lease time as a branch *witness*, not
+   * a fixed tip: preparing the prompt may append entries to that same branch
+   * before the SDK reports preflight. The witness stays valid while it is an
+   * ancestor of the current leaf; switching to a sibling branch still fails.
+   *
+   * A null witness keeps the historical permissive behaviour for an empty
+   * session or an unavailable leaf reader; the session epoch and revision
+   * checks still fence that case.
+   */
+  const attachmentBranchWitnessIsCurrent = (witness: string | null): boolean => {
+    if (witness === null) return true;
+    try {
+      const leaf = manager?.getLeafId?.();
+      if (typeof leaf !== "string" || leaf.length === 0) return false;
+      const branch = manager?.getBranch?.();
+      if (!Array.isArray(branch)) return false;
+      return branch.some((entry) => asRecord(entry)?.id === witness);
+    } catch {
+      return false;
+    }
+  };
   const currentAttachmentRevision = (): string => `${sessionEpoch}:${attachmentContextRevision}`;
   const transferReaders = new Map<string, AttachmentTransferReader>();
   const plansByTransfer = new Map<string, AttachmentDeliveryPlan>();
@@ -1157,7 +1179,7 @@ export function createSessionCore(deps: SessionCoreDeps): SessionCore {
         session !== null &&
         session.sessionId === scope.sessionId &&
         sessionEpoch === scope.sessionEpoch &&
-        currentAttachmentBranch() === scope.branchId &&
+        attachmentBranchWitnessIsCurrent(scope.branchId) &&
         currentAttachmentRevision() === scope.revision &&
         transferContextRevisions.get(scope.leaseId) === attachmentContextRevision,
     ) ?? null;
