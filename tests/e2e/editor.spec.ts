@@ -253,7 +253,7 @@ test("@smoke explorer search finds deep and ignored files; drag inserts a mentio
   await filter.fill("2026-11-01-release");
   await expect(release).toBeVisible();
   await release.dragTo(window.getByTestId("composer-drop"));
-  await expect(window.getByLabel("Prompt")).toHaveValue(
+  await expect(window.getByLabel("Prompt", { exact: true })).toHaveValue(
     /@src\/deep\/nested\/2026-11-01-release\.md/,
   );
 });

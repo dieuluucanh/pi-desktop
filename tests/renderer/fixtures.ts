@@ -24,6 +24,8 @@ import {
   type GitCommitContext,
   type GitCommitEntry,
   type GitDiff,
+  type GitLogResult,
+  type GitLogTracking,
   type GitSnapshot,
 } from "../../src/shared/git";
 import {
@@ -153,8 +155,14 @@ export interface BridgeOptions {
   update?: UpdateState;
   /** Source control (git-checkpoint plan step 9). */
   git?: GitSnapshot;
+  /** What `git.refresh` answers, so a read-failure retry can recover. */
+  gitRefresh?: GitSnapshot | (() => GitSnapshot);
   gitDiff?: GitDiff;
   gitLog?: GitCommitEntry[];
+  /** A full log result, for changed/error/restart tests. */
+  gitLogResult?: GitLogResult;
+  /** Tracking facts the page reports; defaults derive from the snapshot. */
+  gitLogTracking?: GitLogTracking;
   gitAction?: GitActionResult | ((action: GitAction) => Promise<GitActionResult>);
   /** HEAD's commit message the amend box prefills from. */
   headMessage?: string | null;
@@ -248,6 +256,11 @@ export function installBridge(options: BridgeOptions = {}): BridgeHandles {
     options.checkpoints ?? emptyCheckpointState("/work/app", 1_700_000_000_000);
   const checkpointActionResult: CheckpointActionResult = options.checkpointsAction ?? { ok: true };
   const gitSnapshotValue: GitSnapshot = options.git ?? emptyGitSnapshot("/work/app");
+  /** The snapshot a refresh answers with; defaults to the seeded one. */
+  const nextGitRefresh = (): GitSnapshot =>
+    typeof options.gitRefresh === "function"
+      ? options.gitRefresh()
+      : (options.gitRefresh ?? gitSnapshotValue);
   const gitDiffValue: GitDiff = options.gitDiff ?? {
     scope: "working",
     files: [],
@@ -255,6 +268,19 @@ export function installBridge(options: BridgeOptions = {}): BridgeHandles {
     truncated: false,
   };
   const gitLogValue: GitCommitEntry[] = options.gitLog ?? [];
+  const gitLogTracking: GitLogTracking = options.gitLogTracking ?? {
+    headSha: null,
+    branchRef: gitSnapshotValue.repo?.branch ? `refs/heads/${gitSnapshotValue.repo.branch}` : null,
+    upstream: gitSnapshotValue.repo?.upstream
+      ? {
+          state: "resolved",
+          refname: gitSnapshotValue.repo.upstream.startsWith("refs/")
+            ? gitSnapshotValue.repo.upstream
+            : `refs/remotes/${gitSnapshotValue.repo.upstream}`,
+          sha: "",
+        }
+      : { state: "none" },
+  };
   const gitActionResult: GitActionResult | ((action: GitAction) => Promise<GitActionResult>) =
     options.gitAction ?? { ok: true };
   const gitHeadMessage: string | null = options.headMessage ?? null;
@@ -568,7 +594,7 @@ export function installBridge(options: BridgeOptions = {}): BridgeHandles {
       },
       refresh: async (projectPath) => {
         gitCalls.push({ kind: "refresh", projectPath });
-        return { ...gitSnapshotValue, projectPath };
+        return { ...nextGitRefresh(), projectPath };
       },
       watch: async (projectPath, enabled) => {
         gitCalls.push({ kind: "watch", projectPath, payload: enabled });
@@ -584,7 +610,15 @@ export function installBridge(options: BridgeOptions = {}): BridgeHandles {
       },
       log: async (projectPath, request) => {
         gitCalls.push({ kind: "log", projectPath, payload: request });
-        return gitLogValue;
+        return (
+          options.gitLogResult ?? {
+            kind: "page" as const,
+            entries: gitLogValue,
+            hasMore: gitLogValue.length >= 30,
+            revision: "a".repeat(32),
+            tracking: gitLogTracking,
+          }
+        );
       },
       headMessage: async (projectPath) => {
         gitCalls.push({ kind: "head-message", projectPath });
@@ -791,7 +825,7 @@ function diagnosticsSnapshot(info: AppInfo): DiagnosticsSnapshot {
       totalBytes: 17_179_869_184,
       freeBytes: 8_589_934_592,
     },
-    web: { tabs: 0, liveViews: 0, limit: 4 },
+    web: { tabs: 0, liveViews: 0, limit: 4, views: [] },
     incidents: [],
     extensionErrors: [],
     office: {

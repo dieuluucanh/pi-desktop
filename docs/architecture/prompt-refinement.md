@@ -42,8 +42,11 @@ A refinement is host work whose observable state is per tab.
    A narrowing policy generation cancels the operation and disposes the child;
    the candidate is never applied from stale authority.
 
-Cancellation: Esc/Stop cancels the refinement first (never an unrelated Review);
-explicit toggle-off cancels and disarms; other errors keep the control armed.
+Cancellation: Esc/Stop cancels the refinement first (never an unrelated Review).
+The host's operation signal is linked to the same command-service controller the
+child runtime and the questionnaire use, so a cancel during bootstrap, a model
+request or a question aborts once. Desktop has no arming step, so there is no
+"keep the control armed" state to preserve.
 Conflicts: newer typing/attachment changes/ABA edits/tab switch keep the
 candidate viewable but require an explicit replace against the confirmed
 revision. Recovery: original draft + candidate live in a bounded in-memory store
@@ -100,31 +103,45 @@ the Desktop host. They upgrade and roll back separately.
 - Roll back: reinstall the previous Desktop build. The renderer and host ship in
   one binary, so a rollback never leaves a mismatched contract pair.
 
-**Mixed versions fail safe.** Contribution v1 is additive: an older Desktop drops
-the unknown `composer-control` kind and keeps status/action rows plus the plain
-text command; `composerTransformFallback()` reports `nativeControl: false` and
-`attachmentAware: false`, and a text fallback never promises attachment-aware
-transformation. An older Workflow that publishes only status prose renders as a
-plain generic row, not a parsed state. Because refinement is never required to
-send a message, a mismatch degrades text-only rather than blocking the composer.
+**A negotiated Desktop requires the structured path.** The Desktop host
+advertises `composerTransform` on the hello channel the publisher actually
+reads; the staged built-in's owner, public command and builtin path are the
+shared identity constants in `src/shared/workflow-bundle.ts`. A matching host
+runs the built-in `/prompt` through `composer.transform` and the CAS apply. An
+old or mismatched **host** that never negotiates now fails closed for that one
+command: the typed route refuses with reason `unsupported-host` and the hint
+"Refine prompt is unavailable in this host — the draft was left unchanged and
+nothing was sent". No misleading draft-conflict text, editor write or model
+call is produced, and the draft (including attachments) stays editable. A
+foreign extension registering `/prompt` while Workflow is installed keeps its
+own route; only the staged built-in is refused.
+
+**Other mixed versions stay additive.** Contribution v1 is still additive for
+genuinely old **extensions** and for commands other than the staged built-in:
+the renderer keeps status/action rows, `composerTransformFallback()` reports
+`nativeControl: false` and `attachmentAware: false`, and a text fallback never
+promises attachment-aware transformation. An older Workflow that publishes only
+status prose still renders as a plain generic row, not a parsed state. An old
+Desktop does **not** get an additive text fallback for the built-in refinement
+command — that path was the source of the false conflict report.
 
 ## 4. Compatibility matrix
 
-| Concern            | Terminal Pi (W)                                       | Pi Desktop (D)                                                             |
-| ------------------ | ----------------------------------------------------- | -------------------------------------------------------------------------- |
-| Entry              | `/prompt <draft>` writes the editor                   | Armed composer control; typed `/prompt` routes through the structured path |
-| Capability         | Publishes `composer-transform-v1`                     | Consumes it; unknown kinds fail safe                                       |
-| Model              | Extension-owned `/prompt-model`, Default-mode inherit | Same setting                                                               |
-| Image attachments  | Path is literal text, no bytes (accepted limitation)  | Bounded bytes/IDs after vision-capability validation                       |
-| Apply              | Expected-buffer check + `setEditorText`               | CAS on exact draft revision + idempotent receipt                           |
-| Busy / conflicts   | Refused while a run/review/handoff owns the turn      | Same, plus `request-conflict` for a duplicate binding                      |
-| Cancellation       | Esc cancels the refinement first                      | Esc/Stop routed to the operation first                                     |
-| Recovery           | Draft preserved; recoverable failure                  | Draft preserved; reload adopts live job; receipt replay                    |
-| Old host/extension | —                                                     | Additive fallback, `attachmentAware: false`                                |
+| Concern            | Terminal Pi (W)                                       | Pi Desktop (D)                                                                                                                                                           |
+| ------------------ | ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Entry              | `/prompt <draft>` writes the editor                   | One icon-only Refine button overlaid in the prompt box bottom-right plus typed `/prompt`; both start directly, with no arming step and no toggle action                  |
+| Capability         | Publishes `composer-transform-v1`                     | Consumes it; unknown kinds fail safe                                                                                                                                     |
+| Model              | Extension-owned `/prompt-model`, Default-mode inherit | Same setting                                                                                                                                                             |
+| Image attachments  | Path is literal text, no bytes (accepted limitation)  | Bounded bytes/IDs after vision-capability validation                                                                                                                     |
+| Apply              | Expected-buffer check + `setEditorText`               | CAS on exact draft revision + idempotent receipt                                                                                                                         |
+| Busy / conflicts   | Refused while a run/review/handoff owns the turn      | Same, plus `request-conflict` for a duplicate binding                                                                                                                    |
+| Cancellation       | Esc cancels the refinement first                      | Esc/Stop routed to the operation first                                                                                                                                   |
+| Recovery           | Draft preserved; recoverable failure                  | Draft preserved; reload adopts live job; receipt replay                                                                                                                  |
+| Old host/extension | Terminal Pi always uses the extension's own text path | Old host refuses the staged built-in `/prompt` (`unsupported-host`, draft untouched); old extensions/other commands keep the additive fallback, `attachmentAware: false` |
 
 ## 5. Tested versions
 
-`@dieulc/workflow` **0.17.5** against the Pi SDK **1.7.0** (Desktop's exact pin;
+`@dieulc/workflow` **0.17.10-dev.0** against the Pi SDK **1.7.0** (Desktop's exact pin;
 `tests/packaging/pi-pins.test.ts` enforces the family equality). The automated
 contract suite covers the structured grant-only bootstrap and the shared fixture
 is byte-identical between W and D (both suites assert the same SHA-256); a live
@@ -156,3 +173,21 @@ renderer suites cover the contract; the live/manual rows below are separate.
   deliberately omits.
 - Generic SDK APIs that Workflow does not use are outside this contract and are
   not advertised as supported.
+- **Desktop has no delayed-send queue.** While a refinement is live, an ordinary
+  prompt or managed-file Send is refused (with a composer notice) instead of
+  being queued behind it. Shell and unrelated slash commands are unaffected.
+  Terminal's SDK may queue a second submission; that is TUI behaviour, not part
+  of the Workflow contract.
+- **No host Build-composition port.** The bundled `0.17.10-dev.0` build requires a
+  host to register `createWorkflowHostExtension({ buildComposition })` before an
+  in-process Orchestrator child may start. Desktop does not register one yet, so
+  `orchestrator_start` fails closed with `build_composition_missing` and
+  dispatches nothing. Refinement, Plan/Build modes and direct Build are
+  unaffected; wiring that host contract is separate work.
+- **Real-artifact Electron result application is not yet verified here.** The
+  deterministic host-level suite (`tests/host/refinement-cross-host.test.ts`)
+  exercises the real artifact's inspect/ask/`prompt_submit` sequence and a
+  candidate apply. The Electron spec asserts the button, typed start, the
+  “Refining…” strip, no parent turn and cancel; scripting the real child's
+  submit turn through the fake provider did not produce an applied candidate, so
+  that row is recorded as NOT RUN rather than claimed.

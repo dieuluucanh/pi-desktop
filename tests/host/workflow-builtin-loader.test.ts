@@ -340,119 +340,127 @@ describe("builtin:workflow through the real loader", () => {
  * A fixture proves Pi's loader mechanics; only the real bundle proves that the
  * shipped Workflow registers once, opts out cleanly and never double-loads.
  */
-describe("real staged artifact through opt-out / override / safe mode", () => {
-  const staged = join(process.cwd(), "out", "extensions", "workflow");
+// These cases import and copy the real 4 MB staged Workflow bundle. Under v8
+// coverage on a loaded CI runner that import can take well over the node
+// project's 30 s default, so this suite owns a budget that measures the work
+// rather than the runner's contention. A real hang still fails.
+describe(
+  "real staged artifact through opt-out / override / safe mode",
+  { timeout: 120_000 },
+  () => {
+    const staged = join(process.cwd(), "out", "extensions", "workflow");
 
-  function realResolution(): WorkflowBuiltinResolution {
-    return resolveWorkflowBuiltin({
-      bundleDir: staged,
-      exists: existsSync,
-      readFile: (target) => readFileSync(target, "utf8"),
-    });
-  }
-
-  /** Copy the real bundle into the profile, the way an npm install would. */
-  function installRealCopy(space: Workspace): string {
-    const target = join(space.agentDir, "extensions", "workflow");
-    mkdirSync(join(space.agentDir, "extensions"), { recursive: true });
-    cpSync(staged, target, { recursive: true });
-    return join(target, "index.ts");
-  }
-
-  const hasRealArtifact = existsSync(join(staged, "index.ts"));
-
-  it.skipIf(!hasRealArtifact)(
-    "registers the shipped Workflow exactly once on a fresh profile",
-    async () => {
-      const space = workspace();
-      const real = realResolution();
-      expect(real.registered).toBe(true);
-      const loader = await loadExtensions(space, { resolution: real, load: null });
-
-      const extensions = loader.getExtensions().extensions ?? [];
-      const builtinEntries = extensions.filter(
-        (extension) => extension.path === WORKFLOW_BUILTIN_PATH,
-      );
-      expect(builtinEntries).toHaveLength(1);
-      expect(loader.getExtensions().errors).toEqual([]);
-      expect(loader.getExtensions().warnings).toEqual([]);
-      // The real refinement + mode surface is present on the shipped copy.
-      expect(builtinEntries[0]?.commands.has("prompt")).toBe(true);
-      expect(builtinEntries[0]?.commands.has("prompt-model")).toBe(true);
-      expect(builtinEntries[0]?.commands.has("workflow-cycle")).toBe(true);
-    },
-  );
-
-  it.skipIf(!hasRealArtifact)(
-    "honours -builtin:workflow for the real bundle and loads no second copy",
-    async () => {
-      const space = workspace();
-      const loader = await loadExtensions(space, {
-        resolution: realResolution(),
-        load: null,
-        settings: { extensions: ["-builtin:workflow"] },
+    function realResolution(): WorkflowBuiltinResolution {
+      return resolveWorkflowBuiltin({
+        bundleDir: staged,
+        exists: existsSync,
+        readFile: (target) => readFileSync(target, "utf8"),
       });
+    }
 
-      expect(loadedPaths(loader)).not.toContain(WORKFLOW_BUILTIN_PATH);
-      expect(loader.getExtensions().errors).toEqual([]);
-      expect(loader.getExtensions().extensions ?? []).toEqual([]);
+    /** Copy the real bundle into the profile, the way an npm install would. */
+    function installRealCopy(space: Workspace): string {
+      const target = join(space.agentDir, "extensions", "workflow");
+      mkdirSync(join(space.agentDir, "extensions"), { recursive: true });
+      cpSync(staged, target, { recursive: true });
+      return join(target, "index.ts");
+    }
 
-      // The hub shows a re-enableable row instead of a phantom loaded bundle.
-      const snapshot = buildResourcesSnapshot({
-        cwd: space.cwd,
-        scope: "control",
-        settings: { global: { extensions: ["-builtin:workflow"] }, project: {} },
-        source: { extensions: loader.getExtensions() },
-        builtin: realResolution(),
-      });
-      expect(
-        snapshot.resources.find((entry) => entry.overridePath === WORKFLOW_BUILTIN_PATH),
-      ).toMatchObject({ enabled: false, name: "workflow" });
-    },
-  );
+    const hasRealArtifact = existsSync(join(staged, "index.ts"));
 
-  it.skipIf(!hasRealArtifact)(
-    "lets a real installed Workflow copy replace the builtin exactly once",
-    async () => {
-      const space = workspace();
-      const installed = installRealCopy(space);
-      const loader = await loadExtensions(space, {
-        resolution: realResolution(),
-        load: null,
-      });
+    it.skipIf(!hasRealArtifact)(
+      "registers the shipped Workflow exactly once on a fresh profile",
+      async () => {
+        const space = workspace();
+        const real = realResolution();
+        expect(real.registered).toBe(true);
+        const loader = await loadExtensions(space, { resolution: real, load: null });
 
-      const paths = loadedPaths(loader);
-      expect(paths.filter((path) => path === installed)).toHaveLength(1);
-      expect(paths).not.toContain(WORKFLOW_BUILTIN_PATH);
+        const extensions = loader.getExtensions().extensions ?? [];
+        const builtinEntries = extensions.filter(
+          (extension) => extension.path === WORKFLOW_BUILTIN_PATH,
+        );
+        expect(builtinEntries).toHaveLength(1);
+        expect(loader.getExtensions().errors).toEqual([]);
+        expect(loader.getExtensions().warnings).toEqual([]);
+        // The real refinement + mode surface is present on the shipped copy.
+        expect(builtinEntries[0]?.commands.has("prompt")).toBe(true);
+        expect(builtinEntries[0]?.commands.has("prompt-model")).toBe(true);
+        expect(builtinEntries[0]?.commands.has("workflow-cycle")).toBe(true);
+      },
+    );
 
-      const warning = (loader.getExtensions().warnings ?? []).find(
-        (entry) => entry.path === WORKFLOW_BUILTIN_PATH,
-      );
-      expect(warning?.warning).toMatch(/built-in extension `workflow` was not loaded/);
+    it.skipIf(!hasRealArtifact)(
+      "honours -builtin:workflow for the real bundle and loads no second copy",
+      async () => {
+        const space = workspace();
+        const loader = await loadExtensions(space, {
+          resolution: realResolution(),
+          load: null,
+          settings: { extensions: ["-builtin:workflow"] },
+        });
 
-      // One registration of the refinement command, from the installed copy.
-      const promptOwners = (loader.getExtensions().extensions ?? []).filter((extension) =>
-        extension.commands.has("prompt"),
-      );
-      expect(promptOwners).toHaveLength(1);
-      expect(promptOwners[0]?.path).toBe(installed);
-    },
-  );
+        expect(loadedPaths(loader)).not.toContain(WORKFLOW_BUILTIN_PATH);
+        expect(loader.getExtensions().errors).toEqual([]);
+        expect(loader.getExtensions().extensions ?? []).toEqual([]);
 
-  it.skipIf(!hasRealArtifact)(
-    "loads neither the real builtin nor an installed copy in safe mode",
-    async () => {
-      const space = workspace();
-      installRealCopy(space);
-      const loader = await loadExtensions(space, {
-        resolution: resolveWorkflowBuiltin({ safeMode: true }),
-        safeMode: true,
-        load: null,
-      });
-      expect(loadedPaths(loader)).toEqual([]);
-      expect(
-        (loader.getExtensions().extensions ?? []).some((entry) => entry.commands.has("prompt")),
-      ).toBe(false);
-    },
-  );
-});
+        // The hub shows a re-enableable row instead of a phantom loaded bundle.
+        const snapshot = buildResourcesSnapshot({
+          cwd: space.cwd,
+          scope: "control",
+          settings: { global: { extensions: ["-builtin:workflow"] }, project: {} },
+          source: { extensions: loader.getExtensions() },
+          builtin: realResolution(),
+        });
+        expect(
+          snapshot.resources.find((entry) => entry.overridePath === WORKFLOW_BUILTIN_PATH),
+        ).toMatchObject({ enabled: false, name: "workflow" });
+      },
+    );
+
+    it.skipIf(!hasRealArtifact)(
+      "lets a real installed Workflow copy replace the builtin exactly once",
+      async () => {
+        const space = workspace();
+        const installed = installRealCopy(space);
+        const loader = await loadExtensions(space, {
+          resolution: realResolution(),
+          load: null,
+        });
+
+        const paths = loadedPaths(loader);
+        expect(paths.filter((path) => path === installed)).toHaveLength(1);
+        expect(paths).not.toContain(WORKFLOW_BUILTIN_PATH);
+
+        const warning = (loader.getExtensions().warnings ?? []).find(
+          (entry) => entry.path === WORKFLOW_BUILTIN_PATH,
+        );
+        expect(warning?.warning).toMatch(/built-in extension `workflow` was not loaded/);
+
+        // One registration of the refinement command, from the installed copy.
+        const promptOwners = (loader.getExtensions().extensions ?? []).filter((extension) =>
+          extension.commands.has("prompt"),
+        );
+        expect(promptOwners).toHaveLength(1);
+        expect(promptOwners[0]?.path).toBe(installed);
+      },
+    );
+
+    it.skipIf(!hasRealArtifact)(
+      "loads neither the real builtin nor an installed copy in safe mode",
+      async () => {
+        const space = workspace();
+        installRealCopy(space);
+        const loader = await loadExtensions(space, {
+          resolution: resolveWorkflowBuiltin({ safeMode: true }),
+          safeMode: true,
+          load: null,
+        });
+        expect(loadedPaths(loader)).toEqual([]);
+        expect(
+          (loader.getExtensions().extensions ?? []).some((entry) => entry.commands.has("prompt")),
+        ).toBe(false);
+      },
+    );
+  },
+);

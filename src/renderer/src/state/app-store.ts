@@ -6,11 +6,19 @@ import type { BlobRef, HostMethod } from "../../../shared/host-protocol";
 import {
   validateAttachmentTranscriptCard,
   type AttachmentPromptResult,
+  type AttachmentTranscriptCard,
 } from "../../../shared/attachments";
 import { DEFAULT_PREFS, type PackageCheckPrefs, type UiPrefs } from "../../../shared/prefs";
 import { mergeTerminalPrefs, type TerminalPrefs } from "../../../shared/terminal-prefs";
 import { mergeEditorPrefs, type EditorPrefs } from "../../../shared/editor-prefs";
 import { contributionInputLocked } from "../../../shared/extension-contributions-view";
+import {
+  WORKFLOW_OWNER_ID,
+  WORKFLOW_PUBLIC_COMMAND,
+  isWorkflowComposerControl,
+  resolveWorkflowRefinementSource,
+  type WorkflowRefinementProvenance,
+} from "../../../shared/workflow-bundle";
 import {
   sanitizeRelatedArchive,
   type ArchivedRelatedSession,
@@ -41,6 +49,7 @@ import {
   type ScopeDiagnosticInfo,
 } from "../../../shared/model-scope";
 import { mostRecentSessionTabForFolder, sameFolder } from "../../../shared/rail-scope";
+import { extensionOwnsWork } from "./extension-working";
 import {
   assignGridPane,
   gridSurface,
@@ -248,6 +257,7 @@ import {
 } from "../session/session-events";
 import { rememberPromptOrigin } from "../../../shared/prompt-origin";
 import { appCommandNames, resolveCommandInput } from "../completion/dispatch";
+import { parseCommandInput } from "../completion/command-source";
 import type { HostCommandEntry } from "../completion/command-source";
 import type { FileListSnapshot } from "../completion/file-source";
 import { appArgumentItems } from "../completion/app-arguments";
@@ -279,7 +289,10 @@ import {
   addDraftAttachments,
   clearDraftAttachments,
   createComposerDraft,
+  createDraftSnapshot,
+  draftMatchesSnapshot,
   removeDraftAttachment,
+  withDraftAttachments,
   withDraftSelection,
   withDraftText,
   withPasteExpansionChanged,
@@ -288,13 +301,23 @@ import {
   type ComposerSelection,
 } from "../session/composer-draft";
 import {
+  commitDraftForOwner,
+  updateCommitDraftIfCurrent,
+  withCommitDraftSelection as withCommitDraftSelectionMap,
+  withCommitDraftText as withCommitDraftTextMap,
+  type CommitDraftOwner,
+} from "./commit-draft";
+import { gitWriteBlockReason, gitWritesBlocked } from "../rail/changes-view";
+import {
   applyDraftCandidate as evaluateDraftCandidate,
   captureDraftOperation,
   recordDraftApplyReceipt,
+  restoreDraftAfterOperation,
   type ComposerCaretRequest,
   type DraftApplyBase,
   type DraftApplyOutcome,
   type DraftCandidateText,
+  type DraftRestoreOutcome,
 } from "../session/composer-draft-operation";
 import type { ComposerAppliedReceipt } from "../../../shared/composer-operation";
 import {
@@ -315,6 +338,7 @@ import {
   COMPOSER_TRANSFORM_CONTRACT,
   COMPOSER_TRANSFORM_EVENTS,
   parseComposerTransformCurrentStatus,
+  parseComposerTransformSessionBlock,
   type ComposerTransformBinding,
 } from "../../../shared/composer-transform";
 import {
@@ -325,6 +349,7 @@ import {
   type ComposerSendRoute,
 } from "../session/composer-send";
 import {
+  matchComposerTransformCommand,
   planComposerCommandTransform,
   type ComposerCommandTransformRoute,
 } from "../session/composer-command-route";
@@ -360,6 +385,7 @@ import {
   type GitCommitEntry,
   type GitDiff,
   type GitDiffRequest,
+  type GitLogTracking,
   type GitSnapshot,
 } from "../../../shared/git";
 import {
@@ -418,7 +444,14 @@ export interface PromptImage {
  * yields no draft because its record was already pruned.
  */
 export type DraftApplyStoreResult =
-  DraftApplyOutcome | { status: "refused"; reason: "closed-tab"; draft: null };
+  | DraftApplyOutcome
+  | { status: "refused"; reason: "closed-tab"; draft: null }
+  /**
+   * The operation is no longer authorized to write the draft (cancelled,
+   * expired, revoked, applied, retargeted or blocked by managed files). The
+   * result stays available to view and copy.
+   */
+  | { status: "refused"; reason: "not-authorized"; draft: null };
 
 /**
  * The composer's draft/persist debounce. Writing app state on every keystroke
@@ -560,7 +593,7 @@ function orphanTabIds(open: ReadonlySet<string>): string[] {
   const state = useAppStore.getState();
   const ids = new Set<string>();
   for (const key of TAB_SCOPED_RECORDS) {
-    for (const id of Object.keys(state[key] as unknown as Record<string, unknown>)) {
+    for (const id of Object.keys(state[key])) {
       if (!open.has(id)) ids.add(id);
     }
   }
@@ -568,6 +601,65 @@ function orphanTabIds(open: ReadonlySet<string>): string[] {
     if (!open.has(dialog.tabId)) ids.add(dialog.tabId);
   }
   return [...ids];
+}
+
+interface PendingAttachmentCard {
+  readonly tabId: string;
+  readonly card: AttachmentTranscriptCard;
+  readonly sessionEpoch: number;
+}
+
+/** Cards accepted before their live message was folded; oldest entry first. */
+const pendingAttachmentCards = new Map<string, PendingAttachmentCard>();
+const MAX_PENDING_ATTACHMENT_CARDS = 32;
+
+function pendingAttachmentCardKey(tabId: string, turnId: string): string {
+  return `${tabId}:${turnId}`;
+}
+
+/** Remembers one card, re-inserting it so the cap evicts the oldest entry. */
+export function rememberPendingAttachmentCard(entry: PendingAttachmentCard): void {
+  const key = pendingAttachmentCardKey(entry.tabId, entry.card.turnId);
+  pendingAttachmentCards.delete(key);
+  pendingAttachmentCards.set(key, entry);
+  while (pendingAttachmentCards.size > MAX_PENDING_ATTACHMENT_CARDS) {
+    const oldest = pendingAttachmentCards.keys().next().value;
+    if (oldest === undefined) break;
+    pendingAttachmentCards.delete(oldest);
+  }
+}
+
+/** Applies every remembered card whose message is now in the transcript. */
+export function flushPendingAttachmentCards(
+  tabId: string,
+  transcript: TranscriptState,
+): TranscriptState {
+  let next = transcript;
+  for (const [key, entry] of pendingAttachmentCards) {
+    if (entry.tabId !== tabId) continue;
+    const applied = applyAttachmentTranscriptCard(next, entry.card);
+    if (applied === next) continue;
+    next = applied;
+    pendingAttachmentCards.delete(key);
+  }
+  return next;
+}
+
+/**
+ * Drops a tab's cards. With `sessionEpoch`, entries remembered for that epoch
+ * survive and the ones a replaced session can no longer match are dropped.
+ */
+export function clearPendingAttachmentCards(tabId: string, sessionEpoch?: number): void {
+  for (const [key, entry] of pendingAttachmentCards) {
+    if (entry.tabId !== tabId) continue;
+    if (sessionEpoch !== undefined && entry.sessionEpoch === sessionEpoch) continue;
+    pendingAttachmentCards.delete(key);
+  }
+}
+
+/** Read-only size for diagnostics and tests. */
+export function pendingAttachmentCardCount(): number {
+  return pendingAttachmentCards.size;
 }
 
 /**
@@ -580,14 +672,35 @@ function dropClosedTabComposerState(tabId: string): void {
   // Held frames belong to the closed tab's request and must not survive it.
   discardComposerEarlyFrames(tabId);
   useAppStore.setState((state) => {
-    if (!state.composerOperations[tabId] && !state.composerDrafts[tabId]) return state;
+    if (
+      !state.composerOperations[tabId] &&
+      !state.composerDrafts[tabId] &&
+      !state.commitDrafts[tabId] &&
+      !state.commitGeneration[tabId]
+    ) {
+      return state;
+    }
     const composerOperations = { ...state.composerOperations };
     const composerApplyReceipts = { ...state.composerApplyReceipts };
     const composerDrafts = { ...state.composerDrafts };
+    // Every destination of a retired tab dies with it; the project fallback is
+    // a different owner and is deliberately left alone.
+    const commitDrafts = { ...state.commitDrafts };
+    // A closed tab's generation is dead too: its settlement fails the lifetime
+    // fence, and the record must not be inherited by a reused id.
+    const commitGeneration = { ...state.commitGeneration };
     delete composerOperations[tabId];
     delete composerApplyReceipts[tabId];
     delete composerDrafts[tabId];
-    return { composerOperations, composerApplyReceipts, composerDrafts };
+    delete commitDrafts[tabId];
+    delete commitGeneration[tabId];
+    return {
+      composerOperations,
+      composerApplyReceipts,
+      composerDrafts,
+      commitDrafts,
+      commitGeneration,
+    };
   });
 }
 
@@ -617,6 +730,8 @@ const TAB_SCOPED_RECORDS = [
   "historyBrowse",
   "pasteBodies",
   "composerDrafts",
+  "commitDrafts",
+  "commitGeneration",
   "composerApplyReceipts",
   "composerCaretRequests",
   "composerOperations",
@@ -734,6 +849,14 @@ const closingTabPromises = new Map<string, Promise<void>>();
 let tabLifetimeSeq = 0;
 const tabLifetimeTokens = new Map<string, number>();
 const MAX_CLOSED_TAB_IDS = 100;
+/**
+ * The current expanded-editor interaction (in-app dialog or OS editor).
+ * `expandedEditorTabId` says which tab owns the visible/pending state; this
+ * counter says whether a deferred OS reply still belongs to that interaction.
+ * Cancel, Save, a fallback dialog and a newer Ctrl+G advance it, so an older
+ * promise can neither settle a newer interaction nor reopen a cancelled one.
+ */
+let expandedEditorRequestSeq = 0;
 
 function captureTabLifetime(tabId: string): number {
   let token = tabLifetimeTokens.get(tabId);
@@ -750,6 +873,17 @@ function invalidateTabLifetime(tabId: string): void {
 
 function tabLifetimeIsCurrent(tabId: string, token: number): boolean {
   return tabLifetimeTokens.get(tabId) === token && tabLifetimeIsLive(tabId);
+}
+
+/**
+ * A deferred write still belongs to the owner it starts under: the same
+ * lifetime token and no close in progress. Tab presence is deliberately not
+ * required, so a lazily mounted surface (or a unit-test composer with no tab
+ * table) still works; a closed tab loses its token and a reused id gets a new
+ * one, so both fail the comparison.
+ */
+function tabLifetimeStillOwns(tabId: string, token: number): boolean {
+  return !closingTabIds.has(tabId) && tabLifetimeTokens.get(tabId) === token;
 }
 
 function tabLifetimeIsLive(tabId: string): boolean {
@@ -876,7 +1010,7 @@ export interface TrustPrompt {
   status: ProjectTrustStatus;
 }
 
-/** One folder's commit-log page (git-checkpoint plan step 9). */
+/** One folder's commit-log page (commit-graph plan). */
 export interface GitLogPage {
   entries: GitCommitEntry[];
   loading: boolean;
@@ -884,11 +1018,23 @@ export interface GitLogPage {
   hasMore: boolean;
   /**
    * The repo state (`historyKey`) this page was read for. A different live key
-   * invalidates the page: the branch tip, the upstream or the divergence moved.
+   * invalidates the page and starts page one again at the same depth.
    */
   key: string | null;
   /** Request sequence, so a superseded read cannot overwrite a newer one. */
   seq: number;
+  /** The server's opaque token for this ref state and log scope. */
+  revision: string | null;
+  /** The last loaded full sha, checked by the reader's one-row overlap. */
+  anchor: string | null;
+  /** HEAD and its configured upstream for the loaded page. */
+  tracking: GitLogTracking | null;
+  /** True when a failed read left the previous rows on screen. */
+  stale: boolean;
+  /** True when an automatic reset discarded older pages. */
+  restarted: boolean;
+  /** A read failure, cleared by a successful page-one read. */
+  error: string | null;
 }
 
 /** The phase of the last network action in one folder. */
@@ -909,22 +1055,38 @@ export interface GitSyncState {
 export const MAX_GIT_SNAPSHOTS = 5;
 
 /**
- * One folder's commit-message generation (2026-11-25 plan step 17).
+ * One commit-message generation (2026-11-25 plan step 17, per-draft in step 6).
  *
  * `requestId` is the live `text.generate` id, kept so the sparkle can become a
  * Cancel button; `error` is the last failure, cleared when a new run starts.
+ *
+ * `dispatched` says whether `text.generate` was already posted for that id. The
+ * id is reserved before the staged-context read, so a cancel that happens while
+ * the read is still in flight must invalidate the run without posting a
+ * `text.cancel` for a request the host never saw.
  */
 export interface CommitGenerationState {
   phase: "idle" | "running";
   requestId: string | null;
+  dispatched: boolean;
   error: string | null;
 }
 
 const IDLE_COMMIT_GENERATION: CommitGenerationState = {
   phase: "idle",
   requestId: null,
+  dispatched: false,
   error: null,
 };
+
+/**
+ * A generation attempt's outcome. `canceled` is deliberate: the user's cancel
+ * or a superseded run is not a failure and must raise no notification.
+ */
+export type CommitGenerationResult =
+  | { ok: true; message: string; model: ModelChoice }
+  | { ok: false; canceled: true }
+  | { ok: false; error: string; canceled?: false; blocked?: true };
 
 /**
  * Validates a `text.models` reply into a catalogue, or null when it is not one.
@@ -1008,6 +1170,12 @@ const EMPTY_GIT_LOG_PAGE: GitLogPage = {
   hasMore: false,
   key: null,
   seq: 0,
+  revision: null,
+  anchor: null,
+  tracking: null,
+  stale: false,
+  restarted: false,
+  error: null,
 };
 
 /**
@@ -1020,6 +1188,27 @@ function boundByRecent<T>(map: Record<string, T>): Record<string, T> {
   if (keys.length <= MAX_GIT_SNAPSHOTS) return map;
   const next = { ...map };
   for (const stale of keys.slice(0, keys.length - MAX_GIT_SNAPSHOTS)) delete next[stale];
+  return next;
+}
+
+/**
+ * Trims one owner's generation map to the snapshot bound, but never evicts a
+ * run that is still live: losing that record would strand the sparkle as a
+ * spinner with no cancel target. Only settled (idle) entries are candidates.
+ */
+function boundCommitGenerations(
+  map: Record<string, CommitGenerationState>,
+): Record<string, CommitGenerationState> {
+  const keys = Object.keys(map);
+  let excess = keys.length - MAX_GIT_SNAPSHOTS;
+  if (excess <= 0) return map;
+  const next = { ...map };
+  for (const key of keys) {
+    if (excess <= 0) break;
+    if (next[key]?.phase === "running") continue;
+    delete next[key];
+    excess -= 1;
+  }
   return next;
 }
 
@@ -1116,6 +1305,14 @@ export interface AppStateShape {
   mainOutdated: string | null;
   /** Transient, user-visible explanation for an action that is not wired yet. */
   hint: string | null;
+  /**
+   * A tab-local composer notice (prompt-refinement follow-up): a blocked
+   * refinement explains itself next to the composer instead of only in the
+   * app-wide status bar. Keyed by tab; cleared when it is dismissed, the draft
+   * is sent, or a refinement actually starts.
+   */
+  composerNotices: Record<string, string>;
+  composerNoticeTones: Record<string, "info" | "warn">;
   /** A connectivity failure the user should see until it is dismissed or a call works. */
   offlineNotice: string | null;
   /**
@@ -1176,6 +1373,12 @@ export interface AppStateShape {
 
   /** Expanded editor (plan step 21): a large in-app textarea for the draft. */
   expandedEditorOpen: boolean;
+  /**
+   * The tab the open dialog was opened for (per-tab draft plan step 3). Save,
+   * Ctrl+Enter and the OS editor all target this captured origin instead of the
+   * live `activeTabId`, so switching tabs cannot write A's text into B.
+   */
+  expandedEditorTabId: string | null;
   expandedEditorError: string | null;
   expandedEditorBusy: boolean;
   openExpandedEditor: (tabId: string) => void;
@@ -1322,6 +1525,8 @@ export interface AppStateShape {
   /** Hides the trust prompt, leaving the project untrusted. */
   dismissTrust: () => void;
   setHint: (hint: string | null) => void;
+  /** Sets or clears one tab's composer-local notice. */
+  setComposerNotice: (tabId: string, message: string | null, tone?: "info" | "warn") => void;
   /**
    * Records a failed operation: sets the transient hint and, when the message
    * looks like a network failure, raises the persistent offline banner
@@ -1384,6 +1589,19 @@ export interface AppStateShape {
    * survives dialog replacement, composer remounts and ordinary state pushes.
    */
   composerDrafts: Record<string, ComposerDraftState>;
+  /**
+   * Renderer-only commit-message drafts per tab, keyed by tab id and then by
+   * the exact rail destination string (per-tab composer drafts plan step 4).
+   * Every tab kind owns its own bucket, so two tabs in the same repo never
+   * share a message. Never persisted; the project fallback is separate.
+   */
+  commitDrafts: Record<string, Record<string, ComposerDraftState>>;
+  /**
+   * Project-only commit drafts for a genuine no-tab selection, keyed verbatim
+   * by rail destination. Nothing is ever copied between this record and a tab
+   * bucket, and closing a tab never touches it.
+   */
+  commitDraftFallback: Record<string, ComposerDraftState>;
   /**
    * Applied operation receipts per tab, newest last (plan step 19). They make a
    * duplicate completion/application idempotent and let a reconciled host learn
@@ -1452,18 +1670,65 @@ export interface AppStateShape {
    * explicit toggle-off disarms it.
    */
   cancelComposerOperation: (tabId: string) => Promise<boolean>;
+  /** Cancels only an awaiting-input refinement (questionnaire Esc). */
+  cancelComposerOperationForQuestionnaire: (tabId: string) => Promise<boolean>;
   /** True while the live refinement owns Esc/Stop for this tab. */
   composerOperationOwnsStop: (tabId: string) => boolean;
   /** Appends image attachments, preserving every existing one and its identity. */
-  addDraftImages: (tabId: string, images: readonly ImageAttachment[]) => void;
+  addDraftImages: (
+    tabId: string,
+    images: readonly ImageAttachment[],
+    /** The lifetime captured before an await; a stale owner drops the write. */
+    lifetime?: number,
+  ) => void;
   /** Removes one attachment by its instance id (not by name). */
   removeDraftImage: (tabId: string, id: string) => void;
-  /** Drops every attachment of a tab (a successful send). */
+  /**
+   * Removes only the given attachment ids (a successful send consumes exactly
+   * the images it submitted, never one added while it was in flight). A
+   * lifetime captured before the send drops the cleanup when its tab closed or
+   * its id was reused.
+   */
+  removeDraftImages: (tabId: string, ids: readonly string[], lifetime?: number) => void;
+  /** Drops every attachment of a tab (an explicit reset). */
   clearDraftImages: (tabId: string) => void;
+  /**
+   * The tab's lifetime token, captured before deferred work (image conversion)
+   * so a late write cannot land in a closed or reused tab.
+   */
+  captureDraftLifetime: (tabId: string) => number;
+  /**
+   * Marks the tab's caret request as placed when its token still matches. A
+   * remount then cannot replay it, and a newer request is never cleared.
+   */
+  acknowledgeComposerCaretRequest: (tabId: string, token: number) => void;
   /** Records the caret/selection; never a content revision. */
   setDraftSelection: (tabId: string, selection: ComposerSelection) => void;
   /** The live draft capture a composer operation starts from (plan step 19). */
   draftSnapshot: (tabId: string) => ComposerDraftSnapshot;
+  /** The live commit draft an owner shows (stable empty record when untouched). */
+  commitDraftFor: (owner: CommitDraftOwner) => ComposerDraftState;
+  /**
+   * Writes the exact commit message. A tab owner must still be live; a closed
+   * tab, a close in progress or a reused id silently drops the write.
+   */
+  writeCommitDraft: (owner: CommitDraftOwner, text: string) => void;
+  /** Records the commit textarea selection; never a content revision. */
+  setCommitDraftSelection: (owner: CommitDraftOwner, selection: ComposerSelection) => void;
+  /** The capture a deferred commit/AI generation starts from. */
+  commitDraftSnapshot: (owner: CommitDraftOwner) => ComposerDraftSnapshot;
+  /**
+   * CAS write for a deferred result: applies `text` only while `base` still
+   * describes the owner's draft. Async tab work passes the lifetime token it
+   * captured before awaiting; a closed or reused tab drops the write instead of
+   * resurrecting its old bucket. Returns false for a stale base or owner.
+   */
+  applyCommitDraftText: (
+    owner: CommitDraftOwner,
+    base: Pick<ComposerDraftSnapshot, "revision" | "attachmentRevision">,
+    text: string,
+    lifetime?: number,
+  ) => boolean;
   /**
    * Applies one returned candidate to its exact still-current base (plan step
    * 19). `base` is the capture the candidate was computed from; when the draft
@@ -1485,14 +1750,10 @@ export interface AppStateShape {
     tabId: string,
     request: { confirmed: DraftApplyBase; candidate: DraftCandidateText },
   ) => DraftApplyStoreResult;
-  /**
-   * Explicitly replaces the current draft with the result of the live
-   * composer operation after a conflict (plan row 22). The user confirmed the
-   * text shown by the result view, so the revision it replaces is re-read live
-   * immediately before the same atomic apply. A successful replace also sends
-   * the applied receipt and disarms exactly once.
-   */
+  /** Compatibility surface for the removed result dialog; not rendered. */
   replaceComposerCandidate: (tabId: string) => Promise<DraftApplyStoreResult | null>;
+  /** Compatibility surface for the removed result dialog; not rendered. */
+  discardComposerCandidate: (tabId: string) => Promise<boolean>;
   setDraft: (tabId: string, text: string) => void;
   /**
    * The one Send entry point. With an armed, eligible transform control a
@@ -1514,6 +1775,20 @@ export interface AppStateShape {
    * send entry point and for tests. Pure: it never clears or starts anything.
    */
   composerSendRoute: (tabId: string, text: string) => ComposerSendRoute;
+  /**
+   * True when this buffer would start the canonical Workflow refinement through
+   * the typed `/prompt` entrance. Pure and read-only; used by the composer seam
+   * to resolve refinement intent BEFORE the managed-file/attachment guards.
+   */
+  composerCommandRefineIntent: (tabId: string, text: string) => boolean;
+  /**
+   * The composer's single Refine button. One click starts refinement of the
+   * current draft; a blank/command/attachment draft is refused with a
+   * composer-local notice and nothing is started.
+   */
+  refinePromptFromButton: (tabId: string) => Promise<ComposerSendDisposition>;
+  /** True while a Workflow refinement is live for this tab. */
+  workflowRefinementLive: (tabId: string) => boolean;
   /** Sends without command routing (used by the dispatch table itself). */
   sendPromptNow: (
     tabId: string,
@@ -1539,6 +1814,13 @@ export interface AppStateShape {
 
   /** Completion engine (plan step 7). */
   completionCommands: Record<string, HostCommandEntry[]>;
+  /**
+   * Host-resolved refinement provenance per tab (prompt-refinement follow-up).
+   * The host names the winning registration; the renderer never classifies a
+   * command path itself, so an installed override is treated like any other
+   * fixed Workflow copy.
+   */
+  refinementProvenance: Record<string, WorkflowRefinementProvenance>;
   completionFiles: Record<string, FileCacheEntry>;
   loadCommands: (tabId: string, options?: { refresh?: boolean }) => Promise<HostCommandEntry[]>;
   /** Drops a tab's cached command list so the next lookup refetches it. */
@@ -1894,7 +2176,7 @@ export interface AppStateShape {
   /** Loads (or appends to) a folder's commit log. */
   loadGitLog: (
     projectPath: string,
-    options?: { more?: boolean; key?: string | null },
+    options?: { more?: boolean; key?: string | null; auto?: boolean },
   ) => Promise<void>;
   /**
    * HEAD's complete commit message, for the amend box. Resolves null when there
@@ -1915,8 +2197,13 @@ export interface AppStateShape {
    * the list survives a menu close.
    */
   commitModels: Record<string, TextGenerationModelCatalog>;
-  /** One generation per folder: its phase, live request id and last failure. */
-  commitGeneration: Record<string, CommitGenerationState>;
+  /**
+   * One generation per open tab and destination, plus a separate project
+   * fallback map. The buckets are the commit-draft buckets: two tabs sharing a
+   * repo never share a run, and a closed tab's records are pruned with it.
+   */
+  commitGeneration: Record<string, Record<string, CommitGenerationState>>;
+  commitGenerationFallback: Record<string, CommitGenerationState>;
   /**
    * Reads the model catalogue for one folder (`text.models`). Returns null and
    * records the failure when the host refuses, so the picker can explain it.
@@ -1927,16 +2214,17 @@ export interface AppStateShape {
    * the global saved default).
    */
   setCommitMessageModel: (model: CommitMessageModelRef | null) => void;
+  /** The generation state for one owner, or undefined when it never ran. */
+  commitGenerationFor: (owner: CommitDraftOwner) => CommitGenerationState | undefined;
   /**
    * Generates a commit message from the staged diff. Staged-only: nothing staged
    * is a refusal, never an implicit stage. Resolves with the clean message and
-   * the model that wrote it, or the failure to show.
+   * the model that wrote it, the failure to show, or `canceled` when the run was
+   * cancelled or superseded (a silent drop, never a toast).
    */
-  generateCommitMessage: (
-    projectPath: string,
-  ) => Promise<{ ok: true; message: string; model: ModelChoice } | { ok: false; error: string }>;
-  /** Aborts the live generation for a folder, if any. */
-  cancelCommitMessage: (projectPath: string) => Promise<void>;
+  generateCommitMessage: (owner: CommitDraftOwner) => Promise<CommitGenerationResult>;
+  /** Aborts the live generation for one owner, if any. */
+  cancelCommitMessage: (owner: CommitDraftOwner) => Promise<void>;
   /** Dismisses one folder's rail error line. */
   clearGitError: (projectPath: string) => void;
   /** Dismisses one folder's sync status line. */
@@ -2895,6 +3183,112 @@ export function composerDraftFor(state: AppStateShape, tabId: string): ComposerD
 }
 
 /**
+ * The destination map a commit-draft owner writes into. A tab and the project
+ * fallback are different owners, so their records are never merged.
+ */
+function commitDraftDestinationMap(
+  state: AppStateShape,
+  owner: CommitDraftOwner,
+): Record<string, ComposerDraftState> | undefined {
+  return owner.kind === "tab" ? state.commitDrafts[owner.tabId] : state.commitDraftFallback;
+}
+
+/**
+ * The destination map a commit-generation owner writes into. It is the same
+ * bucket shape as the drafts: a tab and the project fallback are different
+ * owners, and so are two tabs sharing a repo.
+ */
+function commitGenerationDestinationMap(
+  state: AppStateShape,
+  owner: CommitDraftOwner,
+): Record<string, CommitGenerationState> | undefined {
+  return owner.kind === "tab"
+    ? state.commitGeneration[owner.tabId]
+    : state.commitGenerationFallback;
+}
+
+/** The generation state one owner currently holds, if any. */
+function commitGenerationForOwner(
+  state: AppStateShape,
+  owner: CommitDraftOwner,
+): CommitGenerationState | undefined {
+  return commitGenerationDestinationMap(state, owner)?.[owner.destination];
+}
+
+/** Writes one owner's generation state into its own bucket. */
+function storeCommitGeneration(owner: CommitDraftOwner, next: CommitGenerationState): void {
+  const state = useAppStore.getState();
+  const current = commitGenerationDestinationMap(state, owner);
+  const map = boundCommitGenerations({ ...(current ?? {}), [owner.destination]: next });
+  if (owner.kind === "tab") {
+    useAppStore.setState({ commitGeneration: { ...state.commitGeneration, [owner.tabId]: map } });
+    return;
+  }
+  useAppStore.setState({ commitGenerationFallback: map });
+}
+
+/**
+ * Reserves or stores one owner's run, guarded by the tab lifetime. A retired or
+ * closing tab can neither start a new run nor have one written into it.
+ */
+function writeCommitGeneration(owner: CommitDraftOwner, next: CommitGenerationState): void {
+  if (owner.kind === "tab" && !tabLifetimeIsLive(owner.tabId)) return;
+  storeCommitGeneration(owner, next);
+}
+
+/**
+ * Settles one reserved request. A cancellation, a newer run, or a closed /
+ * reused tab is not this attempt's to update: the returned `false` tells the
+ * caller to drop the result silently instead of reporting it.
+ *
+ * The lifetime check runs first because a failed close invalidates the token
+ * but leaves the tab and its record in place. In that window the reply still
+ * belongs to this exact request, so a matching record is released to idle
+ * rather than left "running" with no reply left to settle it. A pruned record
+ * is never recreated, and a reused owner's newer request id is left alone.
+ */
+function settleCommitGeneration(
+  owner: CommitDraftOwner,
+  requestId: string,
+  lifetime: number | undefined,
+  next: CommitGenerationState,
+): boolean {
+  if (owner.kind === "tab") {
+    if (lifetime === undefined || !tabLifetimeIsCurrent(owner.tabId, lifetime)) {
+      releaseCommitGenerationRequest(owner, requestId);
+      return false;
+    }
+  }
+  const current = commitGenerationForOwner(useAppStore.getState(), owner);
+  if (current?.phase !== "running" || current.requestId !== requestId) return false;
+  storeCommitGeneration(owner, next);
+  return true;
+}
+
+/**
+ * Clears one owner's record when it still describes exactly this request. It
+ * reads the existing bucket first, so a closed tab's pruned map is not
+ * resurrected and a reused tab id's newer run is untouched.
+ */
+function releaseCommitGenerationRequest(owner: CommitDraftOwner, requestId: string): void {
+  const current = commitGenerationForOwner(useAppStore.getState(), owner);
+  if (current?.phase !== "running" || current.requestId !== requestId) return;
+  storeCommitGeneration(owner, { ...IDLE_COMMIT_GENERATION });
+}
+
+/**
+ * Clears a request the user cancelled. It deliberately does not require the tab
+ * to still be live: a failed close invalidates the lifetime but leaves the tab
+ * (and its Cancel affordance) in place, so the run must still leave "running".
+ * The request-id CAS keeps a newer run's state intact.
+ */
+function invalidateCommitGeneration(owner: CommitDraftOwner, requestId: string): void {
+  const current = commitGenerationForOwner(useAppStore.getState(), owner);
+  if (current?.phase !== "running" || current.requestId !== requestId) return;
+  storeCommitGeneration(owner, { ...IDLE_COMMIT_GENERATION });
+}
+
+/**
  * The session binding a composer operation belongs to (plan step 20). The
  * renderer knows the live session id and attachment epoch; the binding id and
  * host generation are local identity, because the host fences on session and
@@ -2918,17 +3312,30 @@ function tabHostReadable(state: AppStateShape, tabId: string): boolean {
   return tab.status === "idle" || tab.status === "running" || tab.status === "starting";
 }
 
+/**
+ * The one host-owned binding for a tab (prompt-refinement follow-up).
+ *
+ * The renderer must never synthesize identity: the host mints the canonical
+ * binding (session id, epoch, unpredictable binding id, host generation) and
+ * publishes it on `SessionSnapshot.composerTransform`, which the extension
+ * receives on the same capability hello. An unbound/old host has no block here,
+ * so the caller refuses with an actionable message instead of inventing a
+ * `tab:<id>` value the extension could never accept.
+ */
+/** The publishers whose published `checked` flag Desktop does not honour. */
+const COMPOSER_PROJECTION_OPTIONS = { nonArmingOwnerIds: [WORKFLOW_OWNER_ID] } as const;
+
 function composerBindingFor(state: AppStateShape, tabId: string): ComposerTransformBinding | null {
-  const identity = state.sessionStates[tabId] as { sessionId?: string | null } | undefined;
+  const identity = state.sessionStates[tabId] as
+    { sessionId?: string | null; composerTransform?: unknown } | undefined;
   const sessionId = typeof identity?.sessionId === "string" ? identity.sessionId : null;
   if (!sessionId) return null;
-  const epoch = state.sessionEpochs[tabId] ?? 0;
-  return {
-    sessionId,
-    epoch,
-    bindingId: `tab:${tabId}`.slice(0, 160),
-    hostGeneration: epoch,
-  };
+  const parsed = parseComposerTransformSessionBlock(identity?.composerTransform);
+  if (!parsed.ok) return null;
+  // A block for another session (a stale frame that lost its tab fence) never
+  // authorizes an operation in this tab.
+  if (parsed.value.binding.sessionId !== sessionId) return null;
+  return parsed.value.binding;
 }
 
 /**
@@ -2945,7 +3352,7 @@ export function composerOperationStateFor(
   const binding = composerBindingFor(state, tabId) ?? record.binding;
   return {
     ...record,
-    projection: projectComposerControls(state.contributions[tabId]),
+    projection: projectComposerControls(state.contributions[tabId], COMPOSER_PROJECTION_OPTIONS),
     binding,
   };
 }
@@ -2972,12 +3379,48 @@ export function liveComposerOperationFor(
 ): ComposerOperationRecord | undefined {
   const operation = state.composerOperations[tabId]?.operation;
   if (!operation) return undefined;
+  // A candidate no longer has a user-facing result surface, so it must remain
+  // cancellable by Esc/Stop like any live work. Settlement normally resolves it
+  // in the same turn; this covers the frame/render race.
   return operation.status === "starting" ||
     operation.status === "running" ||
-    operation.status === "awaiting-input"
+    operation.status === "awaiting-input" ||
+    operation.status === "candidate"
     ? operation
     : undefined;
 }
+
+/**
+ * True while the canonical Workflow refinement owns this tab's composer.
+ *
+ * Derived from the reduced operation (not from a visible progress row), so it
+ * survives the questionnaire dock replacing the composer and it releases as
+ * soon as the operation settles. Used by the narrow second-Send rule: Desktop
+ * has no delayed-send queue, so an ordinary prompt/file Send while refinement
+ * is live is refused instead of consuming the draft the result must replace.
+ */
+export function workflowRefinementLive(state: AppStateShape, tabId: string): boolean {
+  const operation = liveComposerOperationFor(state, tabId);
+  return operation !== undefined && operation.ownerId === WORKFLOW_OWNER_ID;
+}
+
+/** The exact notice the second-Send rule shows next to the composer. */
+export const WORKFLOW_REFINEMENT_BUSY_NOTICE =
+  "Refinement is in progress. Wait for it to finish or cancel it before sending.";
+
+/** The notice for a refinement requested while managed files are selected. */
+export const WORKFLOW_REFINEMENT_FILES_NOTICE =
+  "Remove the selected files before refining — refinement only rewrites the prompt text.";
+
+/** Exact cancellation wording required by the terminal-parity contract. */
+export const REFINEMENT_CANCELLED_RESTORED_NOTICE =
+  "the prompt refinement was cancelled. Your original prompt was restored in the composer; nothing was sent or run.";
+export const REFINEMENT_CANCELLED_UNTOUCHED_NOTICE =
+  "the prompt refinement was cancelled. Your current draft was left untouched; nothing was sent or run.";
+export const REFINEMENT_CONFLICT_NOTICE =
+  "The draft changed while it was being refined. The refined prompt was not inserted; your newer draft was left untouched.";
+export const REFINEMENT_FILES_DURING_NOTICE =
+  "Files were selected while this prompt was being refined. The refined prompt was not inserted; remove the files and refine again.";
 
 /**
  * One cancel request in flight per tab/request. A repeated Esc or a second
@@ -2985,6 +3428,40 @@ export function liveComposerOperationFor(
  * `composer.cancel`, so exactly one cleanup runs.
  */
 const composerCancelInFlight = new Set<string>();
+
+/**
+ * Requests the user cancelled BEFORE the started receipt named the host
+ * operation. The local record is already terminal, so the late receipt must not
+ * revive it: the fence remembers the request until the receipt (or a reconcile
+ * read) is observed, then the host job is cancelled by its now-known id.
+ * Bounded so a pathological stream cannot grow it.
+ */
+const composerCancelledBeforeReceipt = new Set<string>();
+const COMPOSER_CANCELLED_FENCE_LIMIT = 64;
+
+function composerRequestKey(tabId: string, requestId: string): string {
+  return `${tabId}\u0000${requestId}`;
+}
+
+function fenceComposerRequestCancelled(tabId: string, requestId: string): void {
+  const key = composerRequestKey(tabId, requestId);
+  composerCancelledBeforeReceipt.delete(key);
+  composerCancelledBeforeReceipt.add(key);
+  while (composerCancelledBeforeReceipt.size > COMPOSER_CANCELLED_FENCE_LIMIT) {
+    const oldest = composerCancelledBeforeReceipt.values().next().value;
+    if (typeof oldest !== "string") break;
+    composerCancelledBeforeReceipt.delete(oldest);
+  }
+}
+
+/** True while the fence holds this request (a cancelled-before-receipt start). */
+function composerRequestCancelled(tabId: string, requestId: string): boolean {
+  return composerCancelledBeforeReceipt.has(composerRequestKey(tabId, requestId));
+}
+
+function releaseComposerCancelledFence(tabId: string, requestId: string): boolean {
+  return composerCancelledBeforeReceipt.delete(composerRequestKey(tabId, requestId));
+}
 
 /**
  * How many queued rows belong to the user — the composer guard's count.
@@ -3007,6 +3484,87 @@ function queuedComposerMessages(state: AppStateShape, tabId: string): number {
   return [...queue.steering, ...queue.followUp].filter((row) => row.origin !== "extension").length;
 }
 
+/** Narrow a host `sourceInfo` to the identity fields Desktop compares. */
+function sourceIdentityOf(value: unknown): { path: string; source: string } | null {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  const path = typeof record.path === "string" ? record.path : "";
+  const source = typeof record.source === "string" ? record.source : "";
+  if (path.length === 0 || source.length === 0) return null;
+  return { path, source };
+}
+
+/**
+ * Provenance flags for the built-in refinement command.
+ *
+ * The only proof that a typed `/prompt` is the canonical Workflow entrance is
+ * exact live source identity: the host resolves the winning registration and
+ * verifies the publisher's control, its same-owner actions and both commands.
+ * The renderer consumes that verdict; it never classifies by label, basename or
+ * command name alone.
+ *
+ * A compatible installed publisher therefore routes exactly like the builtin.
+ * A typed `/prompt` from another extension (or a collision suffix) keeps its
+ * own handler, and the builtin with no usable target is refused instead of being
+ * dispatched through the legacy editor path.
+ */
+function workflowRefineCommandFlags(
+  state: AppStateShape,
+  tabId: string,
+  resolution: { name: string; source?: string; sourceInfo?: unknown },
+  controls: readonly ComposerControlDescriptor[],
+): { unsupported: boolean; foreign: boolean } {
+  if (resolution.source !== "extension" || resolution.name !== WORKFLOW_PUBLIC_COMMAND) {
+    return { unsupported: false, foreign: false };
+  }
+  if (!state.contributions[tabId]?.owners.some((owner) => owner.ownerId === WORKFLOW_OWNER_ID)) {
+    return { unsupported: false, foreign: false };
+  }
+
+  const provenance = state.refinementProvenance[tabId];
+  const control = controls.find((entry) => entry.ownerId === WORKFLOW_OWNER_ID);
+  const typed = sourceIdentityOf(resolution.sourceInfo);
+  const canonical = provenance?.publicSource
+    ? { path: provenance.publicSource.path, source: provenance.publicSource.source }
+    : null;
+  const sameSource =
+    canonical !== null &&
+    canonical.path !== null &&
+    canonical.source !== null &&
+    typed !== null &&
+    typed.path === canonical.path &&
+    typed.source === canonical.source;
+
+  if (provenance?.compatible === true && sameSource) {
+    return { unsupported: false, foreign: false };
+  }
+
+  if (!control) {
+    // No live control to borrow: only the built-in identity is refused here.
+    // Any other `/prompt` keeps its own handler.
+    const builtin = provenance
+      ? provenance.builtin
+      : resolveWorkflowRefinementSource({ sourceInfo: resolution.sourceInfo }).builtin;
+    return { unsupported: builtin, foreign: !builtin };
+  }
+
+  if (canonical !== null) {
+    // The publisher has a control but this exact command is (or is not) its
+    // declared transform entrance.
+    return sameSource
+      ? { unsupported: true, foreign: false }
+      : { unsupported: false, foreign: true };
+  }
+
+  // An older host sends no extended provenance: keep the pre-existing rule so
+  // its behaviour does not change.
+  const negotiated = matchComposerTransformCommand(controls, WORKFLOW_PUBLIC_COMMAND).some(
+    (entry) => entry.ownerId === WORKFLOW_OWNER_ID,
+  );
+  const builtin = resolveWorkflowRefinementSource({ sourceInfo: resolution.sourceInfo }).builtin;
+  return { unsupported: builtin && !negotiated, foreign: !builtin };
+}
+
 /**
  * The typed-command transform decision for one resolved `/command`
  * (plan step 24). A read of the live store only: it never clears the draft,
@@ -3015,14 +3573,20 @@ function queuedComposerMessages(state: AppStateShape, tabId: string): number {
 function composerCommandTransformRouteFor(
   state: AppStateShape,
   tabId: string,
-  resolution: { name: string; argument: string; source?: string },
+  resolution: { name: string; argument: string; source?: string; sourceInfo?: unknown },
 ): ComposerCommandTransformRoute {
   const tab = state.tabs.find((entry) => entry.id === tabId);
   const bashRunning =
     (state.sessionStates[tabId] as { bashRunning?: boolean } | undefined)?.bashRunning === true;
+  const controls = composerOperationStateFor(state, tabId).projection.controls;
+  const refineFlags = workflowRefineCommandFlags(state, tabId, resolution, controls);
   return planComposerCommandTransform({
-    ...resolution,
-    controls: composerOperationStateFor(state, tabId).projection.controls,
+    name: resolution.name,
+    argument: resolution.argument,
+    source: resolution.source,
+    unsupportedRefineCommand: refineFlags.unsupported,
+    foreignRefineCommand: refineFlags.foreign,
+    controls,
     operation: composerOperationDerivedFor(state, tabId),
     running: tab?.status === "running",
     bashRunning,
@@ -3063,10 +3627,14 @@ function writeComposerDraft(tabId: string, text: string): void {
   // One state transition: the visible text and the revisioned draft record can
   // never disagree, and a content change (typing, mentions, a host edit, a
   // history preview) mints the next monotonic revision.
-  const previousDraft = composerDraftFor(current, tabId);
-  const nextDraft = withDraftText(previousDraft, text);
+  // Compare against the stored record, not the lazy `composerDraftFor`
+  // fallback: the first explicit write (an empty clear included) must
+  // materialize a record so it takes precedence over later saved text, while a
+  // repeated identical write to an existing record stays a no-op.
+  const stored = current.composerDrafts[tabId];
+  const nextDraft = withDraftText(stored ?? createComposerDraft(), text);
   const composerDrafts =
-    nextDraft === previousDraft
+    nextDraft === stored
       ? current.composerDrafts
       : { ...current.composerDrafts, [tabId]: nextDraft };
   useAppStore.setState({ prefs: { ...current.prefs, drafts }, composerDrafts });
@@ -3167,6 +3735,218 @@ function applyDraftCandidateToTab(
   return outcome;
 }
 
+/** The captured base, or undefined when the operation has no trustworthy base. */
+function operationBaseFor(
+  operation: ComposerOperationRecord | null | undefined,
+): DraftApplyBase | undefined {
+  if (!operation) return undefined;
+  if (!Number.isInteger(operation.baseRevision) || operation.baseRevision <= 0) return undefined;
+  if (operation.baseAttachmentRevision === undefined) return undefined;
+  return {
+    revision: operation.baseRevision,
+    attachmentRevision: operation.baseAttachmentRevision,
+  };
+}
+
+function operationIsLive(operation: ComposerOperationRecord | null | undefined): boolean {
+  return (
+    operation !== undefined &&
+    operation !== null &&
+    (operation.status === "starting" ||
+      operation.status === "running" ||
+      operation.status === "awaiting-input")
+  );
+}
+
+/**
+ * Restores the original prompt through the same one-transition draft path a
+ * candidate apply uses, but without an apply receipt. The pure helper refuses
+ * to write over newer typing or attachments.
+ */
+function restoreDraftTextToTab(
+  tabId: string,
+  base: DraftApplyBase | undefined,
+  originalText: string | undefined,
+): DraftRestoreOutcome {
+  const state = useAppStore.getState();
+  const draft = composerDraftFor(state, tabId);
+  if (!state.tabs.some((tab) => tab.id === tabId)) {
+    return { status: "untouched", draft, reason: "stale-base" };
+  }
+  let outcome = restoreDraftAfterOperation(draft, base, originalText);
+  // A typed `/prompt` deliberately clears the composer. If the operation ends
+  // before anything new is typed, that empty draft is still ours to restore
+  // even when a host echo advanced the revision.
+  if (
+    outcome.status !== "restored" &&
+    draft.text.length === 0 &&
+    typeof originalText === "string"
+  ) {
+    outcome = {
+      status: "restored",
+      draft: withDraftText(draft, originalText),
+      restoredText: originalText,
+    };
+  }
+  if (outcome.status !== "restored") return outcome;
+
+  const token = (state.composerCaretRequests[tabId]?.token ?? 0) + 1;
+  const historyBrowse = state.historyBrowse[tabId]
+    ? omitKey(state.historyBrowse, tabId)
+    : state.historyBrowse;
+  useAppStore.setState({
+    prefs: {
+      ...state.prefs,
+      drafts: { ...state.prefs.drafts, [tabId]: outcome.draft.text },
+    },
+    composerDrafts: { ...state.composerDrafts, [tabId]: outcome.draft },
+    composerCaretRequests: {
+      ...state.composerCaretRequests,
+      [tabId]: { token, text: outcome.draft.text, caret: outcome.draft.text.length },
+    },
+    historyBrowse,
+  });
+  flushDraftPersistence(useAppStore.getState(), tabId, outcome.draft.text);
+  return outcome;
+}
+
+/**
+ * Settles one cancellation against the record captured before the frame was
+ * reduced. The capture is the liveness gate: a host `cancelled` echo arrives
+ * after the local record is already terminal and must not re-run the restore
+ * (which would overwrite the required `restored` notice with `untouched`).
+ */
+function settleComposerCancellation(
+  tabId: string,
+  operation: ComposerOperationRecord | null | undefined,
+  options: { sendHostCancel: boolean; keepNotice?: boolean } = { sendHostCancel: false },
+): void {
+  if (!operation) return;
+  // A candidate is already settled by the normal path, but a host-initiated
+  // cancel can race the candidate frame; it is still cancellable here.
+  if (!operationIsLive(operation) && operation.status !== "candidate") return;
+  const outcome = restoreDraftTextToTab(tabId, operationBaseFor(operation), operation.baseText);
+  // Direct fallback for the typed `/prompt` clear: if the operation ended while
+  // the composer is still empty, put the captured literal prompt back even when
+  // a host echo advanced the revision.
+  if (
+    outcome.status !== "restored" &&
+    typeof operation.baseText === "string" &&
+    (useAppStore.getState().prefs.drafts[tabId] ?? "").length === 0
+  ) {
+    useAppStore.getState().setDraft(tabId, operation.baseText);
+  }
+  if (options.keepNotice !== true && operation?.conflict === undefined) {
+    useAppStore
+      .getState()
+      .setComposerNotice(
+        tabId,
+        outcome.status === "restored"
+          ? REFINEMENT_CANCELLED_RESTORED_NOTICE
+          : REFINEMENT_CANCELLED_UNTOUCHED_NOTICE,
+        "info",
+      );
+  }
+  useAppStore.getState().applyComposerOperationEvent(tabId, { type: "cancel" });
+  if (options.sendHostCancel && operation?.operationId !== undefined) {
+    cancelHostComposerJob(tabId, operation, "cancelled by the user");
+  }
+}
+
+/** Drops an unappliable candidate and settles the operation terminally. */
+function dropComposerCandidate(
+  tabId: string,
+  operation: ComposerOperationRecord | null | undefined,
+  message: string,
+): void {
+  if (!operation) return;
+  cancelHostComposerJob(tabId, operation, message);
+  useAppStore.getState().applyComposerOperationEvent(tabId, { type: "drop" });
+  useAppStore.getState().setComposerNotice(tabId, message, "warn");
+}
+
+function appliedReceiptFor(
+  tabId: string,
+  operation: ComposerOperationRecord,
+): ComposerAppliedReceipt | undefined {
+  const receipts = useAppStore.getState().composerApplyReceipts[tabId] ?? [];
+  return (
+    receipts.find((receipt) => receipt.operationId === operation.operationId) ?? operation.applied
+  );
+}
+
+/**
+ * Applies one candidate directly against the captured base, before any
+ * `candidate` state is dispatched. A candidate that cannot be applied is dropped
+ * with a one-line notice; there is deliberately no result surface.
+ */
+function settleComposerCandidateFromHost(
+  tabId: string,
+  operation: ComposerOperationRecord | null | undefined,
+  raw: Record<string, unknown>,
+): void {
+  const operationId = typeof raw.operationId === "string" ? raw.operationId : "";
+  const candidateRevision = typeof raw.candidateRevision === "number" ? raw.candidateRevision : 0;
+  const text = typeof raw.text === "string" ? raw.text : "";
+  const acceptableStatus = operationIsLive(operation) || operation?.status === "candidate";
+  if (
+    !operation ||
+    operation.operationId !== operationId ||
+    !acceptableStatus ||
+    candidateRevision <= 0 ||
+    text.length === 0
+  ) {
+    return;
+  }
+  if (hasAttachmentDraft(tabId)) {
+    dropComposerCandidate(tabId, operation, REFINEMENT_FILES_DURING_NOTICE);
+    return;
+  }
+  const base = operationBaseFor(operation);
+  if (!base) {
+    dropComposerCandidate(tabId, operation, REFINEMENT_CONFLICT_NOTICE);
+    return;
+  }
+  const outcome = applyDraftCandidateToTab(tabId, base, {
+    operationId,
+    candidateRevision,
+    text,
+  });
+  if (outcome.status === "applied") {
+    useAppStore.getState().applyComposerOperationEvent(tabId, {
+      type: "applied",
+      operationId,
+      appliedRevision: candidateRevision,
+      disposition: outcome.receipt.disposition,
+      appliedAt: outcome.receipt.appliedAt,
+    });
+    void sendComposerAppliedReceipt(tabId, outcome.receipt);
+    return;
+  }
+  if (outcome.status === "refused" && outcome.reason === "closed-tab") return;
+  if (
+    outcome.status === "refused" &&
+    (outcome.reason === "duplicate" || outcome.reason === "already-applied")
+  ) {
+    const receipt = appliedReceiptFor(tabId, operation);
+    if (receipt) {
+      useAppStore.getState().applyComposerOperationEvent(tabId, {
+        type: "applied",
+        operationId: receipt.operationId,
+        appliedRevision: receipt.appliedRevision,
+        disposition: receipt.disposition,
+        appliedAt: receipt.appliedAt,
+      });
+      return;
+    }
+  }
+  const message =
+    outcome.status === "refused" && outcome.reason === "stale-base"
+      ? REFINEMENT_CONFLICT_NOTICE
+      : "The refined prompt could not be inserted; your draft was left untouched.";
+  dropComposerCandidate(tabId, operation, message);
+}
+
 /**
  * Sends the idempotent applied receipt for one settled operation (plan step
  * 19/22). The local applied transition happens first, so a lost acknowledgement
@@ -3202,71 +3982,6 @@ async function sendComposerAppliedReceipt(
       hint: `The refined prompt was inserted, but its receipt was lost — ${errorMessage(error)}`,
     });
   }
-}
-
-/**
- * Applies one candidate frame that arrived from the live host operation
- * (parity plan row 22). The candidate is applied only to the exact capture the
- * operation started from; newer typing (or an attachment change) turns it into
- * a recoverable conflict instead of replacing the draft.
- */
-async function applyComposerCandidateFromHost(
-  tabId: string,
-  candidate: Record<string, unknown>,
-): Promise<void> {
-  const operationId = typeof candidate.operationId === "string" ? candidate.operationId : "";
-  const candidateRevision =
-    typeof candidate.candidateRevision === "number" ? candidate.candidateRevision : 0;
-  const text = typeof candidate.text === "string" ? candidate.text : "";
-  if (!operationId || candidateRevision <= 0 || text.length === 0) return;
-
-  const store = useAppStore.getState();
-  const operation = store.composerOperations[tabId]?.operation;
-  if (!operation || operation.operationId !== operationId) return;
-  // A duplicate/replayed result frame or a late result after cancellation is
-  // never applied twice: the reducer already dropped it if terminal.
-  if (operation.status !== "candidate") return;
-  if (operation.candidate?.candidateRevision !== candidateRevision) return;
-
-  const attachmentRevision = operation.baseAttachmentRevision;
-  if (attachmentRevision === undefined) {
-    store.applyComposerOperationEvent(tabId, {
-      type: "candidate-conflict",
-      kind: "stale-base",
-      message:
-        "The captured draft version is unknown, so the refined prompt was not inserted. View or copy it, or replace your draft explicitly.",
-    });
-    return;
-  }
-
-  const outcome = applyDraftCandidateToTab(
-    tabId,
-    { revision: operation.baseRevision, attachmentRevision },
-    { operationId, candidateRevision, text },
-  );
-  if (outcome.status === "applied") {
-    useAppStore.getState().applyComposerOperationEvent(tabId, {
-      type: "applied",
-      operationId,
-      appliedRevision: candidateRevision,
-      disposition: outcome.receipt.disposition,
-      appliedAt: outcome.receipt.appliedAt,
-    });
-    await sendComposerAppliedReceipt(tabId, outcome.receipt);
-    return;
-  }
-  if (outcome.reason === "duplicate" || outcome.reason === "already-applied") return;
-  const message =
-    outcome.reason === "stale-base"
-      ? "Your draft changed while it was being refined. The refined prompt is kept below; View or Copy it, or replace your draft explicitly."
-      : outcome.reason === "empty-candidate"
-        ? "The refinement returned an empty prompt, so it was not inserted. Your draft is unchanged."
-        : "The refined prompt could not be inserted. Your draft is unchanged and the result is kept below.";
-  useAppStore.getState().applyComposerOperationEvent(tabId, {
-    type: "candidate-conflict",
-    kind: "stale-base",
-    message,
-  });
 }
 
 /**
@@ -3420,6 +4135,13 @@ async function reconcileComposerOperationTab(
             at: host.candidate.at,
           };
     if (!record || record.operationId === undefined) {
+      if (record && composerRequestCancelled(tabId, record.requestId)) {
+        // A start cancelled before its receipt: never adopt it back. Settle the
+        // host job when this read names it, and keep the local terminal state.
+        releaseComposerCancelledFence(tabId, record.requestId);
+        cancelHostComposerJob(tabId, host, "cancelled before the started receipt arrived");
+        return false;
+      }
       after.applyComposerOperationEvent(tabId, {
         type: "adopt",
         binding,
@@ -3432,9 +4154,15 @@ async function reconcileComposerOperationTab(
         updatedAt: host.updatedAt,
         ...(candidate === undefined ? {} : { candidate }),
       });
-      return composerOperationReconcilable(
-        useAppStore.getState().composerOperations[tabId]?.operation,
-      );
+      const adopted = useAppStore.getState().composerOperations[tabId]?.operation;
+      if (candidate !== undefined && adopted !== undefined) {
+        // A reloaded renderer has no captured base (`adopt` writes 0), so this
+        // settles terminally with the conflict notice instead of leaving an
+        // invisible candidate that blocks Esc/Stop and the next refinement.
+        settleComposerCandidateFromHost(tabId, adopted, candidate);
+        return false;
+      }
+      return composerOperationReconcilable(adopted);
     }
     after.applyComposerOperationEvent(tabId, {
       type: "reconcile",
@@ -3450,10 +4178,14 @@ async function reconcileComposerOperationTab(
       },
       ...(candidate === undefined ? {} : { candidate }),
     });
+    const reconciled = useAppStore.getState().composerOperations[tabId]?.operation;
+    if (candidate !== undefined && reconciled !== undefined) {
+      settleComposerCandidateFromHost(tabId, reconciled, candidate);
+      await recoverComposerAppliedReceiptsForTab(tabId);
+      return false;
+    }
     await recoverComposerAppliedReceiptsForTab(tabId);
-    return composerOperationReconcilable(
-      useAppStore.getState().composerOperations[tabId]?.operation,
-    );
+    return composerOperationReconcilable(reconciled);
   } finally {
     composerReconcileInFlight.delete(tabId);
     if (composerReconcileQueued.delete(tabId)) {
@@ -3469,6 +4201,15 @@ async function reconcileComposerOperationTab(
  * is cancelled first (so a late frame cannot apply), then the host is asked to
  * cancel the job/grant. Draft text and attachments are never touched.
  */
+function resetComposerOperationTab(tabId: string): void {
+  discardComposerEarlyFrames(tabId);
+  const state = useAppStore.getState();
+  state.applyComposerOperationEvent(tabId, { type: "reset" });
+  const notices = { ...useAppStore.getState().composerNotices };
+  delete notices[tabId];
+  useAppStore.setState({ composerNotices: notices });
+}
+
 function invalidateComposerOperationTab(
   tabId: string,
   kind: ComposerOperationConflictKind,
@@ -3508,14 +4249,64 @@ function invalidateComposerOperationTab(
  * A withdrawn/disabled control or a republished generation cancels live work
  * instead of leaving a cached candidate applicable.
  */
+/**
+ * Sends `composer.cancel` for exactly one known operation. Best-effort: the
+ * local record is already settled, and a host that already dropped the job
+ * answers not-found, which is the same outcome.
+ */
+function cancelHostComposerJob(
+  tabId: string,
+  operation: { requestId: string; operationId?: string | undefined },
+  reason: string,
+): void {
+  if (operation.operationId === undefined) return;
+  const api = bridge();
+  if (!api?.sessions) return;
+  void Promise.resolve()
+    .then(() =>
+      api.sessions.request({
+        tabId,
+        method: "composer.cancel",
+        params: {
+          contract: COMPOSER_TRANSFORM_CONTRACT,
+          requestId: operation.requestId,
+          operationId: operation.operationId,
+          reason,
+          at: Date.now(),
+        },
+      }),
+    )
+    .catch(() => {
+      /* already-terminal is the intended outcome */
+    });
+}
+
 function publishContributions(
   tabId: string,
   snapshot: ReturnType<typeof sanitizeContributionSnapshot>,
 ): void {
+  const before = useAppStore.getState().composerOperations[tabId]?.operation;
   useAppStore.setState((state) => ({
     contributions: { ...state.contributions, [tabId]: snapshot },
   }));
   useAppStore.getState().applyComposerOperationEvent(tabId, { type: "descriptor", snapshot });
+  // A descriptor push that genuinely invalidates live work must also stop the
+  // host job; otherwise the refinement keeps running with no applicable target.
+  const after = useAppStore.getState().composerOperations[tabId]?.operation;
+  if (!before || !after || before.requestId !== after.requestId) return;
+  const wasLive =
+    before.status === "starting" ||
+    before.status === "running" ||
+    before.status === "awaiting-input";
+  const stillLive =
+    after.status === "starting" || after.status === "running" || after.status === "awaiting-input";
+  if (wasLive && !stillLive && !after.applied) {
+    cancelHostComposerJob(
+      tabId,
+      after,
+      after.conflict?.message ?? "the composer control was withdrawn",
+    );
+  }
 }
 
 /**
@@ -3602,10 +4393,31 @@ function applyComposerHostEvent(tabId: string, eventName: string, payload: unkno
   }
   const mapped = composerOperationEventFromHost(eventName, payload);
   if (mapped === undefined) return;
+  // Capture liveness BEFORE reducing this frame. The reducer may turn a
+  // `cancelled` failure into a terminal record; the settlement must still see
+  // the live pre-dispatch record so a host-initiated cancellation restores the
+  // draft and shows the exact notice.
+  const before = useAppStore.getState().composerOperations[tabId]?.operation;
+  if (eventName === COMPOSER_TRANSFORM_EVENTS.result) {
+    const record = (payload ?? {}) as Record<string, unknown>;
+    if (typeof record.text === "string") {
+      settleComposerCandidateFromHost(tabId, before, record);
+      return;
+    }
+    state.applyComposerOperationEvent(tabId, mapped);
+    const rawFailure = (record.failure ?? record) as Record<string, unknown> | undefined;
+    const code = typeof rawFailure?.code === "string" ? rawFailure.code : "";
+    const message = typeof rawFailure?.message === "string" ? rawFailure.message.trim() : "";
+    if (code === "cancelled") {
+      settleComposerCancellation(tabId, before, { sendHostCancel: false });
+      return;
+    }
+    if (message.length > 0) {
+      useAppStore.getState().setComposerNotice(tabId, message, "warn");
+    }
+    return;
+  }
   state.applyComposerOperationEvent(tabId, mapped);
-  if (eventName !== COMPOSER_TRANSFORM_EVENTS.result) return;
-  const record = (payload ?? {}) as Record<string, unknown>;
-  if (typeof record.text === "string") void applyComposerCandidateFromHost(tabId, record);
 }
 
 /**
@@ -3634,6 +4446,12 @@ async function startComposerTransformSend(
     literalText?: string;
     /** Arm the control for this explicit typed request before starting. */
     arm?: boolean;
+    /**
+     * An explicit one-click/typed start of the canonical Workflow control.
+     * It bypasses only the legacy arm requirement (Desktop has no arming step);
+     * every binding, descriptor, draft and ownership fence still applies.
+     */
+    direct?: boolean;
   } = {},
 ): Promise<ComposerSendDisposition> {
   const state = useAppStore.getState();
@@ -3661,21 +4479,21 @@ async function startComposerTransformSend(
   }
 
   const live = await reconcileComposerOperationTab(tabId).then(() => useAppStore.getState());
+  // Re-read the live draft AFTER the awaits. The initial capture is only a
+  // preflight; the clear below must be a CAS or typing during ensureSession/
+  // reconcile would be erased.
+  const currentDraft = useAppStore.getState().draftSnapshot(tabId);
+  if (currentDraft.text !== text) {
+    useAppStore.setState({ hint: "The draft changed while sending — press Send again." });
+    return "refused";
+  }
   // A live operation for this composer (for example after a renderer reload
   // that lost the record) is adopted instead of starting a second provider
-  // call. A ready candidate is left for the explicit apply decision.
+  // call. A ready candidate is settled by reconciliation before this point.
   const liveRecord = live.composerOperations[tabId]?.operation;
-  if (
-    liveRecord &&
-    (composerOperationReconcilable(liveRecord) || liveRecord.status === "candidate")
-  ) {
-    useAppStore.setState({
-      hint:
-        liveRecord.status === "candidate"
-          ? "The refinement already produced a result — review it below."
-          : "A refinement is already running in this tab.",
-    });
-    return liveRecord.status === "candidate" ? "refined" : "refining";
+  if (liveRecord && composerOperationReconcilable(liveRecord)) {
+    useAppStore.setState({ hint: "A refinement is already running in this tab." });
+    return "refining";
   }
   const binding = composerBindingFor(live, tabId);
   if (!binding) {
@@ -3692,50 +4510,78 @@ async function startComposerTransformSend(
   // A typed `/command <prompt>` is an explicit refinement request, even while
   // the one-shot toggle is off: arm exactly this control for the operation. The
   // applied receipt disarms it again, so the next Send is an ordinary send.
-  if (options.arm === true) {
+  // A typed `/prompt` is already an explicit request. For the canonical
+  // Workflow control Desktop has no arming step, so it starts directly instead
+  // of recording a one-shot arm that could redirect a later Send. Generic
+  // publishers keep their old arm-then-start behaviour.
+  const directStart =
+    options.direct === true || (options.arm === true && isWorkflowComposerControl(control));
+  if (options.arm === true && !directStart) {
     useAppStore.getState().setComposerControlArmed(tabId, control.ownerId, control.id, true);
   }
   // The operation input is the literal prompt (typed command arguments) or the
-  // whole live draft (an armed Send). The base revision is always the live
-  // draft's, so apply still replaces exactly the buffer the user submitted.
+  // whole live draft (an armed Send). Desktop has no arming step for the
+  // canonical Workflow control.
   const literal = options.literalText;
+  // Typed `/prompt` clears the command line before the operation starts. The
+  // clear is a CAS against the post-await draft read above.
+  let baseCapture = currentDraft;
+  if (literal !== undefined) {
+    useAppStore.getState().setDraft(tabId, "");
+    baseCapture = useAppStore.getState().draftSnapshot(tabId);
+  }
   const operationDraft =
     literal === undefined
-      ? capture
+      ? baseCapture
       : {
-          ...capture,
+          ...baseCapture,
           text: literal,
           expandedText: useAppStore.getState().expandPastes(tabId, literal),
           selection: {
-            start: Math.min(capture.selection.start, literal.length),
-            end: Math.min(capture.selection.end, literal.length),
+            start: Math.min(baseCapture.selection.start, literal.length),
+            end: Math.min(baseCapture.selection.end, literal.length),
           },
         };
+  const restoreTypedStart = (): void => {
+    if (literal === undefined) return;
+    restoreDraftTextToTab(
+      tabId,
+      {
+        revision: baseCapture.revision,
+        attachmentRevision: baseCapture.attachmentRevision,
+      },
+      literal,
+    );
+  };
   const built = buildComposerTransformStart({
     requestId,
     binding,
     control,
     draft: operationDraft,
-    attachments: composerDraftFor(live, tabId).attachments,
+    attachments: composerDraftFor(useAppStore.getState(), tabId).attachments,
   });
   if (!built.ok) {
+    restoreTypedStart();
     useAppStore.setState({ hint: built.message });
     return "refused";
   }
 
+  state.setComposerNotice(tabId, null);
   live.applyComposerOperationEvent(tabId, {
     type: "start",
     requestId,
     ownerId: control.ownerId,
     controlId: control.id,
-    baseRevision: capture.revision,
-    baseAttachmentRevision: capture.attachmentRevision,
+    baseRevision: baseCapture.revision,
+    baseAttachmentRevision: baseCapture.attachmentRevision,
     baseText: operationDraft.text,
     binding,
     descriptorGeneration: control.descriptorGeneration,
+    ...(directStart ? { direct: true } : {}),
   });
   const started = composerOperationStateFor(useAppStore.getState(), tabId);
   if (started.operation?.status !== "starting") {
+    restoreTypedStart();
     const derived = composerOperationDerivedFor(useAppStore.getState(), tabId);
     useAppStore.setState({
       hint: derived.conflict?.message ?? "A refinement is already active in this tab.",
@@ -3745,6 +4591,8 @@ async function startComposerTransformSend(
 
   const api = bridge();
   if (!api?.sessions) {
+    restoreTypedStart();
+    useAppStore.getState().applyComposerOperationEvent(tabId, { type: "cancel" });
     useAppStore.setState({ hint: "This host cannot refine a draft — turn Refine off to send." });
     return "refused";
   }
@@ -3755,6 +4603,19 @@ async function startComposerTransformSend(
       params: built.request,
     });
     useAppStore.getState().applyComposerOperationEvent(tabId, { type: "started", receipt });
+    if (composerRequestCancelled(tabId, requestId)) {
+      // The user cancelled while the receipt was in flight. The local record is
+      // already terminal, so stop the host job by its now-known id instead of
+      // replaying early frames or reviving it through `composer.current`.
+      discardComposerEarlyFrames(tabId);
+      releaseComposerCancelledFence(tabId, requestId);
+      cancelHostComposerJob(
+        tabId,
+        { requestId, operationId: (receipt as { operationId?: string } | null)?.operationId },
+        "cancelled before the started receipt arrived",
+      );
+      return "refused";
+    }
     // A candidate/progress frame can win the race against this receipt (the
     // host starts companion work before the response crosses IPC); replay the
     // held frames now that the record has an operationId.
@@ -3763,6 +4624,7 @@ async function startComposerTransformSend(
   } catch (error) {
     discardComposerEarlyFrames(tabId);
     const message = errorMessage(error);
+    restoreTypedStart();
     useAppStore.getState().applyComposerOperationEvent(tabId, {
       type: "failure",
       failure: {
@@ -3917,6 +4779,11 @@ async function requestSessionPage(
   return parseSessionListPage(response);
 }
 
+/** True while an extension owns a visible working surface for the tab. */
+function extensionWorkingForTab(tabId: string): boolean {
+  return extensionOwnsWork(useAppStore.getState().extensionUi[tabId]?.working);
+}
+
 export const useAppStore = create<AppStateShape>()((set, get) => ({
   view: "welcome",
   project: null,
@@ -3937,6 +4804,8 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
   info: null,
   mainOutdated: null,
   hint: null,
+  composerNotices: {},
+  composerNoticeTones: {},
   offlineNotice: null,
   staleHosts: {},
   tabs: [],
@@ -3972,11 +4841,14 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
   importPrompt: null,
   pasteBodies: {},
   composerDrafts: {},
+  commitDrafts: {},
+  commitDraftFallback: {},
   composerApplyReceipts: {},
   composerOperations: {},
   composerCaretRequests: {},
   pasteCounter: 1,
   expandedEditorOpen: false,
+  expandedEditorTabId: null,
   expandedEditorError: null,
   expandedEditorBusy: false,
   shareOpen: false,
@@ -4000,6 +4872,7 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
   historySeed: {},
   historyBrowse: {},
   completionCommands: {},
+  refinementProvenance: {},
   completionFiles: {},
   modelCatalog: {},
   providerAuth: {},
@@ -4074,6 +4947,7 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
   gitBranches: {},
   commitModels: {},
   commitGeneration: {},
+  commitGenerationFallback: {},
   checkpoints: {},
   checkpointsError: null,
   checkpointsUndoRef: {},
@@ -4144,8 +5018,9 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
     if (!api?.prefs) return terminal;
     try {
       const saved = await api.prefs.set({ terminal });
-      const composerDrafts = syncDraftRecords(get(), saved.drafts);
-      set(composerDrafts ? { prefs: saved, composerDrafts } : { prefs: saved });
+      // An echo of this write, not a hydration: merge only the owned field so a
+      // debounced draft save that landed meanwhile is never rolled back.
+      set({ prefs: { ...get().prefs, terminal: saved.terminal } });
       return saved.terminal;
     } catch (error) {
       get().noteFailure(error);
@@ -4160,9 +5035,10 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
     if (!api?.prefs) return get().prefs;
     try {
       const saved = await api.prefs.set({ editor });
-      const composerDrafts = syncDraftRecords(get(), saved.drafts);
-      set(composerDrafts ? { prefs: saved, composerDrafts } : { prefs: saved });
-      return saved;
+      // As with terminal: adopt the normalized editor field only; the reply
+      // carries stale drafts that must not overwrite live composer text.
+      set({ prefs: { ...get().prefs, editor: saved.editor } });
+      return get().prefs;
     } catch (error) {
       get().noteFailure(error);
       throw error;
@@ -4578,6 +5454,23 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
 
   setHint: (hint) => set({ hint }),
 
+  setComposerNotice: (tabId, message, tone = "warn") => {
+    const current = get().composerNotices;
+    const tones = get().composerNoticeTones;
+    if (message === null) {
+      if (!(tabId in current) && !(tabId in tones)) return;
+      const { [tabId]: _removed, ...rest } = current;
+      const { [tabId]: _removedTone, ...restTones } = tones;
+      set({ composerNotices: rest, composerNoticeTones: restTones });
+      return;
+    }
+    if (current[tabId] === message && tones[tabId] === tone) return;
+    set({
+      composerNotices: { ...current, [tabId]: message },
+      composerNoticeTones: { ...tones, [tabId]: tone },
+    });
+  },
+
   noteFailure: (error) => {
     const message = errorMessage(error);
     set({
@@ -4643,12 +5536,29 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
     }
     try {
       const prefs = await api.prefs.get();
-      const composerDrafts = syncDraftRecords(get(), prefs.drafts);
-      set(
-        composerDrafts
-          ? { prefs, prefsLoaded: true, composerDrafts }
-          : { prefs, prefsLoaded: true },
-      );
+      // Hydration can land after the user typed (or started a history walk):
+      // those tabs own a record/browse the saved map must not overwrite.
+      const localDraftIds = new Set([
+        ...Object.keys(get().composerDrafts),
+        ...Object.keys(get().historyBrowse),
+      ]);
+      if (localDraftIds.size === 0) {
+        // No local draft state to lose: the saved map is the truth.
+        const composerDrafts = syncDraftRecords(get(), prefs.drafts);
+        set(
+          composerDrafts
+            ? { prefs, prefsLoaded: true, composerDrafts }
+            : { prefs, prefsLoaded: true },
+        );
+      } else {
+        // Adopt saved entries only for untouched tabs; every touched tab keeps
+        // its visible text, history stash and revision.
+        const drafts = { ...get().prefs.drafts };
+        for (const [tabId, text] of Object.entries(prefs.drafts)) {
+          if (!localDraftIds.has(tabId)) drafts[tabId] = text;
+        }
+        set({ prefs: { ...prefs, drafts }, prefsLoaded: true });
+      }
       // Preferences can arrive after a transcript was already hydrated (tabs and
       // history load independently). Re-annotate it, so a reopened command
       // prompt is collapsed without fetching history again.
@@ -4731,6 +5641,7 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
       if (ids.has(tab.id)) continue;
       closedTabIds.add(tab.id);
       tabLifetimeTokens.delete(tab.id);
+      clearPendingAttachmentCards(tab.id);
       closedIds.push(tab.id);
       // A response for a closed tab must never land in its (soon pruned) slot.
       invalidateContributionReads(tab.id);
@@ -4891,11 +5802,7 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
     if (envelope.events.some((entry) => entry.event === "session.recovered")) {
       // A recovered/restarted host owns no previous job or grant: cancel the
       // local operation (keeping the draft) before any late frame is reduced.
-      get().invalidateComposerOperation(
-        envelope.tabId,
-        "stale-binding",
-        "The host restarted, so this refinement was cancelled. Your draft is unchanged.",
-      );
+      resetComposerOperationTab(envelope.tabId);
       set(resetTabExtensionUi(envelope.tabId));
       get().clearStaleHost(envelope.tabId);
       get().invalidateCommands(envelope.tabId);
@@ -4914,11 +5821,7 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
       )?.sessionId;
       const previousId = typeof previous === "string" ? previous : null;
       if (nextId !== null && nextId !== previousId) {
-        get().invalidateComposerOperation(
-          envelope.tabId,
-          "stale-binding",
-          "The session was replaced (new/resume/fork/rewind), so this refinement was cancelled. Your draft is unchanged.",
-        );
+        resetComposerOperationTab(envelope.tabId);
         get().resetTranscript(envelope.tabId);
         set(resetTabExtensionUi(envelope.tabId));
         get().invalidateCommands(envelope.tabId);
@@ -4930,12 +5833,9 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
     // statuses/widgets/dialogs belong to the outgoing runner too, and any live
     // operation/grant from that generation is invalidated (plan step 23).
     if (identityChanged && !replacedReset) {
-      get().invalidateComposerOperation(
-        envelope.tabId,
-        "stale-binding",
-        "The session was reloaded, so this refinement was cancelled. Your draft is unchanged.",
-      );
+      resetComposerOperationTab(envelope.tabId);
       set(resetTabExtensionUi(envelope.tabId));
+      void get().loadExtensionUi(envelope.tabId);
     }
     const suppressStaleExtensionError = replacedReset || identityChanged;
     // A trust refusal is a project-level question, not transcript content: raise
@@ -5033,10 +5933,11 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
       originsChanged = true;
     }
     if (originsChanged) get().setPrefs({ promptOrigins });
+    const reduced = reduceSessionEvents(current, rest, envelope.seq);
     set({
       transcripts: {
         ...get().transcripts,
-        [envelope.tabId]: reduceSessionEvents(current, rest, envelope.seq),
+        [envelope.tabId]: flushPendingAttachmentCards(envelope.tabId, reduced),
       },
     });
   },
@@ -5053,6 +5954,10 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
     }
     const previousEpoch = get().sessionEpochs[envelope.tabId] ?? 0;
     if (typeof envelope.sessionEpoch === "number") {
+      if (envelope.sessionEpoch !== previousEpoch) {
+        // A replaced session can never match a card accepted by the old one.
+        clearPendingAttachmentCards(envelope.tabId, envelope.sessionEpoch);
+      }
       set({
         sessionEpochs: { ...get().sessionEpochs, [envelope.tabId]: envelope.sessionEpoch },
       });
@@ -5105,7 +6010,10 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
         if (isTabClosedCancellation(result)) return;
         transcriptHydrateNoted.delete(tabId);
         const base = get().transcripts[tabId] ?? createTranscriptState();
-        const hydrated = hydrateMessages(base, result.messages ?? [], get().prefs.promptOrigins);
+        const hydrated = flushPendingAttachmentCards(
+          tabId,
+          hydrateMessages(base, result.messages ?? [], get().prefs.promptOrigins),
+        );
         set({
           transcripts: { ...get().transcripts, [tabId]: hydrated },
           // A resumed session rebuilds history from its user messages, exactly
@@ -5143,13 +6051,22 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
     const api = bridge();
     if (!api?.sessions) return;
     try {
-      const response = (await api.sessions.request({
-        tabId,
-        method: "messages.get",
-        params: { attachmentTurnId: result.turnId },
-      })) as { attachmentCard?: unknown };
+      // The association is persisted as part of the send, but the response can
+      // beat that write; a bounded backoff retry is cheaper than losing the card.
+      let card: AttachmentTranscriptCard | null = null;
+      for (const delay of [0, 25, 50, 100, 200, 400, 800] as const) {
+        if (delay > 0) {
+          await new Promise<void>((resolve) => setTimeout(resolve, delay));
+        }
+        const response = (await api.sessions.request({
+          tabId,
+          method: "messages.get",
+          params: { attachmentTurnId: result.turnId },
+        })) as { attachmentCard?: unknown };
+        card = validateAttachmentTranscriptCard(response.attachmentCard);
+        if (card) break;
+      }
       if (closedTabIds.has(tabId) || !get().tabs.some((tab) => tab.id === tabId)) return;
-      const card = validateAttachmentTranscriptCard(response.attachmentCard);
       if (
         !card ||
         card.turnId !== result.turnId ||
@@ -5157,11 +6074,20 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
       )
         return;
       const transcript = get().transcripts[tabId];
-      if (!transcript) return;
-      const reconciled = applyAttachmentTranscriptCard(transcript, card);
-      if (reconciled !== transcript) {
-        set({ transcripts: { ...get().transcripts, [tabId]: reconciled } });
+      if (transcript) {
+        const reconciled = applyAttachmentTranscriptCard(transcript, card);
+        if (reconciled !== transcript) {
+          set({ transcripts: { ...get().transcripts, [tabId]: reconciled } });
+          return;
+        }
       }
+      // The live message (or the transcript itself) has not been folded yet:
+      // keep the card until it is.
+      rememberPendingAttachmentCard({
+        tabId,
+        card,
+        sessionEpoch: get().sessionEpochs[tabId] ?? 0,
+      });
     } catch {
       // History hydration remains authoritative; reconciliation is best-effort.
     }
@@ -5652,12 +6578,12 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
       await get().cancelComposerOperation(tabId);
       return;
     }
-    const extensionBusy = (id: string): boolean => {
-      const working = get().extensionUi[id]?.working;
-      return working?.message != null && working.visible !== false;
-    };
     const tab = get().tabs.find((entry) => entry.id === tabId);
-    if (!tab || tab.kind !== "session" || (tab.status !== "running" && !extensionBusy(tabId)))
+    if (
+      !tab ||
+      tab.kind !== "session" ||
+      (tab.status !== "running" && !extensionWorkingForTab(tabId))
+    )
       return;
     const now = Date.now();
     if (now - (lastInterruptAt.get(tabId) ?? 0) < INTERRUPT_DEDUPE_MS) return;
@@ -5680,7 +6606,7 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
     const live = get().tabs.find((entry) => entry.id === tabId);
     if (!live) return;
     const liveRunning = live.status === "running";
-    if (!liveRunning && !extensionBusy(tabId)) return;
+    if (!liveRunning && !extensionWorkingForTab(tabId)) return;
     // An idle extension-owned round is paused by its handler; an unconsumed
     // key must not stop a run that does not exist.
     if (liveRunning && !consumed) await get().stopRun(tabId);
@@ -6077,6 +7003,15 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
     const trimmed = text.trim();
     const tab = get().tabs.find((entry) => entry.id === tabId);
     if (!api?.sessions || !tab || trimmed.length === 0) return false;
+    // Second-Send rule (Desktop has no SDK-style input queue): while the
+    // canonical refinement is live, an ordinary prompt must not consume the
+    // draft it is going to replace. The draft stays editable and nothing is
+    // queued; shell and unrelated slash commands take their own paths first.
+    if (workflowRefinementLive(get(), tabId)) {
+      get().setComposerNotice(tabId, WORKFLOW_REFINEMENT_BUSY_NOTICE);
+      set({ hint: WORKFLOW_REFINEMENT_BUSY_NOTICE });
+      return false;
+    }
     // A published input contribution owns the turn: prose and ! shell commands
     // are refused. Slash commands stay available (the extension decides which
     // ones it allows). No status text is parsed: the extension says it directly.
@@ -6136,6 +7071,13 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
     const trimmed = text.trim();
     const tab = get().tabs.find((entry) => entry.id === tabId);
     if (!tab || !bridge()?.attachments) return false;
+    // Same narrow rule as an ordinary prompt: a live refinement owns the draft
+    // it will replace, so a managed-file send is refused (never queued).
+    if (workflowRefinementLive(get(), tabId)) {
+      get().setComposerNotice(tabId, WORKFLOW_REFINEMENT_BUSY_NOTICE);
+      set({ hint: WORKFLOW_REFINEMENT_BUSY_NOTICE });
+      return false;
+    }
     const sessionState = get().sessionStates[tabId] as
       { streaming?: unknown; compacting?: unknown; retrying?: unknown } | undefined;
     if (
@@ -6186,6 +7128,18 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
 
   sendPrompt: async (tabId, text, options = {}) => {
     const trimmedInput = text.trim();
+    // Typed refinement intent is resolved BEFORE the managed-file guard so the
+    // user gets the refinement notice (and so refinement never silently becomes
+    // an attachment turn). The draft and files stay untouched either way.
+    if (
+      trimmedInput.startsWith("/") &&
+      hasAttachmentDraft(tabId) &&
+      get().composerCommandRefineIntent(tabId, text)
+    ) {
+      get().setComposerNotice(tabId, WORKFLOW_REFINEMENT_FILES_NOTICE);
+      set({ hint: WORKFLOW_REFINEMENT_FILES_NOTICE });
+      return "refused";
+    }
     // A selected managed draft owns the send: a menu, palette or direct store
     // caller must never silently send text-only while files are retained.
     if (hasAttachmentDraft(tabId)) {
@@ -6286,6 +7240,109 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
 
   composerOperationOwnsStop: (tabId) => liveComposerOperationFor(get(), tabId) !== undefined,
 
+  workflowRefinementLive: (tabId) => workflowRefinementLive(get(), tabId),
+
+  composerCommandRefineIntent: (tabId, text) => {
+    const trimmed = text.trim();
+    if (!trimmed.startsWith("/")) return false;
+    const parsed = parseCommandInput(trimmed);
+    if (!parsed) return false;
+    const state = get();
+    const known = state.completionCommands[tabId];
+    // A cold command cache cannot classify: only a resolved entry may claim
+    // refinement intent, so nothing is started from a guess.
+    const entry = known?.find((command) => command.name === parsed.name);
+    if (!entry) return false;
+    const route = composerCommandTransformRouteFor(state, tabId, {
+      name: parsed.name,
+      argument: parsed.argument,
+      ...(entry.source === undefined ? {} : { source: entry.source }),
+      ...(entry.sourceInfo === undefined ? {} : { sourceInfo: entry.sourceInfo }),
+    });
+    return route.kind === "transform";
+  },
+
+  refinePromptFromButton: async (tabId) => {
+    const state = get();
+    const tab = state.tabs.find((entry) => entry.id === tabId);
+    if (!tab) return "refused";
+    const control = composerOperationStateFor(state, tabId).projection.controls.find(
+      isWorkflowComposerControl,
+    );
+    if (!control) {
+      state.setComposerNotice(tabId, "Prompt refinement is not available in this session.");
+      return "refused";
+    }
+    const derived = composerOperationDerivedFor(state, tabId);
+    if (derived.isConflict) {
+      state.setComposerNotice(
+        tabId,
+        derived.conflict?.message ?? "The composer is conflicting; resolve it before refining.",
+      );
+      return "refused";
+    }
+    if (derived.isRunning || derived.isAwaitingInput) {
+      state.setComposerNotice(tabId, WORKFLOW_REFINEMENT_BUSY_NOTICE);
+      return "refused";
+    }
+    if (!control.enabled) {
+      state.setComposerNotice(
+        tabId,
+        control.disabledReason ?? "Prompt refinement is not available right now.",
+      );
+      return "refused";
+    }
+    const draft = state.draftSnapshot(tabId);
+    const text = draft.text;
+    if (text.trim().length === 0) {
+      state.setComposerNotice(
+        tabId,
+        draft.attachments.length > 0
+          ? WORKFLOW_REFINEMENT_FILES_NOTICE
+          : "Enter a prompt first — the Refine button only rewrites draft text.",
+      );
+      return "refused";
+    }
+    const trimmed = text.trim();
+    if (trimmed.startsWith("/") || isShellCommand(trimmed)) {
+      state.setComposerNotice(
+        tabId,
+        trimmed === ""
+          ? "Enter a prompt first."
+          : trimmed.startsWith("/prompt")
+            ? "That draft is already a /prompt command — press Enter or Send to refine it."
+            : "Refine only rewrites plain draft text — send or clear the command first.",
+      );
+      return "refused";
+    }
+    if (hasAttachmentDraft(tabId)) {
+      state.setComposerNotice(tabId, WORKFLOW_REFINEMENT_FILES_NOTICE);
+      return "refused";
+    }
+    if (contributionInputLocked(state.contributions[tabId])) {
+      state.setComposerNotice(
+        tabId,
+        "An extension owns this turn — use its controls before refining.",
+      );
+      return "refused";
+    }
+    if (tab.status === "running") {
+      state.setComposerNotice(tabId, "Refine needs an idle session — wait for the run to finish.");
+      return "refused";
+    }
+    if (
+      (state.sessionStates[tabId] as { bashRunning?: boolean } | undefined)?.bashRunning === true
+    ) {
+      state.setComposerNotice(tabId, "A shell command is running — wait for it or cancel it.");
+      return "refused";
+    }
+    if (queuedComposerMessages(state, tabId) > 0) {
+      state.setComposerNotice(tabId, "Clear the queued messages before refining.");
+      return "refused";
+    }
+    return startComposerTransformSend(tabId, text, control, { direct: true });
+  },
+
   cancelComposerOperation: async (tabId) => {
     const operation = liveComposerOperationFor(get(), tabId);
     // Nothing live owns the key: let the caller fall through to its own stop
@@ -6295,41 +7352,46 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
     if (composerCancelInFlight.has(key)) return true;
     composerCancelInFlight.add(key);
     try {
-      // During bootstrap the started receipt has not named the host operation
-      // yet, so only the local record can be settled. A late receipt/candidate
-      // is then dropped by the terminal-status fence.
+      // Settle locally FIRST. The host echoes a `cancelled` result frame for
+      // every composer.cancel; because this record is already terminal by the
+      // time that frame arrives, the frame's pre-dispatch capture is terminal
+      // and cannot re-restore over the draft or replace the exact notice.
       if (operation.operationId === undefined) {
-        get().applyComposerOperationEvent(tabId, { type: "cancel" });
+        // The receipt has not named the host job yet. Remember that this exact
+        // request is cancelled so the late receipt can dispose the host job.
+        fenceComposerRequestCancelled(tabId, operation.requestId);
+        settleComposerCancellation(tabId, operation, { sendHostCancel: false });
         return true;
       }
+      settleComposerCancellation(tabId, operation, { sendHostCancel: false });
       const api = bridge();
-      if (!api?.sessions) {
-        set({
-          hint: "This host cannot cancel a refinement — wait for it to finish, then try again.",
+      if (!api?.sessions) return true;
+      try {
+        await api.sessions.request({
+          tabId,
+          method: "composer.cancel",
+          params: {
+            contract: COMPOSER_TRANSFORM_CONTRACT,
+            requestId: operation.requestId,
+            operationId: operation.operationId,
+            reason: "cancelled by the user",
+            at: Date.now(),
+          },
         });
-        return true;
+      } catch (error) {
+        // The local draft/notice are already settled; the host may still finish
+        // a model call, but its late result is ignored.
+        set({ hint: `The refinement could not be cancelled — ${errorMessage(error)}` });
       }
-      await api.sessions.request({
-        tabId,
-        method: "composer.cancel",
-        params: {
-          contract: COMPOSER_TRANSFORM_CONTRACT,
-          requestId: operation.requestId,
-          operationId: operation.operationId,
-          reason: "cancelled by the user",
-          at: Date.now(),
-        },
-      });
-      get().applyComposerOperationEvent(tabId, { type: "cancel" });
-      return true;
-    } catch (error) {
-      // The refinement still owns Esc/Stop even when cancellation failed:
-      // falling through here would pause/abort an unrelated Review or turn.
-      set({ hint: `The refinement could not be cancelled — ${errorMessage(error)}` });
       return true;
     } finally {
       composerCancelInFlight.delete(key);
     }
+  },
+
+  cancelComposerOperationForQuestionnaire: async (tabId) => {
+    if (!composerOperationDerivedFor(get(), tabId).isAwaitingInput) return false;
+    return get().cancelComposerOperation(tabId);
   },
 
   applyComposerOperationEvent: (tabId, event) => {
@@ -6343,6 +7405,10 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
   },
 
   setComposerControlArmed: (tabId, ownerId, controlId, armed) => {
+    // Desktop has no arming step for the canonical Workflow refinement: the
+    // typed `/prompt` entrance and the composer button are both explicit, so a
+    // legacy checked/arm value must never redirect a later ordinary Send.
+    if (ownerId === WORKFLOW_OWNER_ID) return;
     get().applyComposerOperationEvent(tabId, { type: "arm", ownerId, controlId, armed });
   },
 
@@ -6360,9 +7426,19 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
     if (!api?.sessions) return cached ?? [];
     try {
       const response = (await api.sessions.request({ tabId, method: "commands.list" })) as
-        { commands?: HostCommandEntry[] } | undefined;
+        | {
+            commands?: HostCommandEntry[];
+            refinement?: WorkflowRefinementProvenance;
+          }
+        | undefined;
       const commands = Array.isArray(response?.commands) ? response.commands : [];
-      set({ completionCommands: { ...get().completionCommands, [tabId]: commands } });
+      const refinement = response?.refinement;
+      set({
+        completionCommands: { ...get().completionCommands, [tabId]: commands },
+        ...(refinement && typeof refinement === "object"
+          ? { refinementProvenance: { ...get().refinementProvenance, [tabId]: refinement } }
+          : {}),
+      });
       return commands;
     } catch (error) {
       get().noteFailure(error);
@@ -6372,7 +7448,8 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
 
   invalidateCommands: (tabId) => {
     const { [tabId]: _removed, ...rest } = get().completionCommands;
-    set({ completionCommands: rest });
+    const { [tabId]: _stale, ...provenance } = get().refinementProvenance;
+    set({ completionCommands: rest, refinementProvenance: provenance });
   },
 
   completeCommandArguments: async (tabId, name, prefix) => {
@@ -6439,6 +7516,13 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
 
   runCommandInput: async (tabId, text, options = {}) => {
     if (hasAttachmentDraft(tabId)) {
+      // A typed refinement with files selected explains itself as a refinement,
+      // not as a generic "commands cannot consume files" refusal.
+      if (text.trim().startsWith("/") && get().composerCommandRefineIntent(tabId, text)) {
+        get().setComposerNotice(tabId, WORKFLOW_REFINEMENT_FILES_NOTICE);
+        set({ hint: WORKFLOW_REFINEMENT_FILES_NOTICE });
+        return { handled: true, sent: false, disposition: "refused" as const };
+      }
       set({ hint: "Commands cannot consume selected files. Send a normal prompt or remove them." });
       return { handled: true, sent: false };
     }
@@ -6482,12 +7566,20 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
       // clear/history/attachment consumption, and it never falls through to the
       // generic handler, which would drop the attachments and report a
       // text-only refinement as a success.
+      //
+      // Desktop has no refinement ARMING step. The legacy `/prompt-refine`
+      // toggle is gone; only the typed transform route below can start work.
       const typed = composerCommandTransformRouteFor(get(), tabId, {
         name,
         argument,
         source: command.source,
+        sourceInfo: command.sourceInfo,
       });
       if (typed.kind === "refuse") {
+        // A refused refinement explains itself AT the composer (the status-bar
+        // hint alone is easy to miss and reads like nothing happened), while
+        // the draft, attachments and history stay byte-for-byte untouched.
+        get().setComposerNotice(tabId, typed.hint);
         set({ hint: typed.hint });
         return { handled: true, sent: false, disposition: "refused" };
       }
@@ -8458,32 +9550,120 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
     // re-render start a second read for the same state.
     const key = options.key !== undefined ? options.key : page.key;
     const seq = page.seq + 1;
-    set({ gitLog: { ...get().gitLog, [projectPath]: { ...page, loading: true, key, seq } } });
+    set({
+      gitLog: {
+        ...get().gitLog,
+        [projectPath]: { ...page, loading: true, key, seq, error: null },
+      },
+    });
+
+    const read = (request: Parameters<typeof api.log>[1]) => api.log(projectPath, request);
+
     try {
-      const entries = await api.log(projectPath, {
-        limit: GIT_LOG_PAGE_SIZE,
-        ...(more ? { skip: page.entries.length } : {}),
-      });
-      // A newer state (or a newer manual refresh) has already replaced this
-      // request; its response would have the wrong offsets or decorations.
+      let result = await read(
+        more
+          ? {
+              limit: GIT_LOG_PAGE_SIZE,
+              skip: page.entries.length,
+              ...(page.revision === null ? {} : { revision: page.revision }),
+              ...(page.anchor === null ? {} : { anchor: page.anchor }),
+            }
+          : { limit: GIT_LOG_PAGE_SIZE },
+      );
+
+      // A ref moved while the client held the older pages. Re-read page one
+      // once rather than stitching a page from two histories; a second change
+      // is surfaced as a retry instead of looping.
+      let restarted = false;
+      let appended = more;
+      if (result.kind === "changed") {
+        restarted = more && page.entries.length > GIT_LOG_PAGE_SIZE;
+        appended = false;
+        result = await read({ limit: GIT_LOG_PAGE_SIZE });
+        if (result.kind === "changed") {
+          const current = get().gitLog[projectPath];
+          if (!current || current.seq !== seq) return;
+          set({
+            gitLog: {
+              ...get().gitLog,
+              [projectPath]: {
+                ...page,
+                loading: false,
+                key,
+                seq,
+                stale: page.entries.length > 0,
+                restarted,
+                error: "History kept changing while it was read. Refresh to continue.",
+              },
+            },
+          });
+          return;
+        }
+      }
+
       const current = get().gitLog[projectPath];
       if (!current || current.seq !== seq) return;
+
+      if (result.kind === "error") {
+        set({
+          gitLog: {
+            ...get().gitLog,
+            [projectPath]: {
+              ...page,
+              loading: false,
+              key,
+              seq,
+              stale: page.entries.length > 0,
+              error: result.message,
+            },
+          },
+        });
+        return;
+      }
+      if (result.kind !== "page") return;
+
+      const entries = appended ? [...page.entries, ...result.entries] : result.entries;
+      const lostOlderPages =
+        !appended && options.auto === true && page.entries.length > GIT_LOG_PAGE_SIZE;
+      const restartedNotice = appended
+        ? false
+        : options.auto === true
+          ? restarted || lostOlderPages || page.restarted
+          : false;
       set({
         gitLog: {
           ...get().gitLog,
           [projectPath]: {
-            entries: more ? [...page.entries, ...entries] : entries,
+            entries,
             loading: false,
-            hasMore: entries.length >= GIT_LOG_PAGE_SIZE,
+            hasMore: result.hasMore,
             key,
             seq,
+            revision: result.revision,
+            anchor: entries.at(-1)?.sha ?? null,
+            tracking: result.tracking,
+            stale: false,
+            restarted: restartedNotice,
+            error: null,
           },
         },
       });
     } catch (error) {
       const current = get().gitLog[projectPath];
       if (current?.seq === seq) {
-        set({ gitLog: { ...get().gitLog, [projectPath]: { ...page, loading: false, key, seq } } });
+        set({
+          gitLog: {
+            ...get().gitLog,
+            [projectPath]: {
+              ...page,
+              loading: false,
+              key,
+              seq,
+              stale: page.entries.length > 0,
+              error: error instanceof Error ? error.message : String(error),
+            },
+          },
+        });
       }
       get().noteFailure(error);
     }
@@ -8562,74 +9742,136 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
     get().setPrefs({ commitMessage: { model } });
   },
 
-  generateCommitMessage: async (projectPath) => {
-    if (get().commitGeneration[projectPath]?.phase === "running") {
+  commitGenerationFor: (owner) => commitGenerationForOwner(get(), owner),
+
+  generateCommitMessage: async (owner) => {
+    if (commitGenerationForOwner(get(), owner)?.phase === "running") {
       return { ok: false, error: "already running" };
     }
-    const context = await get().loadCommitContext(projectPath);
+    // The live Git snapshot is the same gate every write uses: an operation
+    // that is already in progress (or an unreadable repository) must refuse a
+    // generation even when the caller raced an open confirmation dialog.
+    const startGit = get().git[owner.destination];
+    if (gitWritesBlocked(startGit)) {
+      return { ok: false, blocked: true, error: gitWriteBlockReason(startGit) };
+    }
+    // A retired tab cannot reserve a run: its own writes are fenced below, and
+    // this avoids leaving a spinner behind in a table that no longer holds it.
+    if (owner.kind === "tab" && !tabLifetimeIsLive(owner.tabId)) {
+      return { ok: false, canceled: true };
+    }
+    const requestId = commitRequestId();
+    if (!requestId) return { ok: false, error: "This build cannot start a generation." };
+    const lifetime = owner.kind === "tab" ? captureTabLifetime(owner.tabId) : undefined;
+
+    // Reserve synchronously, before the staged-context read: a second start is
+    // rejected while the read is deferred, and Cancel has a live record to
+    // invalidate even though the host has not seen a request yet.
+    writeCommitGeneration(owner, {
+      phase: "running",
+      requestId,
+      dispatched: false,
+      error: null,
+    });
+
+    const context = await get().loadCommitContext(owner.destination);
     // Staged-only (plan decision D10): an empty index is an explanation, never an
     // implicit `git add -u`.
     if (!context || context.files === 0) {
-      return { ok: false, error: "Stage the changes you want to commit first." };
+      const settled = settleCommitGeneration(owner, requestId, lifetime, {
+        ...IDLE_COMMIT_GENERATION,
+      });
+      return settled
+        ? { ok: false, error: "Stage the changes you want to commit first." }
+        : { ok: false, canceled: true };
     }
     const api = bridge()?.sessions;
-    if (!api) return { ok: false, error: "The preload bridge is unavailable." };
-    const requestId = commitRequestId();
-    if (!requestId) return { ok: false, error: "This build cannot start a generation." };
+    if (!api) {
+      const settled = settleCommitGeneration(owner, requestId, lifetime, {
+        ...IDLE_COMMIT_GENERATION,
+      });
+      return settled
+        ? { ok: false, error: "The preload bridge is unavailable." }
+        : { ok: false, canceled: true };
+    }
+    // Revalidate at the dispatch boundary: an operation can start while the
+    // staged-context read is deferred. The reservation is still live here (so
+    // the sparkle remained cancellable), and it is settled back to idle.
+    const dispatchGit = get().git[owner.destination];
+    if (gitWritesBlocked(dispatchGit)) {
+      const settled = settleCommitGeneration(owner, requestId, lifetime, {
+        ...IDLE_COMMIT_GENERATION,
+      });
+      return settled
+        ? { ok: false, blocked: true, error: gitWriteBlockReason(dispatchGit) }
+        : { ok: false, canceled: true };
+    }
 
     const { system, prompt } = buildCommitMessagePrompt(context);
     const model = get().prefs.commitMessage.model;
-    const writeGeneration = (state: CommitGenerationState): void => {
-      set({
-        commitGeneration: boundByRecent({ ...get().commitGeneration, [projectPath]: state }),
-      });
-    };
+    // Mark the dispatch. A cancel that landed during the context read already
+    // cleared the reservation, so nothing is posted for a cancelled run.
+    if (
+      !settleCommitGeneration(owner, requestId, lifetime, {
+        phase: "running",
+        requestId,
+        dispatched: true,
+        error: null,
+      })
+    ) {
+      return { ok: false, canceled: true };
+    }
 
-    writeGeneration({ phase: "running", requestId, error: null });
     try {
       const result = await api.request({
         tabId: CONTROL_TAB_ID,
         method: "text.generate",
-        params: { requestId, cwd: projectPath, model, system, prompt },
+        params: { requestId, cwd: owner.destination, model, system, prompt },
       });
       const parsed = parseGenerationResult(result);
       if (!parsed) throw new Error("The host returned an unexpected generation result.");
       const message = cleanCommitMessage(parsed.text);
       if (!message) throw new Error("The model returned no usable commit message.");
-      writeGeneration({ ...IDLE_COMMIT_GENERATION });
+      // The finalizer is fenced like the reply: a cancelled run, a newer run or a
+      // closed/reused tab keeps its own state and drops this one silently.
+      if (!settleCommitGeneration(owner, requestId, lifetime, { ...IDLE_COMMIT_GENERATION })) {
+        return { ok: false, canceled: true };
+      }
       return { ok: true, message, model: parsed.model };
     } catch (error) {
       const message = errorMessage(error);
-      writeGeneration({ phase: "idle", requestId: null, error: message });
+      if (
+        !settleCommitGeneration(owner, requestId, lifetime, {
+          ...IDLE_COMMIT_GENERATION,
+          error: message,
+        })
+      ) {
+        return { ok: false, canceled: true };
+      }
       return { ok: false, error: message };
     }
   },
 
-  cancelCommitMessage: async (projectPath) => {
-    const generation = get().commitGeneration[projectPath];
+  cancelCommitMessage: async (owner) => {
+    const generation = commitGenerationForOwner(get(), owner);
     if (!generation || generation.phase !== "running" || !generation.requestId) return;
+    const requestId = generation.requestId;
+    // Invalidate before awaiting: a deferred context read sees the reservation
+    // gone and never dispatches, and a reply already on the wire fails its CAS.
+    invalidateCommitGeneration(owner, requestId);
+    // A run still reading staged context has no host request to abort.
+    if (!generation.dispatched) return;
     const api = bridge()?.sessions;
     try {
       await api?.request({
         tabId: CONTROL_TAB_ID,
         method: "text.cancel",
-        params: { requestId: generation.requestId },
+        params: { requestId },
       });
     } catch (error) {
       // `text.cancel` is idempotent on the host; a refused abort must still leave
       // the button clickable.
       get().noteFailure(error);
-    } finally {
-      const live = get().commitGeneration[projectPath];
-      // A second generation that started while the abort flew keeps its own id.
-      if (live?.requestId === generation.requestId) {
-        set({
-          commitGeneration: boundByRecent({
-            ...get().commitGeneration,
-            [projectPath]: { ...IDLE_COMMIT_GENERATION },
-          }),
-        });
-      }
     }
   },
 
@@ -10119,33 +11361,115 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
   },
 
   openExpandedEditor: (tabId) => {
-    const draft = get().prefs.drafts[tabId] ?? "";
-    set({ expandedEditorOpen: true, expandedEditorError: null, expandedEditorBusy: false });
-    void draft;
+    // A visible dialog supersedes any pending OS-editor reply.
+    expandedEditorRequestSeq += 1;
+    set({
+      expandedEditorOpen: true,
+      expandedEditorTabId: tabId,
+      expandedEditorError: null,
+      expandedEditorBusy: false,
+    });
   },
 
-  closeExpandedEditor: () =>
-    set({ expandedEditorOpen: false, expandedEditorError: null, expandedEditorBusy: false }),
+  closeExpandedEditor: () => {
+    // Cancel/Save end the interaction: a late OS reply must not reopen it.
+    expandedEditorRequestSeq += 1;
+    set({
+      expandedEditorOpen: false,
+      expandedEditorTabId: null,
+      expandedEditorError: null,
+      expandedEditorBusy: false,
+    });
+  },
 
   saveExpandedEditor: (tabId, text) => {
+    // A synchronous save belongs to the tab the dialog was opened for. If that
+    // tab closed while the dialog stayed open there is nothing left to write, so
+    // the dialog is dismissed instead of registering a paste or drafting into a
+    // retired (possibly reused) owner.
+    expandedEditorRequestSeq += 1;
+    if (!tabLifetimeIsLive(tabId)) {
+      get().closeExpandedEditor();
+      return;
+    }
     // A pasted document edited in the dialog is collapsed again on the way back,
     // so the composer never holds a multi-MB buffer (plan step 20's rule).
     const collapsed = collapsePastes(text, (body) => get().registerPaste(tabId, body));
     get().setDraft(tabId, collapsed);
-    set({ expandedEditorOpen: false, expandedEditorError: null, expandedEditorBusy: false });
+    set({
+      expandedEditorOpen: false,
+      expandedEditorTabId: null,
+      expandedEditorError: null,
+      expandedEditorBusy: false,
+    });
   },
 
   openExternalEditor: async (tabId) => {
+    const starting = get();
+    // A dialog already open for another tab owns this interaction, including its
+    // busy flag and any pending OS request. Do not invalidate its sequence, touch
+    // its state, or launch a second editor from this shortcut.
+    if (starting.expandedEditorOpen && starting.expandedEditorTabId !== tabId) return;
+    // A closed or reused tab has no live draft to edit.
+    if (!tabLifetimeIsLive(tabId)) return;
     const api = bridge();
     const setting = get().effectiveSetting("externalEditor");
     if (!api?.share) {
       get().openExpandedEditor(tabId);
       return;
     }
-    const draft = get().expandPastes(tabId, get().prefs.drafts[tabId] ?? "");
-    set({ expandedEditorBusy: true, expandedEditorError: null });
+    // Capture the origin before the first await: a tab switch, a close or new
+    // typing while the OS editor is open must leave this invocation behind.
+    const request = (expandedEditorRequestSeq += 1);
+    const lifetime = captureTabLifetime(tabId);
+    // Claim the pending interaction even when no dialog is open (a shortcut
+    // invocation): a stale reply still has to free its own busy state.
+    set({ expandedEditorTabId: tabId, expandedEditorBusy: true, expandedEditorError: null });
+    // A lazily hydrated draft is materialized once, so the snapshot taken here
+    // and the live record compared after the await share one set of revisions.
+    // `composerDraftFor` mints a fresh record per read, which would otherwise
+    // never match its own capture.
+    const before = get();
+    if (!before.composerDrafts[tabId]) {
+      set({
+        composerDrafts: { ...before.composerDrafts, [tabId]: composerDraftFor(before, tabId) },
+      });
+    }
+    const capture = get().draftSnapshot(tabId);
+    // This invocation still owns the pending state: same interaction, same
+    // origin. A Cancel/Save/superseding interaction or another tab's dialog
+    // fails here and is left completely untouched.
+    const pendingOriginsOwn = (): boolean =>
+      expandedEditorRequestSeq === request && get().expandedEditorTabId === tabId;
+    const originOwnsResult = (): boolean => {
+      const state = get();
+      return (
+        pendingOriginsOwn() &&
+        tabLifetimeIsCurrent(tabId, lifetime) &&
+        draftMatchesSnapshot(composerDraftFor(state, tabId), capture)
+      );
+    };
+    const settleStaleResult = (): void => {
+      if (!pendingOriginsOwn()) return;
+      // No dialog to repair, or the origin tab is gone: release the claim
+      // entirely (this is what clears a stale shortcut invocation's busy flag).
+      if (!get().expandedEditorOpen || !tabLifetimeIsLive(tabId)) {
+        get().closeExpandedEditor();
+        return;
+      }
+      // The origin's dialog stays (it may hold newer text); only the busy state
+      // from this invocation is released.
+      set({ expandedEditorBusy: false });
+    };
     try {
-      const result = await api.share.editor(draft, typeof setting === "string" ? setting : null);
+      const result = await api.share.editor(
+        capture.expandedText,
+        typeof setting === "string" ? setting : null,
+      );
+      if (!originOwnsResult()) {
+        settleStaleResult();
+        return;
+      }
       if (result.ok && typeof result.text === "string") {
         get().saveExpandedEditor(tabId, result.text);
         return;
@@ -10156,6 +11480,10 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
       get().openExpandedEditor(tabId);
       set({ expandedEditorBusy: false, expandedEditorError: result.error ?? "The editor failed." });
     } catch (error) {
+      if (!originOwnsResult()) {
+        settleStaleResult();
+        return;
+      }
       get().openExpandedEditor(tabId);
       set({ expandedEditorBusy: false, expandedEditorError: errorMessage(error) });
     }
@@ -10186,8 +11514,11 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
     return map.size === 0 ? text : expandPasteMarkers(text, map);
   },
 
-  addDraftImages: (tabId, images) => {
+  addDraftImages: (tabId, images, lifetime) => {
     if (images.length === 0) return;
+    // A conversion awaited before this call may finish after its tab closed or
+    // was replaced by a new owner reusing the id: the late result is dropped.
+    if (lifetime !== undefined && !tabLifetimeStillOwns(tabId, lifetime)) return;
     const state = get();
     const draft = addDraftAttachments(composerDraftFor(state, tabId), images);
     if (draft === state.composerDrafts[tabId]) return;
@@ -10203,6 +11534,20 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
     set({ composerDrafts: { ...state.composerDrafts, [tabId]: draft } });
   },
 
+  removeDraftImages: (tabId, ids, lifetime) => {
+    if (lifetime !== undefined && !tabLifetimeStillOwns(tabId, lifetime)) return;
+    const state = get();
+    const record = state.composerDrafts[tabId];
+    if (!record || ids.length === 0) return;
+    const consumed = new Set(ids);
+    const draft = withDraftAttachments(
+      record,
+      record.attachments.filter((attachment) => !consumed.has(attachment.id)),
+    );
+    if (draft === record) return;
+    set({ composerDrafts: { ...state.composerDrafts, [tabId]: draft } });
+  },
+
   clearDraftImages: (tabId) => {
     const state = get();
     const record = state.composerDrafts[tabId];
@@ -10210,6 +11555,22 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
     const draft = clearDraftAttachments(record);
     if (draft === record) return;
     set({ composerDrafts: { ...state.composerDrafts, [tabId]: draft } });
+  },
+
+  captureDraftLifetime: (tabId) => captureTabLifetime(tabId),
+
+  acknowledgeComposerCaretRequest: (tabId, token) => {
+    const state = get();
+    const request = state.composerCaretRequests[tabId];
+    // Only the token that was actually placed is acknowledged; a newer request
+    // (or another tab's) stays untouched.
+    if (!request || request.token !== token || request.applied === true) return;
+    set({
+      composerCaretRequests: {
+        ...state.composerCaretRequests,
+        [tabId]: { ...request, applied: true },
+      },
+    });
   },
 
   setDraftSelection: (tabId, selection) => {
@@ -10229,6 +11590,68 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
     return captureDraftOperation(record, state.expandPastes(tabId, record.text));
   },
 
+  commitDraftFor: (owner) => commitDraftForOwner(get(), owner),
+
+  writeCommitDraft: (owner, text) => {
+    // A tab owner must still own the id: closing/closed/reused ids never
+    // receive a late write. The project fallback has no tab lifetime.
+    if (owner.kind === "tab" && !tabLifetimeIsLive(owner.tabId)) return;
+    const state = get();
+    const current = commitDraftDestinationMap(state, owner);
+    const next = withCommitDraftTextMap(current, owner.destination, text);
+    if (next === current) return;
+    if (owner.kind === "tab") {
+      set({ commitDrafts: { ...state.commitDrafts, [owner.tabId]: next ?? {} } });
+      return;
+    }
+    set({ commitDraftFallback: next ?? {} });
+  },
+
+  setCommitDraftSelection: (owner, selection) => {
+    if (owner.kind === "tab" && !tabLifetimeIsLive(owner.tabId)) return;
+    const state = get();
+    const current = commitDraftDestinationMap(state, owner);
+    const next = withCommitDraftSelectionMap(current, owner.destination, selection);
+    if (next === current) return;
+    if (owner.kind === "tab") {
+      set({ commitDrafts: { ...state.commitDrafts, [owner.tabId]: next ?? {} } });
+      return;
+    }
+    set({ commitDraftFallback: next ?? {} });
+  },
+
+  commitDraftSnapshot: (owner) => {
+    // Commit messages have no paste markers, so the visible text is also the
+    // canonical text a send/commit would use.
+    const draft = get().commitDraftFor(owner);
+    return createDraftSnapshot(draft, draft.text);
+  },
+
+  applyCommitDraftText: (owner, base, text, lifetime) => {
+    if (owner.kind === "tab") {
+      const owns =
+        lifetime === undefined
+          ? tabLifetimeIsLive(owner.tabId)
+          : tabLifetimeIsCurrent(owner.tabId, lifetime);
+      if (!owns) return false;
+    }
+    const state = get();
+    const current = commitDraftDestinationMap(state, owner);
+    const next = updateCommitDraftIfCurrent(current, owner.destination, base, (draft) =>
+      withDraftText(draft, text),
+    );
+    // A null result is a stale base: the draft moved on (typing, ABA, a newer
+    // write), so a deferred result must not replace it.
+    if (next === null) return false;
+    if (next === current) return true;
+    if (owner.kind === "tab") {
+      set({ commitDrafts: { ...state.commitDrafts, [owner.tabId]: next ?? {} } });
+      return true;
+    }
+    set({ commitDraftFallback: next ?? {} });
+    return true;
+  },
+
   applyDraftCandidate: (tabId, request) =>
     applyDraftCandidateToTab(tabId, request.base, request.candidate),
 
@@ -10240,8 +11663,12 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
     const operation = state.composerOperations[tabId]?.operation;
     const candidate = operation?.candidate;
     if (!operation || !operation.operationId || !candidate) return null;
-    // The user confirmed the text the result view shows; the live revision is
-    // what the atomic apply rechecks immediately before replacing it.
+    if (operation.status !== "candidate" || operation.applied !== undefined) {
+      return { status: "refused", reason: "not-authorized", draft: null } as const;
+    }
+    if (hasAttachmentDraft(tabId)) {
+      return { status: "refused", reason: "not-authorized", draft: null } as const;
+    }
     const live = state.draftSnapshot(tabId);
     const outcome = applyDraftCandidateToTab(
       tabId,
@@ -10262,6 +11689,18 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
     });
     await sendComposerAppliedReceipt(tabId, outcome.receipt);
     return outcome;
+  },
+
+  discardComposerCandidate: async (tabId) => {
+    const state = get();
+    const operation = state.composerOperations[tabId]?.operation;
+    if (!operation) return false;
+    if (operation.operationId !== undefined && operation.applied === undefined) {
+      cancelHostComposerJob(tabId, operation, "the user discarded the refinement result");
+    }
+    get().applyComposerOperationEvent(tabId, { type: "cancel" });
+    state.setComposerNotice(tabId, null);
+    return true;
   },
 
   openShare: async (tabId) => {

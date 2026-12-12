@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  buildGitFailure,
   classifyGitFailure,
   describeGitHead,
   emptyGitSnapshot,
@@ -8,6 +9,7 @@ import {
   gitStatusTone,
   hasStagedChanges,
   isFullSha,
+  isGitSnapshotDirty,
   isNetworkGitAction,
   isSafeRepoPath,
   MAX_STATUS_PATHS,
@@ -49,6 +51,7 @@ describe("parseGitAction", () => {
       },
       discard: { kind: "discard", paths: ["src/a.ts"], untracked: false },
       commit: { kind: "commit", message: "feat: x", amend: false },
+      "stage-conflict": { kind: "stage-conflict", path: "src/a.ts" },
       "set-identity": { kind: "set-identity", name: "Ada", email: "ada@example.com" },
       "stash-push": { kind: "stash-push", message: null },
       "stash-pop": { kind: "stash-pop", index: 0 },
@@ -65,6 +68,17 @@ describe("parseGitAction", () => {
       expect(parsed, `kind ${kind} should parse`).not.toBeNull();
       expect(parsed?.kind).toBe(kind);
     }
+  });
+
+  it("requires one safe path for a deliberate conflict stage", () => {
+    expect(parseGitAction({ kind: "stage-conflict", path: "src/a.ts" })).toEqual({
+      kind: "stage-conflict",
+      path: "src/a.ts",
+    });
+    expect(parseGitAction({ kind: "stage-conflict" })).toBeNull();
+    expect(parseGitAction({ kind: "stage-conflict", path: ["src/a.ts"] })).toBeNull();
+    expect(parseGitAction({ kind: "stage-conflict", path: "../escape.ts" })).toBeNull();
+    expect(parseGitAction({ kind: "stage-conflict", path: ".git/index" })).toBeNull();
   });
 
   it("rejects an unknown kind, a non-object and a missing payload", () => {
@@ -272,6 +286,31 @@ describe("classifyGitFailure", () => {
   });
 });
 
+describe("structured failures", () => {
+  it.each([
+    ["operation_in_progress", /terminal/i],
+    ["operation_check_failed", /readable/i],
+  ] as const)("uses the shared fix and recoverability for %s", (code, fix) => {
+    const error = buildGitFailure(code, "Could not do the write.");
+    expect(error.code).toBe(code);
+    expect(error.message).toBe("Could not do the write.");
+    expect(error.fix).toMatch(fix);
+    expect(error.recoverable).toBe(true);
+  });
+
+  it("does not let a structured failure change ordinary stderr classification", () => {
+    expect(classifyGitFailure({ stderr: "fatal: not a git repository", code: 128 }).code).toBe(
+      "not_a_repo",
+    );
+    expect(
+      classifyGitFailure({
+        stderr: "fatal: unable to create '/repo/.git/index.lock': File exists.",
+        code: 128,
+      }).code,
+    ).toBe("index_locked");
+  });
+});
+
 describe("status presentation", () => {
   it("maps every status to a letter and a tone", () => {
     expect(gitStatusLetter("modified")).toBe("M");
@@ -299,6 +338,7 @@ describe("status presentation", () => {
       behind: 0,
       remotes: [],
       identity: null,
+      operation: null,
     };
     expect(describeGitHead(undefined)).toBe("no repository");
     expect(describeGitHead(base)).toBe("main");
@@ -326,6 +366,7 @@ describe("sanitizeGitSnapshot", () => {
     behind: 0,
     remotes: ["origin"],
     identity: { name: "Ada", email: "ada@example.com", source: "global" },
+    operation: null,
   };
 
   it("keeps a well-formed snapshot", () => {
@@ -343,6 +384,192 @@ describe("sanitizeGitSnapshot", () => {
     expect(snapshot.staged).toHaveLength(1);
     expect(snapshot.changed).toHaveLength(1);
     expect(snapshot.totalChanged).toBe(2);
+  });
+
+  it("keeps unmerged paths once, their deletion signal and the pre-cap count", () => {
+    const snapshot = sanitizeGitSnapshot({
+      projectPath: "/repo",
+      available: true,
+      repo,
+      staged: [],
+      changed: [],
+      conflicts: [
+        {
+          path: "src/a.ts",
+          status: "conflicted",
+          staged: false,
+          unstaged: false,
+          worktreeMissing: true,
+        },
+      ],
+      conflictCount: 4,
+      totalChanged: 5,
+      fetchedAt: "2026-10-27T00:00:00.000Z",
+    });
+    expect(snapshot.conflicts).toHaveLength(1);
+    expect(snapshot.conflicts[0]?.path).toBe("src/a.ts");
+    expect(snapshot.conflicts[0]?.worktreeMissing).toBe(true);
+    // The count is pre-cap and can never be smaller than the retained list.
+    expect(snapshot.conflictCount).toBe(4);
+    expect(snapshot.totalChanged).toBe(5);
+    // A pushed payload goes through the same sanitizer, losslessly.
+    const again = sanitizeGitSnapshot(JSON.parse(JSON.stringify(snapshot)));
+    expect(again.conflicts).toEqual(snapshot.conflicts);
+    expect(again.conflictCount).toBe(4);
+    expect(again.totalChanged).toBe(5);
+  });
+
+  it("normalises a missing or hostile conflict count and drops unsafe rows", () => {
+    const snapshot = sanitizeGitSnapshot({
+      projectPath: "/repo",
+      available: true,
+      repo,
+      conflicts: [
+        { path: "../escape.ts", status: "conflicted" },
+        { path: "ok.ts", status: "conflicted" },
+      ],
+      conflictCount: -9,
+      totalChanged: -1,
+    });
+    expect(snapshot.conflicts.map((entry) => entry.path)).toEqual(["ok.ts"]);
+    expect(snapshot.conflictCount).toBe(1);
+    expect(snapshot.totalChanged).toBe(1);
+    // An absent signal stays absent; a hostile one is dropped.
+    expect(snapshot.conflicts[0]?.worktreeMissing).toBeUndefined();
+  });
+
+  it("does not keep a non-boolean worktree signal", () => {
+    const snapshot = sanitizeGitSnapshot({
+      projectPath: "/repo",
+      available: true,
+      repo,
+      conflicts: [{ path: "a.ts", status: "conflicted", worktreeMissing: "yes" }],
+    });
+    expect(snapshot.conflicts[0]?.worktreeMissing).toBeUndefined();
+  });
+
+  it("preserves a valid worktreeMissing false", () => {
+    const snapshot = sanitizeGitSnapshot({
+      projectPath: "/repo",
+      available: true,
+      repo,
+      conflicts: [{ path: "a.ts", status: "conflicted", worktreeMissing: false }],
+    });
+    expect(snapshot.conflicts[0]?.worktreeMissing).toBe(false);
+  });
+
+  it("counts unique paths once through sanitization", () => {
+    // The same partially staged path appears in both lists, which used to make
+    // the fallback total count it twice.
+    const snapshot = sanitizeGitSnapshot({
+      projectPath: "/repo",
+      available: true,
+      repo,
+      staged: [{ path: "src/a.ts", status: "modified", staged: true, unstaged: false }],
+      changed: [
+        { path: "src/a.ts", status: "modified", staged: false, unstaged: true },
+        { path: "src/b.ts", status: "modified", staged: false, unstaged: true },
+      ],
+    });
+    expect(snapshot.totalChanged).toBe(2);
+  });
+
+  it("includes the pre-cap conflict count in the unique total", () => {
+    const snapshot = sanitizeGitSnapshot({
+      projectPath: "/repo",
+      available: true,
+      repo,
+      staged: [{ path: "src/a.ts", status: "modified", staged: true, unstaged: false }],
+      changed: [{ path: "src/b.ts", status: "modified", staged: false, unstaged: true }],
+      conflicts: [{ path: "src/c.ts", status: "conflicted" }],
+      // Three unmerged paths existed; only one row survived the cap.
+      conflictCount: 3,
+    });
+    // a + b + c + the two capped-away conflicts = 5, each counted once.
+    expect(snapshot.conflictCount).toBe(3);
+    expect(snapshot.totalChanged).toBe(5);
+  });
+
+  it.each([
+    "merge",
+    "rebase",
+    "rebase-apply",
+    "cherry-pick",
+    "revert",
+    "sequencer",
+    "unknown",
+  ] as const)("keeps the closed operation value %s", (operation) => {
+    const snapshot = sanitizeGitSnapshot({
+      projectPath: "/repo",
+      available: true,
+      repo: { ...repo, operation },
+    });
+    expect(snapshot.repo?.operation).toBe(operation);
+  });
+
+  it("keeps a verified absence as an explicit null", () => {
+    const snapshot = sanitizeGitSnapshot({
+      projectPath: "/repo",
+      available: true,
+      repo: { ...repo, operation: null },
+    });
+    expect(snapshot.repo?.operation).toBeNull();
+  });
+
+  it.each(["missing", "invented", 42, {}])(
+    "maps an invalid operation (%s) to unknown, not to absence",
+    (operation) => {
+      const snapshot = sanitizeGitSnapshot({
+        projectPath: "/repo",
+        available: true,
+        repo: { ...repo, operation },
+      });
+      expect(snapshot.repo?.operation).toBe("unknown");
+    },
+  );
+
+  it("keeps a status failure and its classified read error", () => {
+    const statusError = {
+      code: "index_locked",
+      message: "fatal: Unable to create index.lock: File exists.",
+      fix: "Close the other git process.",
+      recoverable: true,
+    };
+    const snapshot = sanitizeGitSnapshot({
+      projectPath: "/repo",
+      available: false,
+      reason: "status_failed",
+      statusError,
+    });
+    expect(snapshot.available).toBe(false);
+    expect(snapshot.reason).toBe("status_failed");
+    expect(snapshot.statusError).toEqual(statusError);
+    // Re-sanitizing a pushed payload is lossless for both fields.
+    const again = sanitizeGitSnapshot(JSON.parse(JSON.stringify(snapshot)));
+    expect(again.reason).toBe("status_failed");
+    expect(again.statusError).toEqual(statusError);
+  });
+
+  it("drops a status error without a message", () => {
+    const snapshot = sanitizeGitSnapshot({
+      projectPath: "/repo",
+      available: false,
+      reason: "status_failed",
+      statusError: { code: "index_locked" },
+    });
+    expect(snapshot.statusError).toBeUndefined();
+  });
+
+  it("does not retain the retired operation-in-progress reason", () => {
+    // The renderer must never render a busy repository again: an old payload
+    // naming that reason falls back to the ordinary unavailable state.
+    const snapshot = sanitizeGitSnapshot({
+      projectPath: "/repo",
+      available: false,
+      reason: "operation_in_progress",
+    });
+    expect(snapshot.reason).not.toBe("operation_in_progress");
+    expect(snapshot.reason).toBe("not_a_repo");
   });
 
   it("turns an available snapshot without a repo into an honest not_a_repo", () => {
@@ -425,6 +652,16 @@ describe("emptyGitSnapshot", () => {
     expect(snapshot.message).toMatch(/not installed/i);
     expect(snapshot.staged).toEqual([]);
     expect(hasStagedChanges(snapshot)).toBe(false);
+  });
+});
+
+describe("isGitSnapshotDirty", () => {
+  it("treats an ordinary change and a conflict-only state as dirty", () => {
+    expect(isGitSnapshotDirty(emptyGitSnapshot("/x"))).toBe(false);
+    expect(isGitSnapshotDirty({ ...emptyGitSnapshot("/x"), totalChanged: 1 })).toBe(true);
+    // A conflict that no longer has a row (capped) is still a dirty tree.
+    expect(isGitSnapshotDirty({ ...emptyGitSnapshot("/x"), conflictCount: 2 })).toBe(true);
+    expect(isGitSnapshotDirty(undefined)).toBe(false);
   });
 });
 

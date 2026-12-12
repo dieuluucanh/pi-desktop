@@ -1,17 +1,24 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Cpu } from "lucide-react";
 import { Composer } from "../session/Composer";
-import { ComposerOperationPanel } from "../session/ComposerOperationPanel";
+import { ComposerRefinementStatus } from "../session/ComposerRefinementStatus";
 import { RelatedSessionsBar } from "../session/RelatedSessionsBar";
 import { WorkingBar } from "../session/WorkingBar";
 import { useAttachmentDraft } from "../attachments/use-attachment-draft";
 import { StartingBanner } from "../session/StartingBanner";
 import { SessionFooter } from "../session/SessionFooter";
+import {
+  hasSessionFooterContent,
+  SESSION_FOOTER_REGION_CLASS,
+  SESSION_FOOTER_REGION_TEST_ID,
+} from "../session/footer-layout";
 import { Transcript } from "../session/Transcript";
 import { Button } from "../ui/button";
+import { cn } from "../ui/cn";
 import { MultilineText } from "../ui/multiline-text";
 import { WelcomeView } from "./WelcomeView";
 import { useAppStore } from "../state/app-store";
+import { extensionOwnsWork } from "../state/extension-working";
 import { selectDefaultModelProblem } from "../state/selectors";
 import { WidgetStrip } from "../extension-ui/WidgetStrip";
 import { ExtensionDialogDock } from "../extension-ui/ExtensionDialog";
@@ -49,6 +56,7 @@ import {
   projectComposerControls,
 } from "../../../shared/composer-operation";
 import { composerControlKey } from "../session/composer-controls-model";
+import { isWorkflowComposerControl } from "../../../shared/workflow-bundle";
 import { isLoopbackUrl } from "../../../shared/web-tabs";
 
 /**
@@ -119,11 +127,27 @@ export function SessionView({ tabId }: { tabId: string }) {
   const relatedArchive = useAppStore((state) => state.relatedArchive);
   const openArchivedRelatedSession = useAppStore((state) => state.openArchivedRelatedSession);
   const contributionSnapshot = contributionSnapshots[tabId];
+  /** The Workflow actions the composer control owns; never shown as bar rows. */
+  const consumedComposerActions = useMemo(() => {
+    const entries = contributionSnapshot?.contributions ?? [];
+    return entries.flatMap((entry) => {
+      if (entry.kind !== "composer-control" || !isWorkflowComposerControl(entry)) return [];
+      return [
+        ...(entry.actionRef === undefined ? [] : [{ ownerId: entry.ownerId, id: entry.actionRef }]),
+        ...(entry.transformActionRef === undefined
+          ? []
+          : [{ ownerId: entry.ownerId, id: entry.transformActionRef }]),
+      ];
+    });
+  }, [contributionSnapshot]);
   // One generic badge (mode, else progress, else status) and one generic input
   // state. Neither depends on an extension name, glyph or status text.
   const contributionBar = useMemo(
-    () => buildContributionBar(contributionSnapshot ?? EMPTY_CONTRIBUTION_SNAPSHOT),
-    [contributionSnapshot],
+    () =>
+      buildContributionBar(contributionSnapshot ?? EMPTY_CONTRIBUTION_SNAPSHOT, {
+        consumedActions: consumedComposerActions,
+      }),
+    [contributionSnapshot, consumedComposerActions],
   );
   // One generic presentation: a single mode identity (composer corner), its
   // resolved same-owner activation, and the remaining rows/actions. Neither
@@ -151,7 +175,12 @@ export function SessionView({ tabId }: { tabId: string }) {
   const activateTab = useAppStore((state) => state.activateTab);
   const cancelComposerOperation = useAppStore((state) => state.cancelComposerOperation);
   const composerOperationOwnsStop = useAppStore((state) => state.composerOperationOwnsStop);
-  const replaceComposerCandidate = useAppStore((state) => state.replaceComposerCandidate);
+  const refinePromptFromButton = useAppStore((state) => state.refinePromptFromButton);
+  const composerCommandRefineIntent = useAppStore((state) => state.composerCommandRefineIntent);
+  // The ONE canonical Workflow control rendered as the composer's icon button.
+  // It is removed from the generic control row below so the feature has exactly
+  // one button in a native composer.
+  const refineControl = composerControlProjection.controls.find(isWorkflowComposerControl) ?? null;
   const clearQueue = useAppStore((state) => state.clearQueue);
   const restoreQueue = useAppStore((state) => state.restoreQueue);
   const setDraft = useAppStore((state) => state.setDraft);
@@ -178,6 +207,11 @@ export function SessionView({ tabId }: { tabId: string }) {
   const closePicker = useAppStore((state) => state.closePicker);
   const setView = useAppStore((state) => state.setView);
   const setHint = useAppStore((state) => state.setHint);
+  // A blocked refinement explains itself next to the composer (the status-bar
+  // hint alone looked like nothing had happened).
+  const composerNotice = useAppStore((state) => state.composerNotices[tabId]);
+  const composerNoticeTone = useAppStore((state) => state.composerNoticeTones[tabId]);
+  const setComposerNotice = useAppStore((state) => state.setComposerNotice);
   const scopedModels = useAppStore((state) => state.modelScope[tabId]);
   const scopedPatterns = useAppStore((state) => state.modelScopePatterns[tabId]);
   const scopeTarget = useAppStore((state) => state.modelScopeTarget[tabId]);
@@ -191,7 +225,7 @@ export function SessionView({ tabId }: { tabId: string }) {
   // is still "busy" for Escape, even though `tab.status` stays idle; the
   // generic contribution bar owns the controls in that state.
   const extensionWorking = extensionUi?.working;
-  const extensionBusy = extensionWorking?.message != null && extensionWorking.visible !== false;
+  const extensionBusy = extensionOwnsWork(extensionWorking);
   const extensionDialogs = useAppStore((state) => state.extensionDialogs);
   const toolsExpandedState = useAppStore((state) => state.toolsExpanded[tabId]);
   const toggleToolsExpanded = useAppStore((state) => state.toggleToolsExpanded);
@@ -561,6 +595,47 @@ export function SessionView({ tabId }: { tabId: string }) {
     ? { inline: [], stacked: belowWidgets }
     : splitSingleLineFrames(belowWidgets);
 
+  // The region owns the footer's fixed geometry, so the two branch bodies stay
+  // content-only. The built-in rail's guard is shared here to keep idle sessions
+  // free of an empty 40px strip.
+  const footerWidgets =
+    belowSplit.inline.length > 0 ? <TuiWidgetInline frames={belowSplit.inline} /> : null;
+  const footerContributionRows = [...contributionBar.statusRows, ...contributionBar.progressRows];
+  const footerFacts = {
+    cwd: active.cwd,
+    branch: gitBranch,
+    model: modelLabel,
+    modelId,
+    thinking: thinkingLevel,
+    context: contextUsage,
+    cost,
+    usage:
+      activeState && typeof (activeState.tokens as { input?: unknown })?.input === "number"
+        ? {
+            input: Number((activeState.tokens as { input?: unknown }).input ?? 0),
+            output: Number((activeState.tokens as { output?: unknown }).output ?? 0),
+            cacheRead: Number((activeState.tokens as { cacheRead?: unknown }).cacheRead ?? 0),
+            cacheWrite: Number((activeState.tokens as { cacheWrite?: unknown }).cacheWrite ?? 0),
+          }
+        : null,
+    auto: {
+      compaction: (activeState as { autoCompaction?: unknown })?.autoCompaction === true,
+      retry: (activeState as { autoRetry?: unknown })?.autoRetry === true,
+    },
+    provider:
+      typeof (activeState?.model as { provider?: unknown })?.provider === "string"
+        ? ((activeState?.model as { provider?: string }).provider ?? null)
+        : null,
+  };
+  const hasFooter =
+    Boolean(tuiSurface?.footer) ||
+    hasSessionFooterContent(
+      footerFacts,
+      extensionUi?.statuses,
+      footerContributionRows,
+      footerWidgets,
+    );
+
   return (
     <div
       data-testid="session-view"
@@ -716,6 +791,7 @@ export function SessionView({ tabId }: { tabId: string }) {
           {dialog ? (
             <ExtensionDialogDock
               dialog={dialog}
+              tabId={active.id}
               maxHeight={viewport.rows * viewport.cell.height}
               focusToken={surfaceFocusToken}
               active={active.id === focusedTabId}
@@ -781,22 +857,37 @@ export function SessionView({ tabId }: { tabId: string }) {
             </>
           ) : (
             <div className="contents" inert={floatingOverlay || undefined}>
-              <ComposerOperationPanel
-                operation={composerOperation}
-                onCancel={() => void cancelComposerOperation(active.id)}
-                onReplace={() =>
-                  void replaceComposerCandidate(active.id).then((outcome) => {
-                    if (!outcome || outcome.status === "applied") return;
-                    setHint(
-                      outcome.reason === "stale-base"
-                        ? "Your draft changed again — review it and replace once more if you still want the refined text."
-                        : "The refined prompt could not replace the draft; it is still available to view and copy.",
-                    );
-                  })
-                }
-              />
+              {composerNotice ? (
+                <div
+                  data-testid="composer-notice"
+                  data-tone={composerNoticeTone ?? "warn"}
+                  role="status"
+                  className={cn(
+                    "flex items-start gap-2 px-1 text-[11px]",
+                    composerNoticeTone === "info" ? "text-ink-muted" : "text-warn",
+                  )}
+                >
+                  <span className="min-w-0 flex-1">{composerNotice}</span>
+                  <button
+                    type="button"
+                    className="shrink-0 rounded-xs p-0.5 text-ink-muted hover:bg-raised hover:text-ink"
+                    aria-label="Dismiss refinement notice"
+                    title="Dismiss refinement notice"
+                    onClick={() => setComposerNotice(active.id, null)}
+                  >
+                    ×
+                  </button>
+                </div>
+              ) : null}
+              <ComposerRefinementStatus operation={composerOperation} />
               <Composer
+                // One composer per tab id: `TabSurface` reuses this view across
+                // same-kind tabs (solo and a reused grid slot), so the key makes
+                // a switch a real remount. Menus, a picked source, a pending
+                // caret and the local send lock then belong to one tab only.
+                key={active.id}
                 tabId={active.id}
+                focused={paneFocused}
                 running={active.status === "running"}
                 enabled={active.status !== "crashed" && active.status !== "failed"}
                 sleeping={active.status === "stopped"}
@@ -876,14 +967,15 @@ export function SessionView({ tabId }: { tabId: string }) {
                 contributionModeAction={contributionModeAction}
                 contributionModeChoices={contributionBar.modeChoices}
                 onRunContributionMode={(ownerId, id) => runContributionAction(tabId, ownerId, id)}
-                composerControls={composerControlProjection.controls}
+                composerControls={composerControlProjection.controls.filter(
+                  (control) =>
+                    !isWorkflowComposerControl(control) && control.actionRef !== undefined,
+                )}
                 composerControlArmedKeys={composerOperation.armed.map((control) =>
                   composerControlKey(control),
                 )}
                 composerControlBusy={
-                  composerOperation.isRunning ||
-                  composerOperation.isAwaitingInput ||
-                  composerOperation.hasCandidate
+                  composerOperation.isRunning || composerOperation.isAwaitingInput
                 }
                 composerControlConflict={
                   composerOperation.isConflict
@@ -902,8 +994,22 @@ export function SessionView({ tabId }: { tabId: string }) {
                   if (armedNow && composerOperationOwnsStop(tabId)) {
                     await cancelComposerOperation(tabId);
                   }
-                  return runContributionAction(tabId, control.ownerId, control.actionRef);
+                  return runContributionAction(tabId, control.ownerId, control.actionRef!);
                 }}
+                refineButton={
+                  refineControl
+                    ? {
+                        available: true,
+                        disabledReason: refineControl.enabled
+                          ? null
+                          : (refineControl.disabledReason ?? null),
+                        busy: composerOperation.isRunning || composerOperation.isAwaitingInput,
+                        onActivate: async () => {
+                          await refinePromptFromButton(active.id);
+                        },
+                      }
+                    : null
+                }
                 inputLocked={inputLocked}
                 extensionShortcuts={shortcutState?.shortcuts.shortcuts ?? []}
                 onInvokeShortcut={(key) => void invokeShortcut(key, active.id)}
@@ -911,6 +1017,12 @@ export function SessionView({ tabId }: { tabId: string }) {
                 onDraftChange={(text) => setDraft(active.id, text)}
                 onSend={async (text, images, options) => {
                   if (attachmentDraft.state.descriptors.length > 0) {
+                    // Resolve refinement intent BEFORE the managed-file path: a
+                    // typed `/prompt` with files selected must explain the
+                    // refinement refusal, not start an attachment turn.
+                    if (composerCommandRefineIntent(active.id, text)) {
+                      return sendPrompt(active.id, text);
+                    }
                     if (images.length > 0) {
                       setHint("Remove legacy image payloads before sending managed files.");
                       return "refused";
@@ -949,7 +1061,8 @@ export function SessionView({ tabId }: { tabId: string }) {
                   extensionBusy ||
                   inputLocked ||
                   composerOperation.isRunning ||
-                  composerOperation.isAwaitingInput
+                  composerOperation.isAwaitingInput ||
+                  composerOperation.hasCandidate
                 }
                 onClearQueue={() => void clearQueue(active.id)}
                 onRestoreQueue={() => void restoreQueue(active.id)}
@@ -963,57 +1076,41 @@ export function SessionView({ tabId }: { tabId: string }) {
               built-in Pi-shaped rows instead of stacking above them
               (minimal-session-ui step 7). It renders outside the editor branch,
               so it survives a `custom` UI. */}
-          {tuiSurface?.footer ? (
-            <TuiSlotFrame
-              frame={tuiSurface.footer}
-              className="shrink-0 border-t border-line py-1"
-            />
-          ) : (
-            <SessionFooter
-              className="shrink-0 px-3 pb-1"
-              homeDir={homeDir}
-              widgets={
-                belowSplit.inline.length > 0 ? <TuiWidgetInline frames={belowSplit.inline} /> : null
-              }
-              facts={{
-                cwd: active.cwd,
-                branch: gitBranch,
-                model: modelLabel,
-                modelId,
-                thinking: thinkingLevel,
-                context: contextUsage,
-                cost,
-                usage:
-                  activeState &&
-                  typeof (activeState.tokens as { input?: unknown })?.input === "number"
-                    ? {
-                        input: Number((activeState.tokens as { input?: unknown }).input ?? 0),
-                        output: Number((activeState.tokens as { output?: unknown }).output ?? 0),
-                        cacheRead: Number(
-                          (activeState.tokens as { cacheRead?: unknown }).cacheRead ?? 0,
-                        ),
-                        cacheWrite: Number(
-                          (activeState.tokens as { cacheWrite?: unknown }).cacheWrite ?? 0,
-                        ),
-                      }
-                    : null,
-                auto: {
-                  compaction:
-                    (activeState as { autoCompaction?: unknown })?.autoCompaction === true,
-                  retry: (activeState as { autoRetry?: unknown })?.autoRetry === true,
-                },
-                provider:
-                  typeof (activeState?.model as { provider?: unknown })?.provider === "string"
-                    ? ((activeState?.model as { provider?: string }).provider ?? null)
-                    : null,
-              }}
-              statuses={extensionUi?.statuses}
-              // Status/progress rows moved out of the native bar (plan step 6):
-              // the footer is the telemetry rail. A custom `setFooter()`
-              // replacement keeps its own presentation (see SessionFooter).
-              contributionRows={[...contributionBar.statusRows, ...contributionBar.progressRows]}
-            />
-          )}
+          {/* The custom frame's lines stay `whitespace-pre`, so the wrapper's
+              `overflow-x-auto` keeps long lines reachable instead of clipping
+              them; the built-in rail still wraps/truncates its columns. */}
+          {hasFooter ? (
+            <div
+              data-testid={SESSION_FOOTER_REGION_TEST_ID}
+              className={cn(
+                SESSION_FOOTER_REGION_CLASS,
+                // A custom frame's preformatted long lines add a horizontal
+                // scrollbar and its separator used to be a 1px border. Both
+                // consume height inside a border-box 40px region. Hide the bars
+                // (wheel/trackpad scrolling still works) and draw the separator
+                // as an inset shadow so the custom shape keeps the same 40px
+                // content viewport as the built-in rail.
+                tuiSurface?.footer
+                  ? "border-t-0 [box-shadow:inset_0_1px_0_var(--color-line)] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+                  : null,
+              )}
+            >
+              {tuiSurface?.footer ? (
+                <TuiSlotFrame frame={tuiSurface.footer} />
+              ) : (
+                <SessionFooter
+                  homeDir={homeDir}
+                  widgets={footerWidgets}
+                  facts={footerFacts}
+                  statuses={extensionUi?.statuses}
+                  // Status/progress rows moved out of the native bar (plan step 6):
+                  // the footer is the telemetry rail. A custom `setFooter()`
+                  // replacement keeps its own presentation (see SessionFooter).
+                  contributionRows={footerContributionRows}
+                />
+              )}
+            </div>
+          ) : null}
           {tuiSurface
             ? floatLayers.map((layer) => (
                 <TuiSurface

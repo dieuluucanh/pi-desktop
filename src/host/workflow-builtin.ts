@@ -31,13 +31,17 @@ import { join } from "node:path";
 import {
   WORKFLOW_BUNDLE_ENTRY,
   WORKFLOW_BUNDLE_METADATA,
+  WORKFLOW_BUILTIN_NAME,
+  WORKFLOW_BUILTIN_PATH,
   WORKFLOW_PACKAGE_NAME,
   parseWorkflowBundleMetadata,
 } from "../shared/workflow-bundle";
 
-/** The `builtin:<name>` resource path the SDK resolves. */
-export const WORKFLOW_BUILTIN_NAME = "workflow";
-export const WORKFLOW_BUILTIN_PATH = `builtin:${WORKFLOW_BUILTIN_NAME}`;
+// The builtin's identity belongs to the dependency-free shared contract so the
+// renderer can recognise the staged command without importing this Node-only
+// module. Existing host/test imports keep working through these re-exports.
+export { WORKFLOW_BUILTIN_NAME, WORKFLOW_BUILTIN_PATH } from "../shared/workflow-bundle";
+
 /** The exact settings entry a user writes to opt out. */
 export const WORKFLOW_BUILTIN_DISABLE_ENTRY = `-${WORKFLOW_BUILTIN_PATH}`;
 

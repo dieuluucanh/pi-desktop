@@ -141,7 +141,24 @@ function resetStore(over: Partial<Parameters<typeof useAppStore.setState>[0]> = 
     tabs: [tab()],
     activeTabId: "tab-1",
     transcripts: {},
-    sessionStates: { "tab-1": { sessionId: "session-1" } },
+    sessionStates: {
+      "tab-1": {
+        sessionId: "session-1",
+        composerTransform: {
+          contractVersion: 1,
+          kinds: ["composer-control"],
+          slots: ["composer-actions"],
+          maxFrameBytes: 33_554_432,
+          icons: ["sparkles"],
+          binding: {
+            sessionId: "session-1",
+            epoch: 1,
+            bindingId: "host-feedfacefeedfacefeedfacefeedface",
+            hostGeneration: 1,
+          },
+        },
+      },
+    },
     sessionEpochs: { "tab-1": 1 },
     contributions: { "tab-1": contributions() },
     composerDrafts: {},

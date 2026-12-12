@@ -158,7 +158,9 @@ async function openSession(current: FakeApp): Promise<void> {
   const newSession = current.window.getByRole("button", { name: /new session/i }).first();
   await expect(newSession).toBeVisible({ timeout: 60_000 });
   await newSession.click({ timeout: 60_000 });
-  await expect(current.window.getByLabel("Prompt")).toBeVisible({ timeout: 60_000 });
+  await expect(current.window.getByLabel("Prompt", { exact: true })).toBeVisible({
+    timeout: 60_000,
+  });
 }
 
 /** The control's visible mode text. */
@@ -167,7 +169,10 @@ function modeText(current: FakeApp) {
 }
 
 test("click and Tab walk the same cycle and the label follows published state", async () => {
-  app = await launchFakeApp({ launch: { extensions: { "mode-cycle.js": MODE_EXTENSION } } });
+  app = await launchFakeApp({
+    settings: { extensions: ["-builtin:workflow"] },
+    launch: { extensions: { "mode-cycle.js": MODE_EXTENSION } },
+  });
   await openSession(app);
 
   const button = modeText(app);
@@ -188,23 +193,26 @@ test("click and Tab walk the same cycle and the label follows published state", 
   await expect(bar.getByRole("button", { name: "Cycle mode", exact: true })).toHaveCount(0);
 
   // Tab in the prompt advances the same controller → Orchestrator.
-  await app.window.getByLabel("Prompt").click();
+  await app.window.getByLabel("Prompt", { exact: true }).click();
   await app.window.keyboard.press("Tab");
   await expect(button).toHaveText("Orchestrator");
 
   // The button itself, then Tab again, stay in lockstep with the cycle.
   await button.click();
   await expect(button).toHaveText("Build");
-  await app.window.getByLabel("Prompt").click();
+  await app.window.getByLabel("Prompt", { exact: true }).click();
   await app.window.keyboard.press("Tab");
   await expect(button).toHaveText("Default");
 });
 
 test("clicking the control preserves the prompt draft and caret", async () => {
-  app = await launchFakeApp({ launch: { extensions: { "mode-cycle.js": MODE_EXTENSION } } });
+  app = await launchFakeApp({
+    settings: { extensions: ["-builtin:workflow"] },
+    launch: { extensions: { "mode-cycle.js": MODE_EXTENSION } },
+  });
   await openSession(app);
 
-  const prompt = app.window.getByLabel("Prompt");
+  const prompt = app.window.getByLabel("Prompt", { exact: true });
   await prompt.click();
   await prompt.fill("draft survives the mode click");
   await prompt.evaluate((element: HTMLTextAreaElement) => element.setSelectionRange(6, 10));
@@ -220,7 +228,10 @@ test("clicking the control preserves the prompt draft and caret", async () => {
 });
 
 test("the control is keyboard reachable, does not trap focus and does not overlap text", async () => {
-  app = await launchFakeApp({ launch: { extensions: { "mode-cycle.js": MODE_EXTENSION } } });
+  app = await launchFakeApp({
+    settings: { extensions: ["-builtin:workflow"] },
+    launch: { extensions: { "mode-cycle.js": MODE_EXTENSION } },
+  });
   await openSession(app);
 
   const button = modeText(app);
@@ -294,7 +305,10 @@ test("the control is keyboard reachable, does not trap focus and does not overla
 });
 
 test("the chevron opens upward and selecting a mode runs its referenced action", async () => {
-  app = await launchFakeApp({ launch: { extensions: { "mode-cycle.js": MODE_EXTENSION } } });
+  app = await launchFakeApp({
+    settings: { extensions: ["-builtin:workflow"] },
+    launch: { extensions: { "mode-cycle.js": MODE_EXTENSION } },
+  });
   await openSession(app);
 
   const button = modeText(app);

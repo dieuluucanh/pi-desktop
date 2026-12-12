@@ -5,6 +5,7 @@ import {
   type Session,
 } from "electron";
 import { WEB_TAB_PARTITION, webTabWebPreferences } from "./security";
+import { clampBoundsToViewport } from "./web-bounds";
 import type {
   WebViewEvent,
   WebViewFactory,
@@ -100,7 +101,7 @@ export function createElectronWebViewHost(options: ElectronWebViewHostOptions): 
   };
 
   return {
-    create() {
+    create({ tabId }) {
       // Touch the partition first so its handlers exist before the first load.
       webSession();
 
@@ -196,7 +197,30 @@ export function createElectronWebViewHost(options: ElectronWebViewHostOptions): 
           listeners.set(event, set);
           return () => set.delete(listener);
         },
-        setBounds: (bounds) => view.setBounds(bounds),
+        setBounds: (bounds) => {
+          // Last-resort safety net: main's computed DIP rect should already be
+          // inside the window, so a clip is a signal worth surfacing.
+          const window = options.window();
+          const size = window && !window.isDestroyed() ? window.getContentSize() : null;
+          const width = size?.[0];
+          const height = size?.[1];
+          const clamped =
+            width !== undefined && height !== undefined
+              ? clampBoundsToViewport(bounds, { width, height })
+              : bounds;
+          if (
+            clamped.x !== bounds.x ||
+            clamped.y !== bounds.y ||
+            clamped.width !== bounds.width ||
+            clamped.height !== bounds.height
+          ) {
+            console.warn(`[web-tabs] clamped native view bounds for ${tabId}`, {
+              requested: bounds,
+              clamped,
+            });
+          }
+          view.setBounds(clamped);
+        },
         setVisible: (visible) => view.setVisible(visible),
         close: () => {
           internalClose = true;

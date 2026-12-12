@@ -71,6 +71,28 @@ the tab that happens to be on screen. Selecting a project jumps to its most
 recently active open session; selecting a session selects its project. The panel
 header shows the folder's name beside the menu title; hover it for the full path.
 
+**The commit message is per tab, not per repository.** Two sessions in one
+project keep two different unsent messages, and a tab in another project keeps
+its own. While the selected project and a non-web tab disagree, the commit box
+is hidden instead of showing another project's draft or an empty box that would
+write to the wrong repository; select the tab's project in the sidebar and the
+box returns with that tab's message. The box also waits while a selected tab id
+has not resolved.
+
+Collapsing the rail, switching to Checkpoints and back, or moving the tab through
+solo/grid remounts the box without losing the message or its selection. Amend,
+the options menu, identity consent and a running commit are transient and reset
+on return: re-enter amend explicitly and the last message is prefilled again.
+A successful commit clears only the message that was submitted for that tab,
+and only while it is still unchanged; failure or newer typing keeps it. Closing
+a tab discards its unsent message, while a failed close preserves it.
+
+Commit messages are **renderer memory only**: after a renderer reload or an app
+restart every commit box starts empty, including the project-only fallback.
+Ordinary prompt text in the session composer is the durable draft (persisted
+with the rest of the desktop state); the two lifetimes are deliberately
+different.
+
 _Commit_ stays pressable even when something is missing. It explains what (stage
 something, write a message, set a git identity) only when you press it, as a
 notification, instead of printing a standing warning above the button.
@@ -95,7 +117,8 @@ Nothing fails silently.
 
 ## Changes and History
 
-- **Changes** shows two collapsible groups, _Staged Changes_ and _Changes_, with
+- **Changes** shows two or three collapsible groups, _Staged Changes_, _Changes_
+  and — while the index has unmerged paths — _Conflicts_, with
   `M`/`A`/`D`/`R`/`C`/`U` badges, a per-file hover menu (_Open file_,
   _Stage_/_Unstage_, _Discard_), and group-level _Stage all_ / _Unstage all_.
   Clicking the path opens the side that group represents: the index side under
@@ -104,6 +127,16 @@ Nothing fails silently.
   below a long list of modifications. A discard of a tracked file is a `git
 checkout --`; a discard of an **untracked** file moves it to the OS trash, not
   to oblivion.
+- **A conflict is its own group.** An unmerged path appears exactly once, in
+  _Conflicts_, never duplicated into _Staged Changes_ or _Changes_. Clicking its
+  path opens a typed notice instead of a unified diff, because git has no
+  ordinary one for an unmerged path — resolve it in your editor or a terminal.
+  Ordinary files stay diffable beside it. _Stage all_ and the commit box never
+  include a conflict: staging one is a deliberate, confirmed action on its own
+  row (it records the file's current contents, or its deletion), and a commit is
+  refused while the index is unmerged. A conflict can exist without an active
+  operation (a stash pop, for example), which is why the group is not tied to
+  the operation notice.
 - **New files are first-class rows.** A file created in a folder that did not
   exist yet — the common case when an agent scaffolds a feature — appears with
   its own `U` row, within one poll, and the header count and _Stage all_ include
@@ -119,18 +152,47 @@ checkout --`; a discard of an **untracked** file moves it to the OS trash, not
   polls; if it still does not answer, the panel says _Git did not answer_ and
   offers no _Initialize repository_ button. Use a terminal for a repository that
   large.
-- **History** lists commits, newest first, with _Load more_. Each commit is one
-  line: its message, then the refs it carries at the right. A local branch and
-  its matching remote-tracking branch fold into one chip — `main` with a cloud —
-  and a ref that exists only on a remote reads as a cloud plus the branch name,
-  in cyan; tags stay neutral. Hover a row for the whole message (subject and
-  body), every raw ref, the author, the absolute and relative date and the full
-  sha, with _Copy hash_ and _Copy message_; the message is selectable, so
-  <kbd>Ctrl/Cmd</kbd>+<kbd>C</kbd> works too. Clicking a row opens its diff. The
-  list reloads itself when the repository moves — a new commit, a fetch, a push or
-  a branch switch — so _Refresh_ is only for forcing a re-read. `origin/main`
-  appears on a commit only when the upstream actually points at it, never on an
-  unpushed tip.
+- **A failed read is a failed read.** When `git status` fails for another reason
+  — an unreadable index, a held lock it cannot bypass — the panel shows git's own
+  words and offers _Try again_ / _Refresh_, never _Initialize repository_ for a
+  folder that already is one.
+- **History** draws the commit graph inline, newest first, with _Load more_. The
+  log walks **every local branch and every remote-tracking ref the clone already
+  knows**, plus a detached HEAD, so commits that exist only on the configured
+  upstream are visible before a merge. It never fetches: remote-tracking rows
+  show what the last fetch learned. Tags decorate reachable commits but are not
+  walked on their own, and stashes stay in their own block.
+- Each commit is one line: a graph gutter, the message, then the refs it carries
+  at the right. The gutter keeps four visible lanes and one overflow rail. Lines
+  run continuously from dot to dot — a lane that keeps its column is a straight
+  line, a fork or merge is one rounded curve — and each visible lane has its own
+  colour, which an ordinary dot shares. Colour only tells drawn lanes apart for
+  the loaded rows: it does not name a branch, and it can be reused once a lane
+  ends. The `HEAD` dot keeps its accent fill and the configured upstream tip its
+  ring, so the actual tips never depend on a lane colour. It joins lanes at a
+  shared parent, continues a lane below the page boundary with a dashed tail,
+  and shows `+N` when more than four branches are live at once. Under the header a
+  tracking line names the checked-out branch and its **configured** upstream
+  (`main → origin/main`), including `(gone)` when the upstream record remains but
+  the ref does not. The tip rows carry `HEAD` and upstream labels; a tag or an
+  unrelated remote with a similar name is never labelled as the upstream.
+- A local branch and its matching remote-tracking branch fold into one chip —
+  `main` with a cloud — and a ref that exists only on a remote reads as a cloud
+  plus the branch name, in cyan; tags stay neutral. Hover a row for the whole
+  message (subject and body), every typed ref, the ordered parent shas, the
+  author, the absolute and relative date and the full sha, with _Copy hash_ and
+  _Copy message_; the message is selectable, so <kbd>Ctrl/Cmd</kbd>+<kbd>C</kbd>
+  works too. Clicking a row opens its diff.
+- The list reloads itself when **any** branch, remote-tracking ref, tag or HEAD
+  moves — a new commit, a fetch, a push, a branch switch or a tag edit — so
+  _Refresh_ is only for forcing a re-read. _Load more_ appends only a page read
+  against the same ref state; if a ref moved while older pages were loaded, the
+  list restarts at page one and says _History restarted after refs changed_.
+  While the ref inventory cannot be verified, the block says so and offers
+  _Try again_ instead of claiming there are no commits.
+  Every navigation gesture is still keyboard-only safe: each row is one button,
+  the graph SVG is decorative, and the accessible row text names the commit,
+  HEAD/upstream tips and any hidden lanes.
 - **Stashes** (collapsed until you open it, or until you use _Stash changes_)
   lists what is parked, with _Restore_ and _Drop_.
   **Hunk staging.** The diff viewer renders each hunk with _Stage hunk_ (for a
@@ -144,7 +206,8 @@ confirmation instead — _Discard_ names the file (and moves an untracked file t
 the system trash), _Drop_ asks before deleting a stash entry, and switching
 branches with a dirty tree confirms first. Writing your git identity to
 `.git/config` still requires the form's own checkbox. Network operations remain
-explicit named buttons and never run on a timer.
+explicit named buttons and never run on a timer. **The one exception is an
+in-progress Git operation** — then every write is disabled; see below.
 
 **Authentication is git's.** `GIT_TERMINAL_PROMPT=0` means a missing credential
 fails immediately with git's own message plus a hint, instead of a hidden prompt
@@ -153,6 +216,39 @@ that never appears. The app stores no credential, token or password.
 Status is polled while a session tab is open **and** the window has focus, so a
 background window costs nothing — the strip's changed-file count stays live even
 when the panel is collapsed.
+
+## While a Git operation is in progress
+
+A merge, rebase, cherry-pick, revert or patch application does **not** make the
+panel unavailable. When the repository is in one of those states, the panel says
+so above the branch row (for example _Merge in progress._) and keeps everything
+read-only usable:
+
+- the branch row, the changed-file list and its _Conflicts_ group, the stashes,
+  commit history, _Open file_, file diffs and _Refresh_;
+- a regular file's diff, even while a different path is conflicted.
+
+Every write is disabled instead — stage/unstage/discard, hunk staging, Stage
+all, commit and amend, branch create/switch, stash writes, the identity form,
+and Fetch/Pull/Push (a fetch writes refs, so it counts as a write). The
+sentence under the notice is the instruction: finish or abort the operation in a
+terminal (`git merge --continue`, `git rebase --abort`, …). The app never runs
+those commands for you, never edits or removes the operation's marker files, and
+never resolves, stages or discards a conflict on its own.
+
+Finishing or aborting outside the app needs no restart and no reopening of the
+panel: the poll notices the change, and _Refresh_ forces the same re-read
+immediately. The notice disappears and the write controls come back.
+
+If the operation state cannot be verified at all (a permissions or I/O failure
+reading the Git directory), the panel says _Operation state could not be
+checked_ rather than naming a merge it did not observe, and writes stay disabled
+until a refresh succeeds.
+
+This is a read-only window, not a merge editor: there is no ours/theirs control,
+no three-way view and no automatic resolution. Pi Desktop orders its own writes
+and cannot stop a terminal process from running git at the same time, so git's
+own locks still apply.
 
 ## Checkpoints: what they are
 

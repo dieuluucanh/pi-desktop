@@ -37,6 +37,7 @@ function snapshot(overrides: Partial<GitSnapshot> = {}): GitSnapshot {
       behind: 0,
       remotes: [],
       identity: { name: "Ada", email: "ada@example.com", source: "global" },
+      operation: null,
     },
     ...overrides,
   };
@@ -119,6 +120,77 @@ describe("loading snapshots", () => {
   it("ignores a payload without a project path", () => {
     useAppStore.getState().applyGitSnapshot({ available: true });
     expect(Object.keys(useAppStore.getState().git)).toEqual([]);
+  });
+
+  it("round-trips a repo operation through sanitization", () => {
+    useAppStore
+      .getState()
+      .applyGitSnapshot(snapshot({ repo: { ...snapshot().repo!, operation: "rebase" } }));
+    expect(useAppStore.getState().git[PROJECT]?.repo?.operation).toBe("rebase");
+
+    // A pushed payload goes through the same sanitizer; the enum survives.
+    useAppStore.getState().applyGitSnapshot({
+      ...snapshot(),
+      repo: { ...snapshot().repo!, operation: "not-a-real-operation" },
+    });
+    expect(useAppStore.getState().git[PROJECT]?.repo?.operation).toBe("unknown");
+  });
+
+  it("round-trips conflicts, their pre-cap count, a deletion signal and the operation", () => {
+    const conflicted = snapshot({
+      repo: { ...snapshot().repo!, operation: "merge" },
+      conflicts: [
+        {
+          path: "src/a.ts",
+          origPath: null,
+          status: "conflicted",
+          staged: false,
+          unstaged: false,
+          worktreeMissing: true,
+        },
+      ],
+      conflictCount: 4,
+      totalChanged: 4,
+    });
+    useAppStore.getState().applyGitSnapshot(conflicted);
+
+    const applied = useAppStore.getState().git[PROJECT];
+    expect(applied?.conflicts).toHaveLength(1);
+    expect(applied?.conflicts[0]?.worktreeMissing).toBe(true);
+    expect(applied?.conflictCount).toBe(4);
+    expect(applied?.totalChanged).toBe(4);
+    expect(applied?.repo?.operation).toBe("merge");
+
+    // Re-applying the store's own sanitized value is lossless for all four.
+    useAppStore.getState().applyGitSnapshot(applied);
+    const again = useAppStore.getState().git[PROJECT];
+    expect(again?.conflicts).toEqual(applied?.conflicts);
+    expect(again?.conflictCount).toBe(4);
+    expect(again?.totalChanged).toBe(4);
+    expect(again?.repo?.operation).toBe("merge");
+  });
+
+  it("round-trips a status failure and clears it on a successful read", () => {
+    const statusError = {
+      code: "index_locked" as const,
+      message: "fatal: Unable to create index.lock: File exists.",
+      fix: "Close the other git process.",
+      recoverable: true,
+    };
+    useAppStore.getState().applyGitSnapshot({
+      ...emptyGitSnapshot(PROJECT, "status_failed"),
+      statusError,
+    });
+    expect(useAppStore.getState().git[PROJECT]?.reason).toBe("status_failed");
+    expect(useAppStore.getState().git[PROJECT]?.statusError).toEqual(statusError);
+
+    // Re-applying the sanitized value is lossless.
+    useAppStore.getState().applyGitSnapshot(useAppStore.getState().git[PROJECT]);
+    expect(useAppStore.getState().git[PROJECT]?.statusError).toEqual(statusError);
+
+    useAppStore.getState().applyGitSnapshot(snapshot());
+    expect(useAppStore.getState().git[PROJECT]?.available).toBe(true);
+    expect(useAppStore.getState().git[PROJECT]?.statusError).toBeUndefined();
   });
 
   it("surfaces an operation error carried by a snapshot", () => {
@@ -460,57 +532,122 @@ describe("commit log", () => {
     body: "",
     author: "Ada",
     at: 1_700_000_000_000,
+    parents: [],
     refs: [],
     head: false,
+  });
+
+  const REVISION = "b".repeat(32);
+  const TRACKING = {
+    headSha: null,
+    branchRef: "refs/heads/main",
+    upstream: { state: "none" as const },
+  };
+  const page = (
+    entries: ReturnType<typeof entry>[],
+    overrides: Partial<
+      Parameters<typeof useAppStore.setState>[0] extends never ? never : object
+    > = {},
+  ) => ({
+    entries,
+    loading: false,
+    hasMore: true,
+    key: null,
+    seq: 0,
+    revision: REVISION,
+    anchor: entries.at(-1)?.sha ?? null,
+    tracking: TRACKING,
+    stale: false,
+    restarted: false,
+    error: null,
+    ...overrides,
   });
 
   it("loads the first page", async () => {
     const handles = installBridge({ gitLog: [entry("a")] });
     await useAppStore.getState().loadGitLog(PROJECT);
-    const page = useAppStore.getState().gitLog[PROJECT];
-    expect(page?.entries).toHaveLength(1);
-    expect(page?.loading).toBe(false);
-    expect(page?.hasMore).toBe(false);
+    const loaded = useAppStore.getState().gitLog[PROJECT];
+    expect(loaded?.entries).toHaveLength(1);
+    expect(loaded?.loading).toBe(false);
+    expect(loaded?.hasMore).toBe(false);
+    expect(loaded?.revision).toBe("a".repeat(32));
     expect(handles.gitCalls[0]?.payload).toEqual({ limit: 30 });
   });
 
-  it("marks hasMore when the page is full", async () => {
-    const full = Array.from({ length: 30 }, (_, index) => entry(String(index % 10)));
-    installBridge({ gitLog: full });
+  it("takes hasMore from the reader, not the page length", async () => {
+    installBridge({
+      gitLog: [entry("a")],
+      gitLogResult: {
+        kind: "page",
+        entries: [entry("a")],
+        hasMore: true,
+        revision: REVISION,
+        tracking: TRACKING,
+      },
+    });
     await useAppStore.getState().loadGitLog(PROJECT);
     expect(useAppStore.getState().gitLog[PROJECT]?.hasMore).toBe(true);
   });
 
-  it("appends the next page with a skip cursor", async () => {
+  it("appends the next page with the revision and anchor", async () => {
     const handles = installBridge({ gitLog: [entry("a")] });
-    // Seed a first page so "load more" has an offset to send.
     useAppStore.setState({
-      gitLog: {
-        [PROJECT]: {
-          entries: [entry("a"), entry("b")],
-          loading: false,
-          hasMore: true,
-          key: null,
-          seq: 0,
-        },
-      },
+      gitLog: { [PROJECT]: page([entry("a"), entry("b")]) },
     });
     await useAppStore.getState().loadGitLog(PROJECT, { more: true });
-    expect(handles.gitCalls[0]?.payload).toEqual({ limit: 30, skip: 2 });
+    expect(handles.gitCalls[0]?.payload).toEqual({
+      limit: 30,
+      skip: 2,
+      revision: REVISION,
+      anchor: entry("b").sha,
+    });
     expect(useAppStore.getState().gitLog[PROJECT]?.entries).toHaveLength(3);
+    expect(useAppStore.getState().gitLog[PROJECT]?.anchor).toBe(entry("a").sha);
   });
 
   it("replaces rather than appends on a fresh load", async () => {
     installBridge({ gitLog: [entry("a")] });
-    useAppStore.setState({
-      gitLog: {
-        [PROJECT]: { entries: [entry("z")], loading: false, hasMore: true, key: null, seq: 0 },
-      },
-    });
+    useAppStore.setState({ gitLog: { [PROJECT]: page([entry("z")]) } });
     await useAppStore.getState().loadGitLog(PROJECT);
     const entries = useAppStore.getState().gitLog[PROJECT]?.entries ?? [];
     expect(entries).toHaveLength(1);
     expect(entries[0]?.subject).toBe("commit a");
+  });
+
+  it("retries once at page one when the reader reports a moved ref", async () => {
+    const handles = installBridge({ gitLog: [entry("a")] });
+    useAppStore.setState({ gitLog: { [PROJECT]: page([entry("a"), entry("b")]) } });
+    let call = 0;
+    handles.bridge.git.log = async (projectPath, request) => {
+      handles.gitCalls.push({ kind: "log", projectPath, payload: request });
+      call += 1;
+      return call === 1
+        ? { kind: "changed" }
+        : {
+            kind: "page",
+            entries: [entry("a")],
+            hasMore: false,
+            revision: REVISION,
+            tracking: TRACKING,
+          };
+    };
+    await useAppStore.getState().loadGitLog(PROJECT, { more: true });
+    expect(handles.gitCalls.map((call) => call.payload)).toEqual([
+      { limit: 30, skip: 2, revision: REVISION, anchor: entry("b").sha },
+      { limit: 30 },
+    ]);
+    const loaded = useAppStore.getState().gitLog[PROJECT];
+    expect(loaded?.entries).toHaveLength(1);
+    expect(loaded?.revision).toBe(REVISION);
+    expect(loaded?.restarted).toBe(false);
+  });
+
+  it("reports a restart when an automatic refresh discards older pages", async () => {
+    installBridge({ gitLog: [entry("a")] });
+    const many = Array.from({ length: 31 }, (_, index) => entry(String(index % 10)));
+    useAppStore.setState({ gitLog: { [PROJECT]: page(many) } });
+    await useAppStore.getState().loadGitLog(PROJECT, { key: "k2", auto: true });
+    expect(useAppStore.getState().gitLog[PROJECT]?.restarted).toBe(true);
   });
 
   it("writes the requested key with the page", async () => {
@@ -527,10 +664,15 @@ describe("commit log", () => {
     expect(useAppStore.getState().gitLog[PROJECT]?.key).toBe("k2");
   });
 
-  it("keeps the key when the read fails", async () => {
+  it("keeps prior rows and marks them stale when the read fails", async () => {
     const handles = installBridge({ gitLog: [entry("a")] });
+    useAppStore.setState({ gitLog: { [PROJECT]: page([entry("z")]) } });
     handles.bridge.git.log = () => Promise.reject(new Error("boom"));
     await useAppStore.getState().loadGitLog(PROJECT, { key: "k1" });
-    expect(useAppStore.getState().gitLog[PROJECT]?.key).toBe("k1");
+    const loaded = useAppStore.getState().gitLog[PROJECT];
+    expect(loaded?.key).toBe("k1");
+    expect(loaded?.entries[0]?.subject).toBe("commit z");
+    expect(loaded?.stale).toBe(true);
+    expect(loaded?.error).toMatch(/boom/);
   });
 });

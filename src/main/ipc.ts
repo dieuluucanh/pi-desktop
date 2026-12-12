@@ -53,6 +53,7 @@ import {
   type WebNavigationDecision,
   type WebTabBounds,
 } from "../shared/web-tabs";
+import { cssPxBoundsToDip, senderZoom } from "./web-bounds";
 import type { WebTabOpenInput } from "../shared/ipc";
 import type { IntegrationsState } from "../shared/integrations";
 import type { OfficeDocumentsView } from "../shared/office-documents";
@@ -109,10 +110,10 @@ import {
   type GitAction,
   type GitActionResult,
   type GitCommitContext,
-  type GitCommitEntry,
   type GitDiff,
   type GitDiffRequest,
   type GitLogRequest,
+  type GitLogResult,
   type GitSnapshot,
 } from "../shared/git";
 import {
@@ -364,7 +365,7 @@ export interface IpcDependencies {
     watch(projectPath: string, enabled: boolean): boolean;
     action(projectPath: string, action: GitAction): Promise<GitActionResult>;
     diff(projectPath: string, request: GitDiffRequest): Promise<GitDiff>;
-    log(projectPath: string, request: GitLogRequest): Promise<GitCommitEntry[]>;
+    log(projectPath: string, request: GitLogRequest): Promise<GitLogResult>;
     headMessage(projectPath: string): Promise<string | null>;
     branches(projectPath: string): Promise<string[]>;
     commitContext(projectPath: string): Promise<GitCommitContext>;
@@ -1222,11 +1223,12 @@ export function registerIpcHandlers(deps: IpcDependencies): void {
   );
 
   ipcMain.handle(IPC.webOpen, (_event, input: unknown) => deps.web.open(parseWebOpen(input)));
-  ipcMain.handle(IPC.webSetBounds, (_event, tabId: unknown, bounds: unknown) => {
+  ipcMain.handle(IPC.webSetBounds, (event, tabId: unknown, bounds: unknown) => {
     const id = requireRealTabId(deps, tabId);
     const parsed = sanitizeWebTabBounds(bounds);
     if (!parsed) throw new Error("web: a bounds rectangle is required");
-    return deps.web.setBounds(id, parsed);
+    // The renderer measures CSS pixels; Electron's setBounds takes window DIPs.
+    return deps.web.setBounds(id, cssPxBoundsToDip(parsed, senderZoom(event)));
   });
   ipcMain.handle(IPC.webCommand, (_event, tabId: unknown, command: unknown) => {
     const id = requireRealTabId(deps, tabId);

@@ -70,11 +70,11 @@ function PaneRow({ pane, isHost }: { pane: OfficeDocumentPane; isHost: boolean }
 
   return (
     <li
-      className="rounded-sm border border-line bg-raised/60 px-2 py-2 text-xs"
+      className="min-w-0 rounded-sm border border-line bg-raised/60 px-2 py-2 text-xs"
       data-testid={`document-pane-${pane.paneId ?? pane.mention}`}
       data-host={pane.host ?? "unknown"}
     >
-      <div className="flex items-center gap-2">
+      <div className="flex min-w-0 flex-wrap items-center gap-2">
         <Badge tone={pane.focused ? "accent" : "neutral"}>{pane.hostLabel}</Badge>
         <span
           className="min-w-0 flex-1 truncate font-medium"
@@ -86,7 +86,7 @@ function PaneRow({ pane, isHost }: { pane: OfficeDocumentPane; isHost: boolean }
         {!pane.visible ? <Badge tone="warn">hidden</Badge> : null}
       </div>
 
-      <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-ink-faint">
+      <div className="mt-1 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-ink-faint">
         <span className="font-mono" title={id ?? undefined}>
           {shortDocumentId(id)}
         </span>
@@ -97,7 +97,7 @@ function PaneRow({ pane, isHost }: { pane: OfficeDocumentPane; isHost: boolean }
         <span>seen {formatPaneAge(pane.lastSeen)}</span>
       </div>
 
-      <div className="mt-1 flex flex-wrap items-center gap-2">
+      <div className="mt-1 flex min-w-0 flex-wrap items-center gap-2">
         <Button
           size="sm"
           variant="secondary"
@@ -113,8 +113,16 @@ function PaneRow({ pane, isHost }: { pane: OfficeDocumentPane; isHost: boolean }
           size="sm"
           variant="ghost"
           aria-label="Insert document mention"
+          // The base size is one line; a long unbroken document name has to
+          // wrap instead of overflowing the rail (2026-12-05 rail-overflow plan),
+          // and `cn`/tailwind-merge drops the base `h-7`, `justify-center` and
+          // `whitespace-nowrap`.
+          className="h-auto min-w-0 max-w-full justify-start whitespace-normal py-1 text-left [overflow-wrap:anywhere]"
           disabled={!isHost}
-          title={isHost ? undefined : NOT_HOST_REASON}
+          // Outside the host session the reason for the disabled state is the
+          // useful tooltip; inside it, the full mention stays readable even
+          // when the visible label wraps.
+          title={isHost ? `Insert #${pane.mention}` : NOT_HOST_REASON}
           onClick={insertMention}
         >
           Insert #{pane.mention}

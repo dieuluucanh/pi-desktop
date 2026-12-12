@@ -103,7 +103,12 @@ describe("ExtensionDialog", () => {
 
   function renderDialog(overrides: Partial<ExtensionDialogRequest>, active = true) {
     return render(
-      <ExtensionDialogDock dialog={dialogFixture(overrides)} maxHeight={480} active={active} />,
+      <ExtensionDialogDock
+        dialog={dialogFixture(overrides)}
+        tabId={TAB}
+        maxHeight={480}
+        active={active}
+      />,
     );
   }
 

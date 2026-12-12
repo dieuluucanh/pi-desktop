@@ -1305,3 +1305,105 @@ describe("working bar model: footer rows and compatibility", () => {
     expect(buildContributionBar(sanitized).modeChoices[0]?.choice.checked).toBe(true);
   });
 });
+
+describe("a mounted composer control consumes its own actions", () => {
+  const controlContribution = (over: Record<string, unknown> = {}) => ({
+    id: "refine-prompt",
+    kind: "composer-control" as const,
+    slot: "composer-actions" as const,
+    tone: "accent" as const,
+    order: 14,
+    label: "Refine prompt",
+    icon: "sparkles" as const,
+    checked: false,
+    enabled: true,
+    behavior: "one-shot-return" as const,
+    actionRef: "refine-prompt-toggle",
+    transformActionRef: "refine-prompt-transform",
+    operation: {
+      contract: "composer-transform-v1" as const,
+      publicCommand: "prompt",
+      companionCommand: "prompt-refine-companion",
+    },
+    ...over,
+  });
+
+  const snapshot = () =>
+    buildContributionSnapshot(
+      [
+        {
+          ownerId: "@dieulc/workflow",
+          epoch: 0,
+          revision: 1,
+          contributions: [
+            controlContribution(),
+            {
+              id: "refine-prompt-toggle",
+              kind: "action",
+              slot: "action",
+              label: "Refine prompt",
+              tone: "neutral",
+              order: 13,
+              command: { name: "prompt-refine" },
+              enabled: true,
+            },
+            {
+              id: "refine-prompt-transform",
+              kind: "action",
+              slot: "action",
+              label: "Refine prompt",
+              tone: "accent",
+              order: 14,
+              command: { name: "prompt" },
+              enabled: true,
+            },
+          ],
+        },
+        {
+          ownerId: "unrelated.ext",
+          epoch: 0,
+          revision: 1,
+          contributions: [
+            {
+              id: "other-refine",
+              kind: "action",
+              slot: "action",
+              label: "Refine prompt",
+              tone: "neutral",
+              order: 13,
+              command: { name: "other-refine" },
+              enabled: true,
+            },
+          ],
+        },
+      ],
+      { supported: true, updatedAt: 1 },
+    );
+
+  it("removes exactly the validated same-owner duplicates", () => {
+    const baseline = buildContributionBar(snapshot());
+    expect(baseline.actions.map((entry) => `${entry.ownerId}:${entry.id}`).sort()).toEqual([
+      "@dieulc/workflow:refine-prompt-toggle",
+      "@dieulc/workflow:refine-prompt-transform",
+      "unrelated.ext:other-refine",
+    ]);
+
+    const consumed = buildContributionBar(snapshot(), {
+      consumedActions: [
+        { ownerId: "@dieulc/workflow", id: "refine-prompt-toggle" },
+        { ownerId: "@dieulc/workflow", id: "refine-prompt-transform" },
+      ],
+    });
+    // A same-label action from another owner is NOT consumed.
+    expect(consumed.actions.map((entry) => `${entry.ownerId}:${entry.id}`)).toEqual([
+      "unrelated.ext:other-refine",
+    ]);
+    // The control descriptor itself is still published.
+    expect(consumed.composerControls).toHaveLength(1);
+  });
+
+  it("keeps the actions when no composer UI is mounted (dialog/TUI)", () => {
+    const bar = buildContributionBar(snapshot(), { consumedActions: [] });
+    expect(bar.actions).toHaveLength(3);
+  });
+});

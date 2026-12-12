@@ -8,21 +8,41 @@ changes.
 
 ## Refining a draft
 
-A publisher that implements the frozen `composer-transform-v1` capability adds a
-**Refine prompt** control to the composer. It is a one-shot toggle:
+A publisher that implements the frozen `composer-transform-v1` capability adds
+**one** icon-only **Refine prompt** button to the composer, immediately left of
+Send. There is no arming step:
 
-1. Type or paste your draft.
-2. Arm the control (or type `/prompt <draft>`). The composer shows a “Send
-   refines, does not run” hint while it is armed.
-3. Press **Send**. One progress strip appears above the composer while the
-   request is refined. The conversation is **not** marked as running; no user or
-   assistant turn is appended.
-4. When the candidate comes back it replaces the draft in place, editable, with
-   the caret where you would expect. Review it, edit it, and only then send it —
-   or disarm and keep the original.
+1. Type or paste your draft (or type `/prompt <draft>` and press Enter or Send).
+2. Click the Refine button once, or press Enter/Send on the `/prompt` line. One
+   muted `Refining prompt…` line appears above the composer. It has no model
+   name and no Cancel button; Esc (or Stop) cancels. It steps aside for a
+   clarification question and resumes after your answer. The conversation is
+   **not** marked as running; no user or assistant turn is appended.
+3. When the candidate comes back it is written directly into the composer,
+   editable, with the caret where you would expect. There is no result dialog,
+   change summary or Replace step. Review it, edit it, and only then send it.
 
-The toggle is one-shot: after one refinement it disarms. `/prompt-refine on|off`
-sets the same arm state from the command line.
+A typed `/prompt <draft>` behaves like Terminal: the command line leaves the
+composer while the request is refined, and the original draft is restored if
+the operation is cancelled. The Refine-button entrance leaves the draft visible
+while refining. Both entrances share the same operation and final result.
+
+If you keep typing while refinement runs, your newer text wins. The candidate
+is not inserted and the composer shows a one-line notice; there is no recovery
+panel or Replace/Discard dialog.
+
+While a refinement is live the draft stays editable, but an ordinary prompt or
+file Send is temporarily refused with “Refinement is in progress. Wait for it to
+finish or cancel it before sending.” Nothing is queued and nothing is sent; once
+the refinement finishes or is cancelled, Send works normally. Shell commands and
+unrelated slash commands keep their own behaviour.
+
+If files are selected in the managed attachment tray, refining is refused with a
+composer notice asking you to remove them first — refinement only rewrites the
+draft text, and ordinary file Send is unchanged.
+
+`/prompt-refine on|off` no longer arms anything in Desktop; it prints a pointer to
+the two real entrances. Terminal Pi keeps its own toggle behaviour.
 
 ## Which model refines it
 
@@ -71,12 +91,12 @@ profiles or Pi's saved default.
   active or paused, a handoff or questionnaire owns input, or an Orchestrator
   child owns the operation.
 - **Esc / Stop** cancels the refinement first; it never pauses or aborts an
-  unrelated Review. Turning the toggle off cancels and disarms; other errors keep
-  it armed for a retry.
+  unrelated Review. Aborting a clarification question cancels the whole
+  refinement and restores the original prompt. Turning the toggle off cancels
+  and disarms; other errors keep it armed for a retry.
 - If you keep typing while a refinement runs, your newer text **wins**. The
-  candidate is kept as a viewable, copyable result with the original beside it,
-  and only an explicit **Replace** overwrites your draft — against the exact
-  revision you confirmed.
+  candidate is not inserted and the composer shows a one-line notice. There is
+  no result dialog and no Replace/Discard recovery surface.
 
 ## Recovery
 
@@ -105,13 +125,24 @@ before.
 
 ## Compatibility and limits
 
-| Concern                     | Behaviour                                                                  |
-| --------------------------- | -------------------------------------------------------------------------- |
-| Terminal Pi                 | `/prompt <draft>` writes the editor; image paths are text only             |
-| Pi Desktop                  | Armed composer control; typed `/prompt` routes through the structured path |
-| Refinement model            | Extension-owned `/prompt-model` with Default-mode inheritance              |
-| Old desktop / old extension | Additive fallback: text/status only, `attachmentAware: false`              |
-| Apply                       | CAS on the exact draft revision + idempotent receipt                       |
+A negotiated Desktop **requires** the structured path: its host advertises the
+composer-transform capability on the hello channel the extension reads, so an
+armed control and typed `/prompt` share one operation. If you run the built-in
+`/prompt` in an old or mismatched host, Desktop refuses that one command with
+"Refine prompt is unavailable in this host — the draft was left unchanged and
+nothing was sent". Your text and attached images stay exactly as they were;
+there is no misleading draft-conflict message and no model call. Other
+extensions' commands and genuinely old extensions keep the additive text
+fallback.
+
+| Concern                       | Behaviour                                                                                               |
+| ----------------------------- | ------------------------------------------------------------------------------------------------------- |
+| Terminal Pi                   | `/prompt <draft>` writes the editor; image paths are text only                                          |
+| Pi Desktop                    | Armed composer control; typed `/prompt` routes through the structured path                              |
+| Refinement model              | Extension-owned `/prompt-model` with Default-mode inheritance                                           |
+| Old / mismatched host         | Built-in `/prompt` is refused (`unsupported-host`); draft untouched, no conflict message, no model call |
+| Old extension / other command | Additive fallback: text/status only, `attachmentAware: false`                                           |
+| Apply                         | CAS on the exact draft revision + idempotent receipt                                                    |
 
 **Pinned:** `@dieulc/workflow` 0.17.5 with Pi SDK 1.7.0. **Not proven here:**
 semantic _quality_ is a human-reviewed property, not a guarantee; a live-model

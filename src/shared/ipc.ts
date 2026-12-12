@@ -25,10 +25,10 @@ import type {
   GitAction,
   GitActionResult,
   GitCommitContext,
-  GitCommitEntry,
   GitDiff,
   GitDiffRequest,
   GitLogRequest,
+  GitLogResult,
   GitSnapshot,
 } from "./git";
 import type { CheckpointAction, CheckpointActionResult, CheckpointState } from "./checkpoints";
@@ -697,7 +697,7 @@ export interface WebTabOpenInput {
 export interface WebBridge {
   /** Opens a page in a new web tab (or reuses an existing one for the same URL). */
   open(input: WebTabOpenInput): Promise<SessionTabsEnvelope>;
-  /** Tells main where the active view's rectangle is; fire-and-forget. */
+  /** Reports the host rectangle in renderer CSS pixels (main converts to DIP); fire-and-forget. */
   setBounds(tabId: string, bounds: WebTabBounds): Promise<boolean>;
   /** Runs a chrome command (back/forward/reload/stop/zoom/navigate). */
   command(tabId: string, command: WebCommand): Promise<boolean>;
@@ -811,7 +811,7 @@ export interface GitBridge {
   /** One diff side, for the viewer. */
   diff(projectPath: string, request: GitDiffRequest): Promise<GitDiff>;
   /** One page of the commit log. */
-  log(projectPath: string, request?: GitLogRequest): Promise<GitCommitEntry[]>;
+  log(projectPath: string, request?: GitLogRequest): Promise<GitLogResult>;
   /**
    * HEAD's complete commit message, or null when there is no commit yet. Used to
    * prefill the amend box: a subject-only prefill would drop the body.

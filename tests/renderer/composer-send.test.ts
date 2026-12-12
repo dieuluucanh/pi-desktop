@@ -86,7 +86,7 @@ function input(over: Partial<ComposerSendRouteInput> = {}): ComposerSendRouteInp
 const BINDING: ComposerTransformBinding = {
   sessionId: "session-1",
   epoch: 1,
-  bindingId: "tab:tab-1",
+  bindingId: "host-feedfacefeedfacefeedfacefeedface",
   hostGeneration: 1,
 };
 
@@ -202,8 +202,8 @@ describe("planComposerSend", () => {
     });
   });
 
-  it("refuses while an operation is already running, awaiting input or holding a candidate", () => {
-    for (const flag of ["isRunning", "isAwaitingInput", "hasCandidate"] as const) {
+  it("refuses while an operation is already running or awaiting input", () => {
+    for (const flag of ["isRunning", "isAwaitingInput"] as const) {
       expect(planComposerSend(input({ operation: derived({ [flag]: true }) }))).toMatchObject({
         kind: "refuse",
         reason: "active-operation",

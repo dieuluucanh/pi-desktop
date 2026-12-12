@@ -1,5 +1,6 @@
 import type { HostRole } from "./host-protocol";
 import type { HostOpenTimings, SessionCapacity, StartupReport } from "./performance";
+import type { WebTabBounds } from "./web-tabs";
 
 /**
  * Reliability, recovery and diagnostics — the pure wire model (plan step 22).
@@ -486,8 +487,17 @@ export interface DiagnosticsSnapshot {
     totalBytes: number | null;
     freeBytes: number | null;
   };
-  /** Live web renderers (the tab records stay unlimited). */
-  web: { tabs: number; liveViews: number; limit: number };
+  /**
+   * Live web renderers (the tab records stay unlimited). `views` holds the
+   * main-computed DIP rectangle of each live native view, before Electron's
+   * last-resort clip.
+   */
+  web: {
+    tabs: number;
+    liveViews: number;
+    limit: number;
+    views: Array<{ tabId: string } & WebTabBounds>;
+  };
   incidents: Incident[];
   extensionErrors: DiagnosticsExtensionError[];
   office: DiagnosticsOfficeInfo;

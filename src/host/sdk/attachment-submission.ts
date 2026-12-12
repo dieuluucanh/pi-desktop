@@ -98,22 +98,45 @@ export function findPersistedUserEntry(
   session: AttachmentSubmissionSession,
   baselineEntryCount: number,
   message: unknown,
+  submitted?: { readonly text: string; readonly images: readonly ImageContent[] },
 ): { readonly id: string; readonly message: unknown } | null {
   try {
     const entries = session.sessionManager.getEntries();
     const newEntries = entries.slice(baselineEntryCount);
     const matches = newEntries.filter((candidate) => {
       const entry = record(candidate);
+      if (
+        entry?.type !== "message" ||
+        typeof entry.id !== "string" ||
+        record(entry.message)?.role !== "user"
+      )
+        return false;
+      if (entry.message === message) return true;
+      // A trusted extension may rewrite the message object before persistence;
+      // the delivered content is then the only identity we can verify.
+      return submitted
+        ? messageMatchesSubmission(entry.message, submitted.text, submitted.images)
+        : false;
+    });
+    const resolved = (candidate: unknown) => {
+      const entry = record(candidate);
+      return entry && typeof entry.id === "string"
+        ? { id: entry.id, message: entry.message }
+        : null;
+    };
+    if (matches.length === 1) return resolved(matches[0]);
+    if (matches.length > 1 || !submitted) return null;
+    // A rewrite can change both the object and the text. The baseline makes
+    // every candidate new, so exactly one new user message is unambiguous.
+    const userEntries = newEntries.filter((candidate) => {
+      const entry = record(candidate);
       return (
         entry?.type === "message" &&
         typeof entry.id === "string" &&
-        entry.message === message &&
         record(entry.message)?.role === "user"
       );
     });
-    if (matches.length !== 1) return null;
-    const entry = record(matches[0]);
-    return entry && typeof entry.id === "string" ? { id: entry.id, message: entry.message } : null;
+    return userEntries.length === 1 ? resolved(userEntries[0]) : null;
   } catch {
     return null;
   }

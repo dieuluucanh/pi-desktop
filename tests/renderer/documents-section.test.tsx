@@ -187,6 +187,51 @@ describe("documents panel", () => {
 
     expect(useAppStore.getState().prefs.drafts["tab-1"]).toBe("#Book1.xlsx ");
   });
+
+  it("wraps the Insert button and the row for a long unbroken document name", async () => {
+    // The rail is narrow: a 70-character name with no spaces must wrap inside the
+    // card instead of pushing the Insert button past the column edge
+    // (2026-12-05 rail-overflow plan). The name is unique, so the mention is the
+    // name itself.
+    const longName = `${"LongDocumentNameWithoutAnySpaces".padEnd(65, "x")}.docx`;
+    expect(longName).toHaveLength(70);
+    const longPane = parseOfficeDocumentPane({
+      host: "excel",
+      paneId: "pane-long",
+      document: { id: "url_sha256:cccc3333", name: longName },
+      targetId: "url_sha256:cccc3333",
+      focused: false,
+      visible: true,
+      windows: 1,
+      ops: [],
+      lastSeen: Date.now(),
+    })!;
+    expect(longPane.mention).toBe(longName);
+    useAppStore.setState({
+      officeDocuments: documentsViewFixture({ available: true, status: "ok", panes: [longPane] }),
+    });
+    render(<DocumentsSection isHost />);
+
+    const insert = screen.getByRole("button", { name: /insert document mention/i });
+    // The full mention stays in the label and in the tooltip, even while the
+    // visible line wraps.
+    expect(insert).toHaveTextContent(`Insert #${longName}`);
+    expect(insert).toHaveAttribute("title", `Insert #${longName}`);
+    // `h-auto` + wrapping classes override the button's one-line base.
+    expect(insert).toHaveClass(
+      "h-auto",
+      "max-w-full",
+      "whitespace-normal",
+      "[overflow-wrap:anywhere]",
+      "min-w-0",
+    );
+
+    const card = screen.getByTestId("document-pane-pane-long");
+    expect(card).toHaveClass("min-w-0");
+    const actionRow = insert.parentElement;
+    expect(actionRow).not.toBeNull();
+    expect(actionRow).toHaveClass("min-w-0");
+  });
 });
 
 describe("the host gate", () => {

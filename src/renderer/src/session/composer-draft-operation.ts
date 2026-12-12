@@ -51,7 +51,9 @@ export type DraftApplyRefusalReason =
   /** A refined prompt may not replace the draft with nothing. */
   | "empty-candidate"
   /** Missing/malformed operation id or candidate revision. */
-  | "invalid-candidate";
+  | "invalid-candidate"
+  /** The operation is no longer authorized to replace the draft. */
+  | "not-authorized";
 
 /** The capture a candidate is computed from, or the revision a user confirmed. */
 export type DraftApplyBase = Pick<ComposerDraftSnapshot, "revision" | "attachmentRevision">;
@@ -84,6 +86,12 @@ export interface ComposerCaretRequest {
   token: number;
   text: string;
   caret: number;
+  /**
+   * The composer that owns this token already placed it. A remount must not
+   * replay the placement (and so must not steal focus again), while a newer
+   * request keeps a higher token and still applies.
+   */
+  applied?: boolean;
 }
 
 /**
@@ -238,6 +246,45 @@ export function applyDraftCandidate(input: DraftApplyInput): DraftApplyOutcome {
     },
     caret,
     replacedText: draft.text,
+  };
+}
+
+/** A cancellation restore that could not prove the captured base is current. */
+export interface DraftRestoreUntouched {
+  status: "untouched";
+  draft: ComposerDraftState;
+  reason: "stale-base" | "no-original";
+}
+
+/** The original prompt was written back over the exact captured base. */
+export interface DraftRestoreRestored {
+  status: "restored";
+  draft: ComposerDraftState;
+  restoredText: string;
+}
+
+export type DraftRestoreOutcome = DraftRestoreRestored | DraftRestoreUntouched;
+
+/**
+ * Restores the original prompt after a cancellation only when the live draft is
+ * still the exact capture the operation started from. Newer typing, attachment
+ * changes and ABA edits are never overwritten.
+ */
+export function restoreDraftAfterOperation(
+  draft: ComposerDraftState,
+  base: DraftApplyBase | undefined,
+  originalText: string | undefined,
+): DraftRestoreOutcome {
+  if (typeof originalText !== "string") {
+    return { status: "untouched", draft, reason: "no-original" };
+  }
+  if (!isBase(base) || !draftMatchesSnapshot(draft, base)) {
+    return { status: "untouched", draft, reason: "stale-base" };
+  }
+  return {
+    status: "restored",
+    draft: withDraftText(draft, originalText),
+    restoredText: originalText,
   };
 }
 

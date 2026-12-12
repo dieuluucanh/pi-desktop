@@ -47,7 +47,7 @@ test("@smoke shows a session and a file in two panes at once", async () => {
   const strip = window.getByTestId("session-tab-strip");
   await expect(strip).toBeVisible({ timeout: 30_000 });
   await strip.getByRole("button", { name: "New session" }).click();
-  await expect(window.getByLabel("Prompt")).toBeVisible({ timeout: 30_000 });
+  await expect(window.getByLabel("Prompt", { exact: true })).toBeVisible({ timeout: 30_000 });
 
   await expect(window.getByTestId("right-rail")).toBeVisible();
   await window.getByTestId("rail-menu-explorer").click();
@@ -69,7 +69,7 @@ test("@smoke shows a session and a file in two panes at once", async () => {
   // editor group, and the tab's title is the folder's basename (not the seeded
   // project label), so name matching would depend on the temp dir.
   await window.getByRole("menu").getByRole("menuitem").first().click();
-  await expect(window.getByTestId("pane-0").getByLabel("Prompt")).toBeVisible({
+  await expect(window.getByTestId("pane-0").getByLabel("Prompt", { exact: true })).toBeVisible({
     timeout: 30_000,
   });
 
@@ -78,7 +78,7 @@ test("@smoke shows a session and a file in two panes at once", async () => {
 
   // Both surfaces are live at the same time — the whole point of the grid.
   await expect(window.getByTestId("pane-1").locator(".cm-editor")).toBeVisible();
-  await expect(window.getByTestId("pane-0").getByLabel("Prompt")).toBeVisible();
+  await expect(window.getByTestId("pane-0").getByLabel("Prompt", { exact: true })).toBeVisible();
 
   // Geometry is explicit, not auto-placed: two panes are two full-height
   // columns, and the three-pane presets put the tall pane on the right side.
@@ -130,7 +130,7 @@ test("@smoke anchors the empty-pane picker to the header and clears without leav
   const strip = window.getByTestId("session-tab-strip");
   await expect(strip).toBeVisible({ timeout: 30_000 });
   await strip.getByRole("button", { name: "New session" }).click();
-  await expect(window.getByLabel("Prompt")).toBeVisible({ timeout: 30_000 });
+  await expect(window.getByLabel("Prompt", { exact: true })).toBeVisible({ timeout: 30_000 });
 
   await expect(window.getByTestId("right-rail")).toBeVisible();
   await window.getByTestId("rail-menu-explorer").click();
@@ -145,7 +145,7 @@ test("@smoke anchors the empty-pane picker to the header and clears without leav
   // Put the session in pane 0 and the editor in pane 1, leaving pane 2 empty.
   await window.getByTestId("pane-picker-0").click();
   await window.getByRole("menu").getByRole("menuitem").first().click();
-  await expect(window.getByTestId("pane-0").getByLabel("Prompt")).toBeVisible({
+  await expect(window.getByTestId("pane-0").getByLabel("Prompt", { exact: true })).toBeVisible({
     timeout: 30_000,
   });
   await window.getByTestId("pane-picker-1").click();
@@ -199,7 +199,7 @@ test("@smoke restores the layout and its panes after a relaunch", async () => {
   const strip = window.getByTestId("session-tab-strip");
   await expect(strip).toBeVisible({ timeout: 30_000 });
   await strip.getByRole("button", { name: "New session" }).click();
-  await expect(window.getByLabel("Prompt")).toBeVisible({ timeout: 30_000 });
+  await expect(window.getByLabel("Prompt", { exact: true })).toBeVisible({ timeout: 30_000 });
 
   await app.menuCommand("grid-four");
   await expect(window.getByTestId("pane-grid")).toHaveAttribute("data-layout", "four");

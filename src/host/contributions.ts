@@ -15,6 +15,7 @@
  *   - `reset()` clears every registration on teardown/rebind.
  */
 
+import { COMPOSER_CONTROL_KIND, COMPOSER_CONTROL_SLOT } from "../shared/composer-transform";
 import {
   HOST_CONTRIBUTION_LIMITS,
   HOST_CONTRIBUTION_VERSION,
@@ -74,7 +75,15 @@ export interface ContributionHostOptions {
   /** Runs one registered extension command; returns false when unknown. */
   runCommand(name: string, args: string): Promise<{ ran: boolean; error?: string }>;
   now?: () => number;
-  capabilities?: Partial<HostContributionCapabilities>;
+  /**
+   * Static overrides for simple hosts, or a getter evaluated on every
+   * `hello()`. The getter lets a host advertise a capability that exists only
+   * once its live services (for example the composer-transform host) have been
+   * built; it is not captured at registry construction time.
+   */
+  capabilities?:
+    | Partial<HostContributionCapabilities>
+    | (() => Partial<HostContributionCapabilities> | undefined);
 }
 
 export interface ContributionHost {
@@ -95,6 +104,8 @@ export interface ContributionHost {
   /** Runs an action after re-validating that the host still offers it. */
   runAction(ownerId: string, contributionId: string): Promise<{ ran: boolean; error?: string }>;
   reset(): void;
+  /** Re-emit the current snapshot without changing registry/revision. */
+  republish(): void;
   handlers(): Partial<Record<HostMethod, HostHandler>>;
 }
 
@@ -108,14 +119,6 @@ export function createContributionHost(options: ContributionHostOptions): Contri
   const registry = new Map<string, RegistryEntry>();
   const now = options.now ?? (() => Date.now());
   let updatedAt = 0;
-
-  const capabilities: HostContributionCapabilities = {
-    contractVersion: HOST_CONTRIBUTION_VERSION,
-    kinds: ["mode", "mode-choice", "progress", "status", "action", "input", "related-session"],
-    slots: ["mode", "mode-choice", "progress", "status", "action", "input", "sessions"],
-    maxContributions: HOST_CONTRIBUTION_LIMITS.maxContributions,
-    ...options.capabilities,
-  };
 
   const entries = (): Array<{
     ownerId: string;
@@ -152,7 +155,40 @@ export function createContributionHost(options: ContributionHostOptions): Contri
   };
 
   const host: ContributionHost = {
-    hello: () => ({ ...capabilities }),
+    hello() {
+      const overrides =
+        typeof options.capabilities === "function" ? options.capabilities() : options.capabilities;
+      const advertised: HostContributionCapabilities = {
+        contractVersion: HOST_CONTRIBUTION_VERSION,
+        kinds: [
+          "mode",
+          "mode-choice",
+          "progress",
+          "status",
+          "action",
+          "input",
+          "related-session",
+          COMPOSER_CONTROL_KIND,
+        ],
+        slots: [
+          "mode",
+          "mode-choice",
+          "progress",
+          "status",
+          "action",
+          "input",
+          "sessions",
+          COMPOSER_CONTROL_SLOT,
+        ],
+        maxContributions: HOST_CONTRIBUTION_LIMITS.maxContributions,
+        ...overrides,
+      };
+      return {
+        ...advertised,
+        kinds: [...advertised.kinds],
+        slots: [...advertised.slots],
+      };
+    },
 
     receive(payload) {
       const envelope: ContributionEnvelope | undefined = (() => {
@@ -231,6 +267,10 @@ export function createContributionHost(options: ContributionHostOptions): Contri
     reset() {
       registry.clear();
       updatedAt = now();
+      publish();
+    },
+
+    republish() {
       publish();
     },
 

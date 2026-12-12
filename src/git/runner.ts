@@ -36,6 +36,12 @@ export interface GitResult {
   missing: boolean;
   /** True when the timeout aborted the command. */
   timedOut: boolean;
+  /**
+   * True when stdout exceeded the runner's buffer and only its tail survived.
+   * A parser must treat truncated output as inconclusive, never as a complete
+   * negative read.
+   */
+  stdoutTruncated?: boolean;
   /** Wall-clock milliseconds. */
   durationMs: number;
 }
@@ -120,7 +126,13 @@ export const GIT_ENV: Readonly<Record<string, string>> = {
 /** Resolves the result exactly once; never rejects. */
 function finish(
   timer: ReturnType<typeof setTimeout> | null,
-  state: { stdout: string; stderr: string; timedOut: boolean; missing: boolean },
+  state: {
+    stdout: string;
+    stderr: string;
+    timedOut: boolean;
+    missing: boolean;
+    stdoutTruncated: boolean;
+  },
   root: string,
   args: readonly string[],
   startedAt: number,
@@ -136,6 +148,7 @@ function finish(
     stderr: state.stderr,
     missing: state.missing,
     timedOut: state.timedOut,
+    stdoutTruncated: state.stdoutTruncated,
     durationMs: Math.max(0, Date.now() - startedAt),
   });
 }
@@ -170,7 +183,13 @@ export function createNodeGitRunner(options: NodeGitRunnerOptions = {}): GitRunn
       return new Promise<GitResult>((resolve) => {
         const startedAt = now();
         const timeoutMs = runOptions.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS;
-        const state = { stdout: "", stderr: "", timedOut: false, missing: false };
+        const state = {
+          stdout: "",
+          stderr: "",
+          timedOut: false,
+          missing: false,
+          stdoutTruncated: false,
+        };
         let child: ReturnType<typeof spawn> | null = null;
         try {
           child = spawn(executable, [...baseArgs, ...args], {
@@ -201,7 +220,12 @@ export function createNodeGitRunner(options: NodeGitRunnerOptions = {}): GitRunn
           // a truncated stream less often than a log's, but dropping the head of
           // a stack trace is worse than dropping its middle. The cap is a
           // backstop; the engine also bounds what it asks for.
-          state[target] = next.length > maxBuffer ? next.slice(next.length - maxBuffer) : next;
+          if (next.length > maxBuffer) {
+            state[target] = next.slice(next.length - maxBuffer);
+            if (target === "stdout") state.stdoutTruncated = true;
+          } else {
+            state[target] = next;
+          }
         };
 
         child.stdout?.setEncoding("utf8");
@@ -252,6 +276,8 @@ export interface FakeGitSpec {
   code?: number;
   missing?: boolean;
   timedOut?: boolean;
+  /** Simulates the runner's stdout buffer overflow. */
+  stdoutTruncated?: boolean;
   /** How long the fake call "ran"; used to assert the timeout message. */
   durationMs?: number;
 }
@@ -299,6 +325,7 @@ export function createFakeGitRunner(specs: readonly FakeGitSpec[]): GitRunner & 
           stderr: `no fake git spec for: git ${args.join(" ")}`,
           missing: true,
           timedOut: false,
+          stdoutTruncated: false,
           durationMs: 0,
         });
       }
@@ -310,6 +337,7 @@ export function createFakeGitRunner(specs: readonly FakeGitSpec[]): GitRunner & 
         stderr: spec.stderr ?? "",
         missing: spec.missing ?? false,
         timedOut: spec.timedOut ?? false,
+        stdoutTruncated: spec.stdoutTruncated ?? false,
         durationMs: spec.durationMs ?? 0,
       });
     },

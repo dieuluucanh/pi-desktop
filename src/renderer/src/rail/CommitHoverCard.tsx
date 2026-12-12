@@ -1,19 +1,21 @@
 /**
- * The commit hover card (commit-history plan step 4).
+ * The commit hover card (commit-graph plan step 5).
  *
  * VS Code's commit hover, in the rail's vocabulary: the full message (subject
- * and body) as selectable text, every decoration git reported, the author, the
- * absolute and relative date, the full sha, and the two copy actions. The card
- * is rendered inside `ui/hover-card`, which portals it out of the History
- * block's scroller and keeps it open while the user drags a selection.
+ * and body) as selectable text, every namespace-typed decoration, the ordered
+ * parents, the author, the absolute and relative date, the full sha, and the two
+ * copy actions. The card is rendered inside `ui/hover-card`, which portals it
+ * out of the History block's scroller and keeps it open while the user drags a
+ * selection.
  */
 
 import { Check, Copy, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import type { GitCommitEntry } from "../../../shared/git";
+import type { GitCommitEntry, GitLogTracking } from "../../../shared/git";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { copyText } from "../ui/clipboard";
+import type { GraphRow } from "./history-graph";
 import {
   absoluteTime,
   commitChipTone,
@@ -24,13 +26,15 @@ import {
 
 export interface CommitHoverCardProps {
   entry: GitCommitEntry;
-  branch: string | null | undefined;
-  remotes: readonly string[];
+  tracking: GitLogTracking | null;
   /** The clock the section captured at mount, so the age matches the row. */
   now: number;
+  graph: GraphRow;
 }
 
 type CopyStatus = "idle" | "copied" | "failed";
+
+const KIND_LABEL = { local: "local branch", remote: "remote-tracking", tag: "tag" } as const;
 
 /** A copy button that reports its own outcome and resets after 1.5 s. */
 function CopyAction({ text, label, testId }: { text: string; label: string; testId: string }) {
@@ -71,7 +75,7 @@ function CopyAction({ text, label, testId }: { text: string; label: string; test
   );
 }
 
-export function CommitHoverCard({ entry, branch, remotes, now }: CommitHoverCardProps) {
+export function CommitHoverCard({ entry, tracking, now, graph }: CommitHoverCardProps) {
   const refs = commitRefs(entry);
   const message = fullCommitMessage(entry);
 
@@ -105,18 +109,59 @@ export function CommitHoverCard({ entry, branch, remotes, now }: CommitHoverCard
         ) : null}
       </div>
 
+      {entry.head ? (
+        <p
+          className="text-[10px] text-ink-muted"
+          data-testid={`commit-hover-head-${entry.shortSha}`}
+        >
+          HEAD tip
+          {tracking?.branchRef
+            ? ` · ${tracking.branchRef.replace(/^refs\/heads\//, "")}`
+            : " · detached"}
+        </p>
+      ) : null}
+
       {refs.length > 0 ? (
         <div className="flex flex-wrap gap-1">
           {refs.map((ref) => (
             <Badge
-              key={ref}
-              tone={commitChipTone(ref, branch, remotes)}
-              data-testid={`commit-hover-ref-${ref}`}
+              key={ref.refname}
+              tone={commitChipTone(ref, tracking ?? undefined)}
+              data-testid={`commit-hover-ref-${ref.label}`}
             >
-              {ref}
+              {ref.label}
+              <span className="sr-only">{` ${KIND_LABEL[ref.kind]}`}</span>
             </Badge>
           ))}
         </div>
+      ) : null}
+
+      {entry.parents.length > 0 ? (
+        <div
+          className="text-[10px] leading-4 text-ink-muted"
+          data-testid={`commit-parents-${entry.shortSha}`}
+        >
+          <span className="text-ink-faint">
+            {entry.parents.length > 1 ? "Parents" : "Parent"}:{" "}
+          </span>
+          <span className="select-all font-mono">
+            {entry.parents.map((sha) => sha.slice(0, 7)).join(", ")}
+          </span>
+          {graph.parentBelow ? (
+            <span className="text-warn"> · parent outside the loaded window</span>
+          ) : null}
+        </div>
+      ) : null}
+
+      {graph.hiddenTracks > 0 || graph.hidden ? (
+        <p
+          className="text-[10px] text-ink-muted"
+          data-testid={`commit-hidden-lanes-${entry.shortSha}`}
+        >
+          {graph.hiddenTracks > 0
+            ? `${graph.hiddenTracks} hidden branch lane${graph.hiddenTracks === 1 ? "" : "s"}`
+            : "commit on a hidden branch lane"}
+        </p>
       ) : null}
 
       <div className="flex flex-col gap-1 border-t border-line pt-1.5">

@@ -24,7 +24,7 @@ async function startSession(current: FakeApp) {
     .getByRole("button", { name: /new session/i })
     .first()
     .click();
-  const composer = current.window.getByLabel("Prompt");
+  const composer = current.window.getByLabel("Prompt", { exact: true });
   await expect(composer).toBeVisible({ timeout: 30_000 });
   return composer;
 }

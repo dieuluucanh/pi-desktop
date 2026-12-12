@@ -6,6 +6,7 @@ import { statusLineText } from "../../../shared/ansi";
 import type { ContributionView } from "../../../shared/extension-contributions-view";
 import { cn } from "../ui/cn";
 import { contributionTextClass } from "./contribution-tone";
+import { hasSessionFooterContent } from "./footer-layout";
 import {
   contextTone,
   contextUsageText,
@@ -31,10 +32,10 @@ import {
  *  - single-line extension widgets (composed by the view);
  *  - `claude-sonnet-4 • high` at the right edge.
  *
- * Long items wrap inside a bounded rail and keep their full value in `title`. A
- * status may grow the rail up to its cap instead of pushing the model off the
- * row; anything past the cap scrolls. The footer renders as a **sibling of the
- * composer**, so it survives an extension `ctx.ui.custom()` editor.
+ * Long items wrap inside the rail and keep their full value in `title`; the
+ * bounding viewport and its scrolling belong to the enclosing footer region.
+ * The footer renders as a **sibling of the composer**, so it survives an
+ * extension `ctx.ui.custom()` editor.
  *
  * Custom-footer fallback: an extension `ctx.ui.setFooter()` replaces the whole
  * built-in footer, so `contributionRows` are deliberately NOT injected into a
@@ -59,7 +60,6 @@ export interface SessionFooterProps {
   homeDir?: string | null;
   /** Single-line below-editor widgets; multi-line widgets stay in their strip. */
   widgets?: ReactNode;
-  className?: string;
 }
 
 export function SessionFooter({
@@ -68,7 +68,6 @@ export function SessionFooter({
   contributionRows,
   homeDir,
   widgets,
-  className,
 }: SessionFooterProps) {
   const pwd = pwdLineText(facts, homeDir);
   const stats = usageStatsText(facts);
@@ -78,25 +77,14 @@ export function SessionFooter({
   const detail = footerDetailText(facts);
   const entries = Object.entries(statuses ?? {}).sort(([a], [b]) => a.localeCompare(b));
   const rows = contributionRows ?? [];
-  if (
-    !pwd &&
-    !stats &&
-    !context &&
-    !model &&
-    entries.length === 0 &&
-    rows.length === 0 &&
-    !widgets
-  ) {
+  if (!hasSessionFooterContent(facts, statuses, rows, widgets)) {
     return null;
   }
 
   return (
     <div
       data-testid="session-footer"
-      className={cn(
-        "mt-1 flex min-h-10 max-h-24 min-w-0 flex-wrap items-start gap-x-3 gap-y-0.5 overflow-y-auto overflow-x-hidden pr-1 text-[11px] text-ink-faint",
-        className,
-      )}
+      className="flex min-w-0 flex-wrap items-start gap-x-3 gap-y-0.5 text-[11px] text-ink-faint"
     >
       {pwd ? (
         <div

@@ -83,6 +83,16 @@ import {
 } from "./composer-transform";
 import { COMPOSER_CONTROL_KIND as COMPOSER_CONTROL_CONTRIBUTION_KIND } from "../shared/composer-transform";
 import {
+  resolveComposerControlTargets,
+  resolveComposerOperationCommands,
+} from "../shared/composer-transform";
+import {
+  WORKFLOW_OWNER_ID,
+  WORKFLOW_PUBLIC_COMMAND,
+  resolveWorkflowRefinementSource,
+  type WorkflowRefinementProvenance,
+} from "../shared/workflow-bundle";
+import {
   createSessionHostBridge,
   type RelatedSessionOwner,
   type SessionHostBridge,
@@ -718,6 +728,23 @@ export function createSessionCore(deps: SessionCoreDeps): SessionCore {
         ...(result.error === undefined ? {} : { error: result.error }),
       };
     },
+    // Read the live transform host on every announce/probe. A host without the
+    // injected SDK factory advertises nothing, so old publishers keep the
+    // contribution/text-command fallback.
+    capabilities: () => {
+      if (!deps.createComposerTransformHost) return undefined;
+      // A hello is a liveness announcement: a capability computation must never
+      // throw out of it, or a publisher that only needs generic support stops
+      // negotiating entirely. A failure here degrades to "no composer
+      // capability" and is reported, never propagated.
+      try {
+        const transform = ensureComposerTransform();
+        return transform ? { composerTransform: transform.capabilities() } : undefined;
+      } catch (error) {
+        recordRuntimeError(error);
+        return undefined;
+      }
+    },
   });
   let contributionBridge: ContributionBridge | null = null;
   /**
@@ -1116,6 +1143,28 @@ export function createSessionCore(deps: SessionCoreDeps): SessionCore {
       return undefined;
     }
   };
+  /**
+   * A delivery scope captures the leaf at lease time as a branch *witness*, not
+   * a fixed tip: preparing the prompt may append entries to that same branch
+   * before the SDK reports preflight. The witness stays valid while it is an
+   * ancestor of the current leaf; switching to a sibling branch still fails.
+   *
+   * A null witness keeps the historical permissive behaviour for an empty
+   * session or an unavailable leaf reader; the session epoch and revision
+   * checks still fence that case.
+   */
+  const attachmentBranchWitnessIsCurrent = (witness: string | null): boolean => {
+    if (witness === null) return true;
+    try {
+      const leaf = manager?.getLeafId?.();
+      if (typeof leaf !== "string" || leaf.length === 0) return false;
+      const branch = manager?.getBranch?.();
+      if (!Array.isArray(branch)) return false;
+      return branch.some((entry) => asRecord(entry)?.id === witness);
+    } catch {
+      return false;
+    }
+  };
   const currentAttachmentRevision = (): string => `${sessionEpoch}:${attachmentContextRevision}`;
   const transferReaders = new Map<string, AttachmentTransferReader>();
   const plansByTransfer = new Map<string, AttachmentDeliveryPlan>();
@@ -1130,7 +1179,7 @@ export function createSessionCore(deps: SessionCoreDeps): SessionCore {
         session !== null &&
         session.sessionId === scope.sessionId &&
         sessionEpoch === scope.sessionEpoch &&
-        currentAttachmentBranch() === scope.branchId &&
+        attachmentBranchWitnessIsCurrent(scope.branchId) &&
         currentAttachmentRevision() === scope.revision &&
         transferContextRevisions.get(scope.leaseId) === attachmentContextRevision,
     ) ?? null;
@@ -1553,10 +1602,10 @@ export function createSessionCore(deps: SessionCoreDeps): SessionCore {
     rebindCount += 1;
     attach(runtime.session);
     settingsManager = runtime.services?.settingsManager ?? settingsManager;
+    bindContributions();
     const bindStartedAt = clock();
     await deps.bindSession?.(runtime.session, runtime);
     if (activeOpen) activeOpen.bindMs = clock() - bindStartedAt;
-    bindContributions();
     bindRelatedSessions();
     scopeFingerprint = null;
     const reconcileStartedAt = clock();
@@ -1564,6 +1613,7 @@ export function createSessionCore(deps: SessionCoreDeps): SessionCore {
     if (activeOpen) activeOpen.reconcileMs = clock() - reconcileStartedAt;
     deps.emit("session_replaced", snapshot(), runtime.session.sessionId ?? undefined);
     emitState();
+    contributionHost.republish();
   };
 
   /**
@@ -1627,7 +1677,123 @@ export function createSessionCore(deps: SessionCoreDeps): SessionCore {
         autoRetry: false,
       };
     }
-    return sessionSnapshot(session, cwd);
+    return {
+      ...sessionSnapshot(session, cwd),
+      ...(composerTransform?.sessionBlock()
+        ? { composerTransform: composerTransform.sessionBlock()! }
+        : {}),
+    };
+  };
+
+  /**
+   * The winning Workflow registration and whether this host can run a typed
+   * refinement. `builtin` is exact identity (the SDK's `builtin:workflow` path
+   * or this host's staged entry path), never a basename match, so a fixed
+   * installed override is reported as `installed` and may work normally.
+   */
+  const workflowRefinementProvenance = (): WorkflowRefinementProvenance => {
+    const registrations = session?.extensionRunner?.getRegisteredCommands?.() ?? [];
+    /** One live registration, normalized without ever inventing a source. */
+    const known = registrations.map((entry) => {
+      const record = asRecord(entry);
+      const name = typeof record.name === "string" ? record.name : "";
+      const raw = asRecord(record.sourceInfo);
+      return {
+        name,
+        invocation:
+          typeof record.invocationName === "string" && record.invocationName.length > 0
+            ? record.invocationName
+            : name,
+        rawSourceInfo: typeof record.sourceInfo === "object" ? record.sourceInfo : undefined,
+        path: typeof raw.path === "string" ? raw.path : null,
+        source: typeof raw.source === "string" ? raw.source : null,
+        scope: typeof raw.scope === "string" ? raw.scope : null,
+      };
+    });
+    // The typed entrance is the INVOCATION the renderer resolves. Two
+    // registrations claiming the same invocation is ambiguous, never guessed.
+    const typed = known.filter((entry) => entry.invocation === WORKFLOW_PUBLIC_COMMAND);
+    const publicEntry = typed.length === 1 ? typed[0] : undefined;
+    const bound = resolveWorkflowRefinementSource({
+      sourceInfo: publicEntry?.rawSourceInfo,
+      stagedEntryPath: deps.workflowBuiltin?.entryPath ?? null,
+    });
+    const block = composerTransform?.sessionBlock();
+    const ownerEntry = contributionHost.entry(WORKFLOW_OWNER_ID);
+    const control = ownerEntry?.contributions.find(
+      (contribution) => contribution.kind === COMPOSER_CONTROL_CONTRIBUTION_KIND,
+    );
+
+    // A routing verdict only: `composer.transform` re-resolves every fact.
+    let compatible = false;
+    let incompatibleReason: string | null = null;
+    if (!publicEntry) {
+      incompatibleReason = "the Workflow /prompt command is not registered";
+    } else if (!ownerEntry) {
+      incompatibleReason = "the Workflow publisher has not published any contributions yet";
+    } else if (!control || control.kind !== COMPOSER_CONTROL_CONTRIBUTION_KIND) {
+      incompatibleReason = "the Workflow publisher has no composer control";
+    } else if (!block) {
+      incompatibleReason = "this host did not negotiate a composer binding";
+    } else {
+      const actions = ownerEntry.contributions.flatMap((contribution) =>
+        contribution.kind === "action"
+          ? [
+              {
+                ownerId: WORKFLOW_OWNER_ID,
+                id: contribution.id,
+                kind: contribution.kind,
+                label: contribution.label,
+                command: contribution.command,
+              },
+            ]
+          : [],
+      );
+      const targets = resolveComposerControlTargets(WORKFLOW_OWNER_ID, control, actions);
+      if (!targets.ok) {
+        incompatibleReason = targets.error.message;
+      } else {
+        const commands = resolveComposerOperationCommands(
+          targets.value.operation,
+          known.map((entry) => ({
+            name: entry.name,
+            sourceInfo: {
+              ...(entry.path === null ? {} : { path: entry.path }),
+              ...(entry.source === null ? {} : { source: entry.source }),
+              ...(entry.scope === null ? {} : { scope: entry.scope }),
+            },
+          })),
+        );
+        if (!commands.ok) {
+          incompatibleReason = commands.error.message;
+        } else if (commands.value.publicCommand.name !== publicEntry.name) {
+          incompatibleReason = "the typed /prompt command is not the advertised transform";
+        } else if (
+          commands.value.publicCommand.sourceInfo?.path !== publicEntry.path ||
+          commands.value.publicCommand.sourceInfo?.source !== publicEntry.source
+        ) {
+          incompatibleReason = "the typed /prompt command comes from another extension";
+        } else {
+          compatible = true;
+        }
+      }
+    }
+
+    return {
+      ownerId: WORKFLOW_OWNER_ID,
+      command: publicEntry ? WORKFLOW_PUBLIC_COMMAND : null,
+      builtin: bound.builtin,
+      source: publicEntry ? (bound.builtin ? "builtin" : "installed") : "absent",
+      version: bound.builtin ? (deps.workflowBuiltin?.version ?? null) : null,
+      identity: bound.identity,
+      ready: block !== undefined,
+      publicInvocation: publicEntry?.invocation ?? null,
+      publicSource: publicEntry
+        ? { path: publicEntry.path, source: publicEntry.source, scope: publicEntry.scope }
+        : null,
+      compatible,
+      incompatibleReason,
+    };
   };
 
   const ensure = (): HostSession => {
@@ -1732,9 +1898,9 @@ export function createSessionCore(deps: SessionCoreDeps): SessionCore {
       created.session.setThinkingLevel?.(options.thinking, { persist: false });
     }
     const bindStartedAt = clock();
+    bindContributions();
     await deps.bindSession?.(created.session, created.runtime);
     if (activeOpen) activeOpen.bindMs = clock() - bindStartedAt;
-    bindContributions();
     bindRelatedSessions();
     scopeFingerprint = null;
     const reconcileStartedAt = clock();
@@ -1758,6 +1924,7 @@ export function createSessionCore(deps: SessionCoreDeps): SessionCore {
       created.session.sessionId ?? undefined,
     );
     emitState();
+    contributionHost.republish();
     return snapshot();
   };
 
@@ -2730,7 +2897,13 @@ export function createSessionCore(deps: SessionCoreDeps): SessionCore {
       leafId: manager?.getLeafId?.() ?? null,
     }),
 
-    "commands.list": () => ({ commands: collectCommands(ensure()) }),
+    "commands.list": () => ({
+      commands: collectCommands(ensure()),
+      // Renderer-safe refinement provenance: the host resolves the WINNING
+      // registration from live SDK source info and the artifact it actually
+      // registered, so the renderer never classifies a path suffix itself.
+      refinement: workflowRefinementProvenance(),
+    }),
 
     // Generic extension contributions (orchestrator plan step 8): a renderer
     // reads one snapshot and runs an action by (owner, contribution id).

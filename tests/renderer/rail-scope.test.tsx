@@ -386,6 +386,26 @@ describe("DocumentsScope", () => {
     expect(connectOfficeBridge).toHaveBeenCalledWith("session-1", { takeover: true });
   });
 
+  it("wraps a long foreign owner path instead of painting over the strip", () => {
+    const longCwd =
+      "C:\\Users\\Lenovo\\OneDrive\\Documents\\Pi-Desktop\\2026-12-02T08-49-34-with-a-very-long-tail";
+    seedScope(
+      [tab({ id: "session-1" })],
+      "session-1",
+      ownerView(null, { owner: { pid: 99, sessionId: null, client: "cli", cwd: longCwd } }),
+    );
+
+    render(<DocumentsScope railFolder={PROJECT} />);
+    // The scope column itself must be allowed to shrink inside the rail.
+    expect(screen.getByTestId("documents-scope")).toHaveClass("min-w-0");
+
+    const sentence = screen.getByTestId("documents-scope-external");
+    const span = sentence.querySelector("span");
+    expect(span).toHaveClass("min-w-0", "flex-1", "break-words");
+    // The path still renders in full: it wraps, it is not clipped or shortened.
+    expect(sentence).toHaveTextContent(longCwd);
+  });
+
   it("offers a takeover for a foreign program on the port", async () => {
     const connectOfficeBridge = vi.fn(async () => true);
     seedScope(

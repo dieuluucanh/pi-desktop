@@ -20,7 +20,16 @@
  */
 
 import { useState } from "react";
-import { ChevronDown, ChevronRight, ExternalLink, Plus, RotateCcw, Trash2, X } from "lucide-react";
+import {
+  Check,
+  ChevronDown,
+  ChevronRight,
+  ExternalLink,
+  Plus,
+  RotateCcw,
+  Trash2,
+  X,
+} from "lucide-react";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { ConfirmDialog } from "../ui/confirm-dialog";
@@ -28,12 +37,19 @@ import { useAppStore } from "../state/app-store";
 import { gitStatusLetter, gitStatusTone, type GitFileEntry } from "../../../shared/git";
 import {
   canOpenFile,
+  confirmationStamp,
+  confirmationStillValid,
+  conflictPrompt,
   diffRequestFor,
   discardPrompt,
   emptyStateFor,
+  gitWriteBlockReason,
+  gitWritesBlocked,
   groupsOf,
   isUntracked,
+  readFailureCopy,
   renameLabel,
+  type ConfirmationStamp,
 } from "./changes-view";
 import { useEditorStore } from "../editor/editor-store";
 import { RailBlockHeader } from "./RailBlockHeader";
@@ -60,14 +76,26 @@ function StatusBadge({ file }: { file: GitFileEntry }) {
 function FileRow({
   file,
   staged,
+  conflict,
   projectPath,
+  blocked,
+  blockReason,
   onDiscard,
+  onConflict,
 }: {
   file: GitFileEntry;
   /** Which list this row is in, so the diff and the actions mean the right side. */
   staged: boolean;
+  /** An unmerged row: no ordinary stage/unstage/discard or diff target. */
+  conflict?: boolean;
   projectPath: string;
+  /** An active (or unverifiable) Git operation: reads stay, writes do not. */
+  blocked: boolean;
+  /** Why writes are blocked, from the same mapping the banner uses. */
+  blockReason: string;
   onDiscard: (file: GitFileEntry) => void;
+  /** Opens the deliberate stage-conflict confirmation. */
+  onConflict?: (file: GitFileEntry) => void;
 }) {
   const runGitAction = useAppStore((state) => state.runGitAction);
   const openGitDiff = useAppStore((state) => state.openGitDiff);
@@ -82,22 +110,36 @@ function FileRow({
       data-testid={`change-row-${file.path}`}
     >
       <StatusBadge file={file} />
-      <button
-        type="button"
-        className="min-w-0 flex-1 truncate text-left"
-        title={file.path}
-        data-testid={`change-path-${file.path}`}
-        onClick={() => void openGitDiff(projectPath, request)}
-      >
-        {renamed ? (
-          <>
-            <span className="text-ink-faint">{file.origPath} → </span>
-            {file.path}
-          </>
-        ) : (
-          file.path
-        )}
-      </button>
+      {conflict ? (
+        // A conflict opens the read-only conflict notice, never a hunk editor:
+        // the engine answers with notice-only metadata and no ordinary hunks.
+        <button
+          type="button"
+          className="min-w-0 flex-1 truncate text-left"
+          title={`${file.path} — unresolved conflict`}
+          data-testid={`change-path-${file.path}`}
+          onClick={() => void openGitDiff(projectPath, diffRequestFor(file, false))}
+        >
+          {file.path}
+        </button>
+      ) : (
+        <button
+          type="button"
+          className="min-w-0 flex-1 truncate text-left"
+          title={file.path}
+          data-testid={`change-path-${file.path}`}
+          onClick={() => void openGitDiff(projectPath, request)}
+        >
+          {renamed ? (
+            <>
+              <span className="text-ink-faint">{file.origPath} → </span>
+              {file.path}
+            </>
+          ) : (
+            file.path
+          )}
+        </button>
+      )}
 
       {/*
        * Hover-revealed, but always in the DOM so keyboard and tests reach them.
@@ -116,34 +158,51 @@ function FileRow({
             <ExternalLink className="size-3" aria-hidden />
           </button>
         ) : null}
-        <button
-          type="button"
-          className="text-ink-faint hover:text-ink"
-          aria-label={staged ? `Unstage ${file.path}` : `Stage ${file.path}`}
-          title={staged ? "Unstage" : "Stage"}
-          onClick={() =>
-            void runGitAction(projectPath, {
-              kind: staged ? "unstage" : "stage",
-              paths: [file.path],
-            })
-          }
-        >
-          {staged ? (
-            <RotateCcw className="size-3" aria-hidden />
-          ) : (
-            <Plus className="size-3" aria-hidden />
-          )}
-        </button>
-        {staged ? null : (
+        {conflict ? (
           <button
             type="button"
-            className="text-ink-faint hover:text-danger"
-            aria-label={`Discard changes in ${file.path}`}
-            title={untracked ? "Move to trash" : "Discard changes"}
-            onClick={() => onDiscard(file)}
+            className="text-ink-faint hover:text-ok disabled:opacity-40 disabled:hover:text-ink-faint"
+            aria-label={`Stage conflict in ${file.path}`}
+            title={blocked ? blockReason : conflictPrompt(file).title}
+            disabled={blocked}
+            onClick={() => onConflict?.(file)}
           >
-            <Trash2 className="size-3" aria-hidden />
+            <Check className="size-3" aria-hidden />
           </button>
+        ) : (
+          <>
+            <button
+              type="button"
+              className="text-ink-faint hover:text-ink disabled:opacity-40 disabled:hover:text-ink-faint"
+              aria-label={staged ? `Unstage ${file.path}` : `Stage ${file.path}`}
+              title={blocked ? blockReason : staged ? "Unstage" : "Stage"}
+              disabled={blocked}
+              onClick={() =>
+                void runGitAction(projectPath, {
+                  kind: staged ? "unstage" : "stage",
+                  paths: [file.path],
+                })
+              }
+            >
+              {staged ? (
+                <RotateCcw className="size-3" aria-hidden />
+              ) : (
+                <Plus className="size-3" aria-hidden />
+              )}
+            </button>
+            {staged ? null : (
+              <button
+                type="button"
+                className="text-ink-faint hover:text-danger disabled:opacity-40 disabled:hover:text-ink-faint"
+                aria-label={`Discard changes in ${file.path}`}
+                title={blocked ? blockReason : untracked ? "Move to trash" : "Discard changes"}
+                disabled={blocked}
+                onClick={() => onDiscard(file)}
+              >
+                <Trash2 className="size-3" aria-hidden />
+              </button>
+            )}
+          </>
         )}
       </span>
     </li>
@@ -156,21 +215,31 @@ function Group({
   files,
   staged,
   projectPath,
+  blocked,
+  blockReason,
   actionLabel,
   onAction,
   onDiscard,
+  onConflict,
+  conflict,
   collapsed,
   onToggle,
 }: {
-  /** `staged` / `changed` — the persisted collapse key and the test-id suffix. */
-  id: "staged" | "changed";
+  /** `staged` / `changed` / `conflicts` — the persisted/test-id suffix. */
+  id: "staged" | "changed" | "conflicts";
   title: string;
   files: GitFileEntry[];
   staged: boolean;
+  /** The Conflicts group: no bulk action and no ordinary row actions. */
+  conflict?: boolean;
   projectPath: string;
-  actionLabel: string;
-  onAction: () => void;
+  blocked: boolean;
+  blockReason: string;
+  /** Omitted for a group with no group-wide action (Conflicts). */
+  actionLabel?: string;
+  onAction?: () => void;
   onDiscard: (file: GitFileEntry) => void;
+  onConflict?: (file: GitFileEntry) => void;
   collapsed: boolean;
   onToggle: () => void;
 }) {
@@ -209,23 +278,31 @@ function Group({
           </h4>
           <Badge tone="neutral">{files.length}</Badge>
         </button>
-        <button
-          type="button"
-          className="ml-auto shrink-0 text-[11px] text-ink-faint hover:text-ink"
-          onClick={onAction}
-        >
-          {actionLabel}
-        </button>
+        {actionLabel && onAction ? (
+          <button
+            type="button"
+            className="ml-auto shrink-0 text-[11px] text-ink-faint hover:text-ink disabled:opacity-40 disabled:hover:text-ink-faint"
+            title={blocked ? blockReason : actionLabel}
+            disabled={blocked}
+            onClick={onAction}
+          >
+            {actionLabel}
+          </button>
+        ) : null}
       </div>
       {collapsed ? null : (
         <ul className="flex flex-col" id={listId}>
           {files.map((file) => (
             <FileRow
-              key={`${staged ? "s" : "c"}:${file.path}`}
+              key={`${conflict ? "x" : staged ? "s" : "c"}:${file.path}`}
               file={file}
               staged={staged}
+              conflict={conflict}
               projectPath={projectPath}
+              blocked={blocked}
+              blockReason={blockReason}
               onDiscard={onDiscard}
+              onConflict={onConflict}
             />
           ))}
         </ul>
@@ -244,12 +321,31 @@ export function ChangesSection({ projectPath }: ChangesSectionProps) {
   // folded across a relaunch — and Staged/Changes fold independently.
   const collapsed = useAppStore((state) => state.prefs.rail.collapsed);
   const setSourceControlCollapsed = useAppStore((state) => state.setSourceControlCollapsed);
-  const [discardTarget, setDiscardTarget] = useState<GitFileEntry | null>(null);
+  const [discardTarget, setDiscardTarget] = useState<{
+    file: GitFileEntry;
+    stamp: ConfirmationStamp;
+  } | null>(null);
+  // Conflicts are not a persisted collapse preference: the group exists exactly
+  // while the index is unmerged, so local state is enough (no new preference).
+  const [conflictsCollapsed, setConflictsCollapsed] = useState(false);
+  const [conflictTarget, setConflictTarget] = useState<{
+    file: GitFileEntry;
+    stamp: ConfirmationStamp;
+  } | null>(null);
 
   const groups = groupsOf(snapshot);
   const empty = emptyStateFor(snapshot, snapshot?.reason);
+  const failureCopy = readFailureCopy(snapshot, snapshot?.available ? undefined : snapshot?.reason);
+  // Reads, opening a file and normal diffs stay available; every Git write is
+  // refused here and again by the engine, which is authoritative.
+  const blocked = gitWritesBlocked(snapshot);
+  const blockReason = gitWriteBlockReason(snapshot);
+
+  /** Re-reads the live snapshot so a stale confirmation cannot slip through. */
+  const writesBlockedNow = (): boolean => gitWritesBlocked(useAppStore.getState().git[projectPath]);
 
   const stageAll = (): void => {
+    if (writesBlockedNow()) return;
     void runGitAction(projectPath, {
       kind: "stage",
       paths: groups.changed.map((file) => file.path),
@@ -257,21 +353,56 @@ export function ChangesSection({ projectPath }: ChangesSectionProps) {
   };
 
   const unstageAll = (): void => {
+    if (writesBlockedNow()) return;
     void runGitAction(projectPath, {
       kind: "unstage",
       paths: groups.staged.map((file) => file.path),
     });
   };
 
+  /** Opens the confirmation, binding it to this project and snapshot. */
+  const requestDiscard = (file: GitFileEntry): void => {
+    const stamp = confirmationStamp(projectPath, snapshot);
+    if (!stamp) return;
+    setDiscardTarget({ file, stamp });
+  };
+
   const confirmDiscard = (): void => {
-    const file = discardTarget;
+    const target = discardTarget;
     setDiscardTarget(null);
-    if (!file) return;
+    if (!target) return;
+    // Revalidate against the live store: render-time state may be stale.
+    if (
+      !confirmationStillValid(target.stamp, projectPath, useAppStore.getState().git[projectPath])
+    ) {
+      return;
+    }
     void runGitAction(projectPath, {
       kind: "discard",
-      paths: [file.path],
-      untracked: isUntracked(file),
+      paths: [target.file.path],
+      untracked: isUntracked(target.file),
     });
+  };
+
+  /** The deliberate conflict stage: it must be confirmed, never inferred. */
+  const requestConflictStage = (file: GitFileEntry): void => {
+    const stamp = confirmationStamp(projectPath, snapshot);
+    if (!stamp) return;
+    setConflictTarget({ file, stamp });
+  };
+
+  const confirmConflictStage = (): void => {
+    const target = conflictTarget;
+    setConflictTarget(null);
+    if (!target) return;
+    // Same live revalidation as every destructive confirmation. The engine
+    // checks the exact path is still unmerged and refuses a stale target.
+    if (
+      !confirmationStillValid(target.stamp, projectPath, useAppStore.getState().git[projectPath])
+    ) {
+      return;
+    }
+    void runGitAction(projectPath, { kind: "stage-conflict", path: target.file.path });
   };
 
   return (
@@ -286,7 +417,7 @@ export function ChangesSection({ projectPath }: ChangesSectionProps) {
       <RailBlockHeader
         title="Changes"
         testId="changes-header"
-        count={groups.stagedCount + groups.changedCount}
+        count={groups.stagedCount + groups.changedCount + groups.conflictCount}
         countTestId="changes-count"
         onRefresh={() => void refreshGit(projectPath)}
         refreshLabel="Refresh changes"
@@ -318,8 +449,9 @@ export function ChangesSection({ projectPath }: ChangesSectionProps) {
 
         {empty ? (
           <div className="px-3 py-3 text-xs text-ink-muted" data-testid="changes-empty">
-            <p className="font-medium text-ink">{empty.title}</p>
-            <p className="mt-1">{empty.body}</p>
+            <p className="font-medium text-ink">{failureCopy?.title ?? empty.title}</p>
+            <p className="mt-1">{failureCopy?.body ?? empty.body}</p>
+            {failureCopy?.fix ? <p className="mt-1">{failureCopy.fix}</p> : null}
             {empty.action === "init" ? (
               <Button
                 size="sm"
@@ -328,6 +460,16 @@ export function ChangesSection({ projectPath }: ChangesSectionProps) {
                 onClick={() => void runGitAction(projectPath, { kind: "init" })}
               >
                 Initialize repository
+              </Button>
+            ) : empty.action === "refresh" ? (
+              <Button
+                size="sm"
+                variant="secondary"
+                className="mt-2"
+                data-testid="changes-retry"
+                onClick={() => void refreshGit(projectPath)}
+              >
+                Try again
               </Button>
             ) : null}
           </div>
@@ -346,9 +488,11 @@ export function ChangesSection({ projectPath }: ChangesSectionProps) {
           files={groups.staged}
           staged
           projectPath={projectPath}
+          blocked={blocked}
+          blockReason={blockReason}
           actionLabel="Unstage all"
           onAction={unstageAll}
-          onDiscard={setDiscardTarget}
+          onDiscard={requestDiscard}
           collapsed={collapsed.staged}
           onToggle={() => setSourceControlCollapsed("staged", !collapsed.staged)}
         />
@@ -358,22 +502,49 @@ export function ChangesSection({ projectPath }: ChangesSectionProps) {
           files={groups.changed}
           staged={false}
           projectPath={projectPath}
+          blocked={blocked}
+          blockReason={blockReason}
           actionLabel="Stage all"
           onAction={stageAll}
-          onDiscard={setDiscardTarget}
+          onDiscard={requestDiscard}
           collapsed={collapsed.changed}
           onToggle={() => setSourceControlCollapsed("changed", !collapsed.changed)}
         />
+        <Group
+          id="conflicts"
+          title="Conflicts"
+          files={groups.conflicts}
+          staged={false}
+          conflict
+          projectPath={projectPath}
+          blocked={blocked}
+          blockReason={blockReason}
+          onDiscard={requestDiscard}
+          onConflict={requestConflictStage}
+          collapsed={conflictsCollapsed}
+          onToggle={() => setConflictsCollapsed((value) => !value)}
+        />
       </div>
 
-      {discardTarget ? (
+      {discardTarget && confirmationStillValid(discardTarget.stamp, projectPath, snapshot) ? (
         <ConfirmDialog
           open
-          title={discardPrompt(discardTarget).title}
-          description={discardPrompt(discardTarget).description}
-          confirmLabel={discardPrompt(discardTarget).confirmLabel}
+          title={discardPrompt(discardTarget.file).title}
+          description={discardPrompt(discardTarget.file).description}
+          confirmLabel={discardPrompt(discardTarget.file).confirmLabel}
           onConfirm={confirmDiscard}
           onCancel={() => setDiscardTarget(null)}
+        />
+      ) : null}
+
+      {conflictTarget && confirmationStillValid(conflictTarget.stamp, projectPath, snapshot) ? (
+        <ConfirmDialog
+          open
+          title={conflictPrompt(conflictTarget.file).title}
+          description={conflictPrompt(conflictTarget.file).description}
+          confirmLabel={conflictPrompt(conflictTarget.file).confirmLabel}
+          onConfirm={confirmConflictStage}
+          onCancel={() => setConflictTarget(null)}
         />
       ) : null}
     </div>

@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { CommitBox } from "../../src/renderer/src/rail/CommitBox";
@@ -10,7 +10,13 @@ import {
   primaryActionLabel,
 } from "../../src/renderer/src/rail/commit-view";
 import { useAppStore } from "../../src/renderer/src/state/app-store";
-import { emptyGitSnapshot, type GitFileEntry, type GitSnapshot } from "../../src/shared/git";
+import { resolveCommitDraftOwner } from "../../src/renderer/src/state/commit-draft";
+import {
+  emptyGitSnapshot,
+  MAX_COMMIT_MESSAGE,
+  type GitFileEntry,
+  type GitSnapshot,
+} from "../../src/shared/git";
 import { DEFAULT_PREFS } from "../../src/shared/prefs";
 import { installBridge } from "./fixtures";
 
@@ -53,6 +59,7 @@ function snapshot(overrides: Partial<GitSnapshot> = {}): GitSnapshot {
       behind: 0,
       remotes: [],
       identity: { name: "Ada", email: "ada@example.com", source: "global" },
+      operation: null,
     },
     ...overrides,
   };
@@ -94,6 +101,10 @@ function seed(value: GitSnapshot, headMessage: string | null = null): void {
   });
   useAppStore.setState({
     prefs: { ...DEFAULT_PREFS, drafts: {} },
+    tabs: [],
+    activeTabId: null,
+    commitDrafts: {},
+    commitDraftFallback: {},
     git: { [PROJECT]: value },
     gitErrors: {},
     // Consent is granted so these cases test the box, not the gate.
@@ -149,11 +160,41 @@ describe("readiness", () => {
     ).toEqual({ canCommit: true, reason: null });
   });
 
+  it("refuses while the index has unmerged entries", () => {
+    const conflicted = snapshot({
+      conflicts: [file("c.ts", { status: "conflicted", staged: false, unstaged: false })],
+      conflictCount: 1,
+    });
+    expect(
+      commitReadiness(conflicted, "feat: x", { name: "A", email: "a@b.co", source: "global" }),
+    ).toEqual({ canCommit: false, reason: "Resolve and stage the conflicts first." });
+  });
+
+  it("refuses even when no conflict row survived the cap", () => {
+    expect(
+      commitReadiness(snapshot({ conflicts: [], conflictCount: 2 }), "feat: x", {
+        name: "A",
+        email: "a@b.co",
+        source: "global",
+      }),
+    ).toEqual({ canCommit: false, reason: "Resolve and stage the conflicts first." });
+  });
+
   it("is never ready for an unavailable repository", () => {
     expect(commitReadiness(emptyGitSnapshot(PROJECT, "git_missing"), "x", null)).toEqual({
       canCommit: false,
       reason: null,
     });
+  });
+
+  it("refuses a message the shared layer would truncate", () => {
+    expect(
+      commitReadiness(STAGED, "x".repeat(MAX_COMMIT_MESSAGE + 1), {
+        name: "A",
+        email: "a@b.co",
+        source: "global",
+      }),
+    ).toEqual({ canCommit: false, reason: "The commit message is longer than the limit." });
   });
 });
 
@@ -183,6 +224,12 @@ describe("primary action label", () => {
       "Stage all and commit",
     );
     expect(primaryActionLabel(STAGED, true)).toBe("Amend commit");
+  });
+
+  it("never advertises the auto-stage shortcut while conflicts remain", () => {
+    expect(primaryActionLabel(snapshot({ changed: [file("a.ts")], conflictCount: 1 }), false)).toBe(
+      "Commit",
+    );
   });
 });
 
@@ -236,6 +283,10 @@ describe("committing", () => {
     });
     useAppStore.setState({
       prefs: { ...DEFAULT_PREFS, drafts: {} },
+      tabs: [],
+      activeTabId: null,
+      commitDrafts: {},
+      commitDraftFallback: {},
       git: { [PROJECT]: STAGED },
       gitErrors: {},
     });
@@ -266,6 +317,26 @@ describe("committing", () => {
     );
   });
 
+  it("does not auto-stage or commit while conflicts remain", async () => {
+    seed(
+      snapshot({
+        changed: [file("a.ts")],
+        conflicts: [file("c.ts", { status: "conflicted", staged: false, unstaged: false })],
+        conflictCount: 1,
+      }),
+    );
+    render(<CommitBox projectPath={PROJECT} />);
+
+    await userEvent.type(screen.getByLabelText("Commit message"), "feat: too early");
+    await userEvent.click(screen.getByRole("button", { name: "Commit" }));
+
+    await waitFor(() =>
+      expect(published().some((message) => /conflicts/i.test(message))).toBe(true),
+    );
+    // Neither the auto-stage nor the commit may be dispatched.
+    expect(handles.gitCalls.some((call) => call.kind === "action")).toBe(false);
+  });
+
   it("keeps the button clickable when only the message is missing", () => {
     seed(snapshot({ changed: [file("a.ts")] }));
     render(<CommitBox projectPath={PROJECT} />);
@@ -287,6 +358,161 @@ describe("committing", () => {
     expect(published().at(-1)).toMatch(/write a commit message first/i);
     // Nothing was dispatched: the click never stages a half-applied intention.
     expect(handles.gitCalls.filter((call) => call.kind === "action")).toEqual([]);
+  });
+
+  it("refuses an over-limit message from the button and Ctrl+Enter without staging", async () => {
+    seed(snapshot({ changed: [file("a.ts")] }));
+    render(<CommitBox projectPath={PROJECT} />);
+    const box = screen.getByLabelText("Commit message");
+    fireEvent.change(box, { target: { value: "x".repeat(MAX_COMMIT_MESSAGE + 1) } });
+
+    await userEvent.click(screen.getByRole("button", { name: "Stage all and commit" }));
+    expect(published().at(-1)).toMatch(/longer than the limit/i);
+
+    fireEvent.keyDown(box, { key: "Enter", ctrlKey: true });
+    expect(published().at(-1)).toMatch(/longer than the limit/i);
+
+    // The refusal happens before the promised auto-stage, so nothing is sent.
+    expect(handles.gitCalls.filter((call) => call.kind === "action")).toEqual([]);
+  });
+
+  it("keeps the text and selection through a remount without focusing", async () => {
+    seed(STAGED);
+    const first = render(<CommitBox projectPath={PROJECT} />);
+    const box = screen.getByLabelText("Commit message") as HTMLTextAreaElement;
+
+    await userEvent.type(box, "line one\nline two");
+    box.setSelectionRange(2, 9);
+    fireEvent.select(box);
+    expect(useAppStore.getState().commitDraftFallback[PROJECT]?.selection).toEqual({
+      start: 2,
+      end: 9,
+    });
+
+    first.unmount();
+    render(<CommitBox projectPath={PROJECT} />);
+
+    const restored = screen.getByLabelText("Commit message") as HTMLTextAreaElement;
+    expect(restored).toHaveValue("line one\nline two");
+    expect(restored.selectionStart).toBe(2);
+    expect(restored.selectionEnd).toBe(9);
+    // Restoring the draft must not steal the keyboard from the session.
+    expect(document.activeElement).not.toBe(restored);
+  });
+
+  it("restores a saved range when Git becomes available after the box mounts", async () => {
+    seed(emptyGitSnapshot(PROJECT, "not_a_repo"));
+    const owner = resolveCommitDraftOwner({ folder: PROJECT, activeTabId: null });
+    useAppStore.getState().writeCommitDraft(owner, "line one\nline two");
+    useAppStore.getState().setCommitDraftSelection(owner, { start: 2, end: 9 });
+
+    render(<CommitBox projectPath={PROJECT} />);
+    // The unavailable snapshot renders no box, so the restore effect has no
+    // textarea to act on at mount.
+    expect(screen.queryByLabelText("Commit message")).not.toBeInTheDocument();
+
+    act(() => useAppStore.setState({ git: { [PROJECT]: STAGED } }));
+    const box = (await screen.findByLabelText("Commit message")) as HTMLTextAreaElement;
+    expect(box).toHaveValue("line one\nline two");
+    expect(box.selectionStart).toBe(2);
+    expect(box.selectionEnd).toBe(9);
+    expect(document.activeElement).not.toBe(box);
+
+    // The same owner after an unavailable→available flap restores again, and
+    // still never takes focus.
+    act(() =>
+      useAppStore.setState({ git: { [PROJECT]: emptyGitSnapshot(PROJECT, "not_a_repo") } }),
+    );
+    expect(screen.queryByLabelText("Commit message")).not.toBeInTheDocument();
+
+    act(() => useAppStore.setState({ git: { [PROJECT]: STAGED } }));
+    const restored = (await screen.findByLabelText("Commit message")) as HTMLTextAreaElement;
+    expect(restored.selectionStart).toBe(2);
+    expect(restored.selectionEnd).toBe(9);
+    expect(document.activeElement).not.toBe(restored);
+  });
+
+  it("clears the submitted message after unmount but keeps newer typing", async () => {
+    let resolveCommit!: (value: { ok: true }) => void;
+    seed(STAGED);
+    handles.bridge.git.action = async (_projectPath, action) => {
+      if (action.kind !== "commit") return { ok: true };
+      return new Promise((resolve) => {
+        resolveCommit = resolve;
+      });
+    };
+
+    const view = render(<CommitBox projectPath={PROJECT} />);
+    const box = screen.getByLabelText("Commit message");
+    await userEvent.type(box, "submitted");
+    await userEvent.click(screen.getByRole("button", { name: "Commit" }));
+
+    await waitFor(() =>
+      expect(useAppStore.getState().commitDraftFallback[PROJECT]?.text).toBe("submitted"),
+    );
+    view.unmount();
+    await act(async () => {
+      resolveCommit({ ok: true });
+    });
+
+    await waitFor(() => expect(useAppStore.getState().commitDraftFallback[PROJECT]?.text).toBe(""));
+  });
+
+  it("does not clear a draft that returned to the submitted text (ABA)", async () => {
+    let resolveCommit!: (value: { ok: true }) => void;
+    seed(STAGED);
+    handles.bridge.git.action = async (_projectPath, action) => {
+      if (action.kind !== "commit") return { ok: true };
+      return new Promise((resolve) => {
+        resolveCommit = resolve;
+      });
+    };
+
+    render(<CommitBox projectPath={PROJECT} />);
+    const box = screen.getByLabelText("Commit message");
+    await userEvent.type(box, "submitted");
+    await userEvent.click(screen.getByRole("button", { name: "Commit" }));
+
+    // Change and revert: the visible text matches, but its revision moved on.
+    await userEvent.type(box, "x");
+    await userEvent.type(box, "{Backspace}");
+    expect(box).toHaveValue("submitted");
+
+    await act(async () => {
+      resolveCommit({ ok: true });
+    });
+
+    await waitFor(() =>
+      expect(useAppStore.getState().commitDraftFallback[PROJECT]?.text).toBe("submitted"),
+    );
+  });
+
+  it("does not clear a draft that changed while the commit was in flight", async () => {
+    let resolveCommit!: (value: { ok: true }) => void;
+    seed(STAGED);
+    handles.bridge.git.action = async (_projectPath, action) => {
+      if (action.kind !== "commit") return { ok: true };
+      return new Promise((resolve) => {
+        resolveCommit = resolve;
+      });
+    };
+
+    render(<CommitBox projectPath={PROJECT} />);
+    const box = screen.getByLabelText("Commit message");
+    await userEvent.type(box, "submitted");
+    await userEvent.click(screen.getByRole("button", { name: "Commit" }));
+
+    await userEvent.type(box, " plus newer");
+    await act(async () => {
+      resolveCommit({ ok: true });
+    });
+
+    await waitFor(() =>
+      expect(useAppStore.getState().commitDraftFallback[PROJECT]?.text).toBe(
+        "submitted plus newer",
+      ),
+    );
+    expect(box).toHaveValue("submitted plus newer");
   });
 });
 
@@ -343,6 +569,80 @@ describe("amend", () => {
       expect(handles.gitCalls.some((call) => call.kind === "head-message")).toBe(true),
     );
     expect(screen.getByLabelText("Commit message")).toHaveValue("first commit");
+  });
+
+  it("applies a deferred HEAD prefill while amend is still selected", async () => {
+    seed(STAGED, "old message");
+    let resolveHead!: (value: string | null) => void;
+    handles.bridge.git.headMessage = () =>
+      new Promise<string | null>((resolve) => {
+        resolveHead = resolve;
+      });
+    render(<CommitBox projectPath={PROJECT} />);
+
+    await clickAmend();
+    await act(async () => {
+      resolveHead("old message");
+    });
+
+    await waitFor(() =>
+      expect(useAppStore.getState().commitDraftFallback[PROJECT]?.text).toBe("old message"),
+    );
+  });
+
+  it("ignores a deferred HEAD prefill after amend is released", async () => {
+    seed(STAGED, "old message");
+    let resolveHead!: (value: string | null) => void;
+    handles.bridge.git.headMessage = () =>
+      new Promise<string | null>((resolve) => {
+        resolveHead = resolve;
+      });
+    render(<CommitBox projectPath={PROJECT} />);
+
+    await clickAmend();
+    await clickAmend();
+    await act(async () => {
+      resolveHead("old message");
+    });
+
+    expect(useAppStore.getState().commitDraftFallback[PROJECT]?.text).not.toBe("old message");
+  });
+
+  it("ignores a deferred HEAD prefill after unmount", async () => {
+    seed(STAGED, "old message");
+    let resolveHead!: (value: string | null) => void;
+    handles.bridge.git.headMessage = () =>
+      new Promise<string | null>((resolve) => {
+        resolveHead = resolve;
+      });
+    const view = render(<CommitBox projectPath={PROJECT} />);
+
+    await clickAmend();
+    await userEvent.type(screen.getByLabelText("Commit message"), "mine");
+    view.unmount();
+    await act(async () => {
+      resolveHead("old message");
+    });
+
+    expect(useAppStore.getState().commitDraftFallback[PROJECT]?.text).toBe("mine");
+  });
+
+  it("does not overwrite newer typing with a deferred HEAD prefill", async () => {
+    seed(STAGED, "old message");
+    let resolveHead!: (value: string | null) => void;
+    handles.bridge.git.headMessage = () =>
+      new Promise<string | null>((resolve) => {
+        resolveHead = resolve;
+      });
+    render(<CommitBox projectPath={PROJECT} />);
+
+    await clickAmend();
+    await userEvent.type(screen.getByLabelText("Commit message"), "mine");
+    await act(async () => {
+      resolveHead("old message");
+    });
+
+    expect(useAppStore.getState().commitDraftFallback[PROJECT]?.text).toBe("mine");
   });
 });
 
@@ -636,5 +936,84 @@ describe("option row alignment", () => {
     const after = screen.getByRole("menuitemcheckbox", { name: "Amend last commit" });
     expect(after.querySelector("svg")).not.toBeNull();
     expect(after).toHaveAttribute("aria-checked", "true");
+  });
+});
+
+describe("the operation read-only gate", () => {
+  function operating(overrides: Partial<GitSnapshot> = {}): GitSnapshot {
+    return {
+      ...STAGED,
+      repo: { ...STAGED.repo!, operation: "rebase" },
+      ...overrides,
+    };
+  }
+
+  it("refuses Ctrl+Enter and keeps the draft", async () => {
+    seed(operating());
+    render(<CommitBox projectPath={PROJECT} />);
+    const box = screen.getByLabelText("Commit message");
+    await userEvent.type(box, "a message I typed");
+
+    fireEvent.keyDown(box, { key: "Enter", ctrlKey: true });
+
+    expect(lastAction()).toBeUndefined();
+    expect(published()).toContainEqual(expect.stringMatching(/read-only/i));
+    expect(box).toHaveValue("a message I typed");
+    expect(screen.getByRole("button", { name: "Commit" })).toHaveAttribute("aria-disabled", "true");
+  });
+
+  it("blocks amend, auto-stage and identity writes", async () => {
+    seed(operating({ changed: [file("src/a.ts")], staged: [] }));
+    render(<CommitBox projectPath={PROJECT} />);
+
+    await userEvent.click(screen.getByRole("button", { name: "Commit options" }));
+    await userEvent.click(screen.getByRole("menuitemcheckbox", { name: "Amend last commit" }));
+    expect(lastAction()).toBeUndefined();
+    expect(published()).toContainEqual(expect.stringMatching(/read-only/i));
+
+    // The button label promised stage-all-and-commit, but a click must not stage.
+    await userEvent.click(screen.getByRole("button", { name: "Stage all and commit" }));
+    expect(lastAction()).toBeUndefined();
+
+    // The options list stayed open through the blocked amend click.
+    await userEvent.click(screen.getByRole("menuitem", { name: "Change identity" }));
+    expect(screen.queryByTestId("identity-form")).not.toBeInTheDocument();
+  });
+
+  it("does not start a generation while blocked but still allows cancelling one", async () => {
+    seed(operating());
+    render(<CommitBox projectPath={PROJECT} />);
+    const generate = screen.getByRole("button", { name: "Generate commit message" });
+    expect(generate).toBeDisabled();
+
+    // A run that was already in flight keeps its cancellation affordance.
+    act(() =>
+      useAppStore.setState({
+        // No owner prop here: the box is the project fallback for the folder.
+        commitGenerationFallback: {
+          [PROJECT]: { phase: "running", requestId: "req-1", dispatched: true, error: null },
+        },
+      }),
+    );
+    const cancel = screen.getByRole("button", { name: "Cancel commit message generation" });
+    expect(cancel).toBeEnabled();
+  });
+
+  it("says the state could not be checked instead of claiming an operation", async () => {
+    seed({
+      ...STAGED,
+      repo: { ...STAGED.repo!, operation: "unknown" },
+    });
+    render(<CommitBox projectPath={PROJECT} />);
+    const box = screen.getByLabelText("Commit message");
+    await userEvent.type(box, "draft");
+
+    fireEvent.keyDown(box, { key: "Enter", ctrlKey: true });
+
+    expect(lastAction()).toBeUndefined();
+    const warning = published().at(-1) ?? "";
+    expect(warning).toMatch(/could not be checked/i);
+    expect(warning).not.toMatch(/merge|rebase|cherry-pick|revert in progress/i);
+    expect(box).toHaveValue("draft");
   });
 });

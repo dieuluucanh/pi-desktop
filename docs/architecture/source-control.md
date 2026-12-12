@@ -6,15 +6,18 @@ both. The user-facing guide is [`../guide/git-and-checkpoints.md`](../guide/git-
 
 ## The two engines
 
-| Module               | Job                                                                                                       | Depends on                                                     |
-| -------------------- | --------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- |
-| `src/git/**`         | Read a repository (`repo`, `status`, `diff`) and run one validated action from a closed union (`service`) | an injected `GitRunner`; nothing else                          |
-| `src/checkpoints/**` | Snapshot an arbitrary folder into a **shadow** repository, list/restore/prune it                          | an injected `GitRunner`, a `CheckpointFs`, a `CheckpointTrash` |
+| Module               | Job                                                                                                       | Depends on                                                                                          |
+| -------------------- | --------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| `src/git/**`         | Read a repository (`repo`, `status`, `diff`) and run one validated action from a closed union (`service`) | an injected `GitRunner`, a per-work-tree `GitMetadataProbe`, a trash port, an untracked-file reader |
+| `src/checkpoints/**` | Snapshot an arbitrary folder into a **shadow** repository, list/restore/prune it                          | an injected `GitRunner`, a `CheckpointFs`, a `CheckpointTrash`                                      |
 
 Neither imports `electron` (`tests/architecture/no-electron-in-core.test.ts` adds
 both to `CORE_DIRS`), neither reads `node:fs` directly (the Node adapters live in
 `src/git/runner.ts` and `src/checkpoints/fs.ts`), and neither is allowed to throw
 across the IPC boundary: a failure is a **value** with a code and a fix sentence.
+The per-work-tree metadata probe is a port in exactly that sense: `probeOperation`
+asks only for `"file" | "directory" | "other" | null`, and `src/main/index.ts`
+implements it with `stat`. The engine itself still never reads the filesystem.
 
 Two services sit above them in main and are equally Electron-free, because
 everything platform-shaped arrives as a port:
@@ -62,10 +65,93 @@ state, so staging is whole-file from the Changes row. The engine only sees the
 read through the injected `readUntrackedFile` port (`src/main/index.ts` wires the
 shared `createNodeWorkspaceIo`), so `src/git/**` stays filesystem-free.
 
-The two groups are rendered in **path order** (`orderFiles` in
-`rail/changes-view.ts`), not git's order. Sorting is a view decision: the engine
-stays faithful to git's output, while the rail matches VS Code's SCM list and
-stops untracked files from being appended below a long list of modifications.
+The staged, changed and conflict groups are each rendered in **path order**
+(`orderFiles` in `rail/changes-view.ts`), not git's order. Sorting is a view
+decision: the engine stays faithful to git's output, while the rail matches
+VS Code's SCM list and stops untracked files from being appended below a long
+list of modifications.
+
+## Reading during an operation
+
+Repository discovery and operation detection are separate. `readRepo()` resolves
+the layout and identity unconditionally; it no longer rejects a repository
+because a marker exists. The per-work-tree Git directory comes from
+`git rev-parse --absolute-git-dir` (with a checked `--git-dir` fallback resolved
+against the invocation directory for an old binary). Pi Desktop never guesses
+`<root>/.git` and never reads markers from the common Git directory, because a
+linked worktree keeps its markers elsewhere.
+
+`probeOperation()` then stats the fixed per-work-tree markers through the
+injected `GitMetadataProbe` — one `stat` each, no git subprocesses — in this
+precedence order:
+
+| Marker             | `GitRepoOperation` | Why it is checked there                                      |
+| ------------------ | ------------------ | ------------------------------------------------------------ |
+| `rebase-merge/`    | `rebase`           | a rebase may also leave a nested MERGE_HEAD/CHERRY_PICK_HEAD |
+| `rebase-apply/`    | `rebase-apply`     | also covers `git am`                                         |
+| `MERGE_HEAD`       | `merge`            |                                                              |
+| `CHERRY_PICK_HEAD` | `cherry-pick`      |                                                              |
+| `REVERT_HEAD`      | `revert`           |                                                              |
+| `sequencer/todo`   | `sequencer`        | a multi-commit pick/revert between individual commits        |
+
+A bare `sequencer/` directory, `AUTO_MERGE`, `REBASE_HEAD`, bisect files and
+lock files are **not** operations. `null` is verified absence; `unknown` means
+the Git directory or a marker could not be checked, and is never reported as a
+merge. The snapshot carries `repo.operation` (`GitRepoOperation | null`), and
+`sanitizeRepoInfo` keeps a valid enum value or explicit `null`, mapping anything
+else to `unknown`.
+
+**Reads stay independent of the markers.** Status, stashes, branch, log, normal
+diffs, HEAD message and commit context do not consult `repo.operation`; a merge,
+rebase, cherry-pick or revert therefore shows a readable rail. A repository that
+is discoverable but whose `git status` fails for another reason gets
+`reason: "status_failed"` with the classified `statusError` — never
+`not_a_repo`, and never an Init button.
+
+**Writes are refused by one engine guard.** `service.action()` probes operation
+state freshly _inside_ the canonical repo-root write queue, before dispatch and
+before any checkpoint/trash hook, and refuses the whole action union with
+`operation_in_progress` (a confirmed marker) or `operation_check_failed`
+(`unknown`). Both are recoverable: finish or abort in a terminal, or check
+repository access and refresh. Destructive actions that separate the guard from
+the write (safety snapshot, membership preflight, the push retry, each trash
+move) recheck before proceeding. The renderer disables the same entry points,
+but the engine guard is authoritative for a stale view or a direct IPC request.
+This orders Pi Desktop's own writes only: Git's required locks still apply, and
+the app does not claim to eliminate a race with a terminal process.
+
+**Optional locks are off.** The runner exports `GIT_OPTIONAL_LOCKS=0`, so a read
+normally does not need `index.lock`; on Git 2.15+ a status read stays usable
+while another process holds one. A read that genuinely fails is still reported
+as `status_failed` (with `index_locked` when Git says so), never as a clean
+tree. A mutation that needs the lock fails with `index_locked`, and the app
+never removes a lock it did not create.
+
+## Unmerged paths and their diffs
+
+`git status --porcelain=v2` reports an unmerged path as a `u` record. `parseStatus`
+routes those records out of `staged`/`changed` into `conflicts: GitFileEntry[]`
+and counts each one once in `totalChanged`; `conflictCount` is the
+pre-truncation count, so a conflict beyond the display cap still blocks a commit
+and never reads as clean. `worktreeMissing` comes from the `<mW>` field
+(`000000`), which suppresses _Open file_ for a deletion. `sanitizeGitSnapshot`
+caps and re-sanitizes the list and keeps `conflictCount >= conflicts.length`.
+
+Conflicts are not ordinary stage targets. `stage-conflict` is a separate action
+with one path, validated by `isSafeRepoPath`; the renderer asks for confirmation
+that it stages the file's current contents **or records its deletion**, and the
+service re-reads `git ls-files --unmerged` for that exact literal path and
+verifies operation absence before `git add`. Ordinary stage/unstage/discard,
+hunks and commits refuse an unmerged target. There is no ours/theirs control and
+no merge editor.
+
+`git diff` has no ordinary unified output for an unmerged path (it prints a
+combined `diff --cc` section or a `* Unmerged path` line). The service probes the
+live unmerged index for staged/working reads and answers with
+`conflicted: true`, `conflictedPaths` (bounded, display-safe) and a fixed
+`conflictMessage`; a targeted conflict has no hunks, and an aggregate read keeps
+every readable regular file and names the paths it could not show. Historical
+diffs are not probed, so the same path read from a commit stays ordinary.
 
 ## Never touch the project's `.git`
 
@@ -332,20 +418,99 @@ deleting the entry; a branch switch with a dirty tree asks first; and the
 identity form keeps its explicit `.git/config` checkbox. Network verbs were
 already outside the old gate and remain explicit, target-named buttons.
 
-## History freshness
+## History freshness and paging
 
-A log page is keyed to the repo state it was read for:
-`historyKey = branch|head|upstream|ahead|behind`. The History section compares
-that key with `GitLogPage.key` and reloads page one when it differs; `seq`
-increments per request and a response whose `seq` was superseded is dropped, so a
-slow read cannot overwrite a newer state or a manual refresh. The key excludes
-`fetchedAt` and the stash list, so ordinary polls do not refetch the log. The row
-folds a local branch and its matching remote-tracking refs into one chip
+A log page is keyed to the repository's whole ref state, not just HEAD:
+`historyKey = repo.historyRefsKey`, an opaque digest over every name, tip and
+symbolic target under `refs/heads`, `refs/remotes` and `refs/tags`, plus HEAD's
+exact identity and the active branch's configured upstream. `readHistoryRefs`
+(`src/git/history-refs.ts`) produces it during a snapshot; it is `null` when the
+inventory is inconclusive (timeout, failure or a truncated buffer), and History
+renders that as a retry state rather than "no commits". The ref probe uses the
+same 10 s status-read budget and the runner's 16 MiB cap, with compact records.
+The field is optional on `GitRepoInfo`; the sanitizer normalizes an absent or
+invalid key to `null`, and the push signature includes it so a ref-only move
+reaches the renderer. `historyKey()` in `history-view.ts` reads that field.
+
+The History section compares that key with `GitLogPage.key` and reloads page one
+when it differs; `seq` increments per request and a response whose `seq` was
+superseded is dropped, so a slow read cannot overwrite a newer state or a manual
+refresh. The key excludes `fetchedAt` and the stash list, so ordinary polls do
+not refetch the log.
+
+Paging is revision-checked. `readGraphLog` (`src/git/graph-log.ts`) walks every
+non-symbolic local and remote branch tip plus a detached HEAD, deduplicated and
+fed to `git log --stdin` in `--topo-order`. A page carries an opaque `revision`
+(a digest over the ref key, canonical root, work-tree Git directory and optional
+path). A continuation sends `skip`, `revision` and the last loaded `anchor`; the
+reader re-reads refs before and after the log, verifies the anchor row with a
+one-row overlap, and returns `{ kind: "changed" }` rather than mixing two
+histories. A page also returns `hasMore` from a one-row lookahead and the exact
+`tracking` pair (HEAD, branch ref, upstream as `none`/`gone`/`resolved`). A
+verified empty tip set returns a successful empty page without invoking
+`git log`, because empty stdin falls back to HEAD. Timeouts, truncation and
+malformed output are retryable errors, never end-of-history.
+
+On `changed`, the store retries page one once inside the same sequence fence and
+sets `restarted` when older pages were discarded; a second change becomes a
+retryable error. A failed read keeps the last good rows, marks them `stale`, and
+disables continuity. An unknown `historyRefsKey` clears the attempted-key marker
+so the next verified poll reloads automatically, even if the recovered key
+equals the old one.
+
+## History graph and tracking cues
+
+The graph gutter is pure layout (`src/renderer/src/rail/history-graph.ts`): rows
+arrive in Git's order, lanes wait for a target sha, the first parent continues in
+place, extra parents fan out, and lanes only join when the target is the same.
+Every row reports the segments that leave its centre for the next row's centre,
+so a lane that does not change slot is one straight stroke through both row
+centres instead of two half-cells. A fan-out/join is a single full-interval cubic
+with vertical endpoint tangents; coincident endpoints are continuous, and
+disconnected runs are never bridged while grouping paths. It reserves four
+visible lanes plus one overflow rail so resizing or paging does not move the
+commit column; lanes past the budget collapse onto the overflow rail as a dashed
+neutral indicator and are named in the row's accessible text and the hover card.
+The open end below the last loaded row is a short dashed tail, not a line into an
+invented parent. Because layout is recomputed from the accumulated rows,
+appending a page leaves every earlier dot, colour and completed interval
+byte-identical; only the old bottom tails resolve into full intervals and
+`continuesBelow`/`parentBelow` can settle.
+
+`CommitHistoryGraph.tsx` draws one SVG for the whole list, sized from the shared
+geometry exports (`GRAPH_ROW_HEIGHT`, `GRAPH_GUTTER_WIDTH`, `GRAPH_ROW_INSET`,
+`laneX`) that the row uses for its height, padding and gutter spacer, so the
+viewBox is never rescaled and dots stay on row centres at any zoom. Paths paint
+before markers. Four lane tokens in `tokens.css` (`--color-graph-lane-1..4`) give
+each visible lane its own hue; an ordinary dot shares its lane's colour, and the
+`HEAD` dot keeps the accent fill while the resolved upstream tip keeps the info
+ring, so a lane hue never stands in for a tip. The tokens are deliberately not
+`THEME_CHROME_VARIABLES` swatches: a lane colour identifies a drawn slot for the
+loaded rows, not a branch or remote ref, and may be reused once that lane ends.
+The SVG is `aria-hidden`, not focusable and pointer-transparent, and it is a
+sibling of the list rather than inside a positioned list, so `sr-only` chip text
+cannot grow the scroller at the 200 px rail floor. Each segment carries
+`data-graph-row`/`from`/`to`/`kind`/`color` and each dot group keeps
+`commit-graph-<shortSha>` plus `data-head`/`data-upstream`/`data-lane`, which is
+the contract the Electron E2E measures with SVG geometry APIs.
+
+The row prioritizes two text labels: `HEAD` on the commit HEAD
+points at and the exact configured upstream on its resolved tip (a gone upstream
+stays in the tracking summary). The upstream-tip rule lives in one place
+(`isUpstreamTip`), so a tag that merely shares a label never claims the tip. A
+local branch + remote fold into one chip by label, but chips and tones use the
+reader's typed `refname`, never a name that merely looks like a branch. The hover
+card lists every typed ref with its kind and the ordered parent shas. The
+tracking summary and the restart notice are plain, non-sticky lines between the
+pinned header and the list, so the rail keeps its three blocks, three scrollers
+and two splitters.
+
+The row folds a local branch and its matching remote-tracking refs into one chip
 (`main`, plus a cloud when `origin/main` or another remote points there); a
-remote-only ref reads as a cloud plus the leaf (`☁ main`). Every raw `%D` name
-(minus symbolic remote-HEAD aliases) is listed in the hover card. `origin/main`
-appears on a commit only when git decorates it there, which is what stops an
-unpushed tip from being labelled as pushed.
+remote-only ref reads as a cloud plus the leaf (`☁ main`). Every raw ref name
+(minus symbolic remote aliases) is listed in the hover card. `origin/main`
+appears on a commit only when the typed remote ref is decorated there, which is
+what stops an unpushed tip from being labelled as pushed.
 
 ## Scope: folder, session, app
 
@@ -390,6 +555,56 @@ blocking condition (nothing staged, no message, no git identity, an over-long
 message) is explained at the moment the button is pressed, as a notification; the
 button stays pressable and carries the reason in its `title` and `aria-disabled`,
 so no row is spent on a standing warning.
+
+### Commit drafts are owned by a tab (2026-12-05)
+
+`src/renderer/src/state/commit-draft.ts` resolves the owner, and the store keeps
+the records. The owner is the active tab id when the tab is eligible, or a
+separate project fallback for a genuinely empty selection; the **destination** is
+the rail's folder string verbatim. `commitDrafts[tabId][destination]` holds one
+`ComposerDraftState` (message plus selection) per tab and destination, and
+`commitDraftFallback[destination]` holds the no-selection bucket. Nothing is
+normalised or encoded, so two spellings that `sameFolder` treats as equal still
+own separate drafts.
+
+The rail stays project-first. Only the commit box follows the tab, and only when
+the tab and the rail agree: `SourceControlPanel` omits the box while a selected id
+has not resolved or a known non-web cwd differs from `railScopeFolder` under
+`sameFolder`. A web tab or a tab with no meaningful cwd uses its own bucket for
+each destination. The rest of the panel — branch row, sync verbs, Stashes, Changes
+and History — is unchanged and still describes the project.
+
+- **Remounts reset only transient state.** `CommitBox` is keyed by owner and the
+  composer boundary by destination, so dialogs, identity consent, amend and local
+  `busy` reset when the owner or destination changes. The message and textarea
+  selection live in the store and are restored without `focus()`. Collapsing the
+  rail, switching menus, a pane move or a grid re-layout therefore loses nothing
+  unsent; re-enter amend explicitly and it prefills the last message again only
+  while the box is mounted, amend is still selected and the draft is unchanged.
+- **Every async write carries its origin.** Stage-then-commit captures owner,
+  destination, message, revision, amend and (for a tab) `captureDraftLifetime`
+  before the first await, and commits at that destination. Success clears the
+  submitted message only through a revision/lifetime CAS while it is still
+  unchanged; failure, newer typing or another owner keeps its draft. The HEAD
+  prefill and AI generation apply under the same mount/revision fences, so a late
+  reply from a box that unmounted (or was superseded) does nothing. Git
+  mutations stay serialized by the existing repo-root queue in
+  `src/git/service.ts`; there is no second queue and no action token.
+- **Close versus restart.** Closing a tab drops every destination for that tab
+  through `dropClosedTabComposerState`/`TAB_SCOPED_RECORDS`; a failed close keeps
+  them and the project fallback is never touched. Commit drafts are renderer
+  memory only — never written to `prefs`, IPC or disk — so a renderer reload or
+  app restart starts with every box empty. Ordinary prompt text is the durable
+  draft and is persisted separately (see `docs/architecture/app-shell.md`).
+
+The message already obeys `MAX_COMMIT_MESSAGE` before submission
+(`commitReadiness`), so the refusal is explained instead of git truncating the
+text. Tests: `tests/renderer/commit-draft.test.ts` (owners, selection, close,
+no persistence), `source-control-panel.test.tsx` (mismatch, unresolved
+selection, web/empty-cwd buckets, owner-switch remount, submitted-message CAS),
+`project-rail.test.tsx` (collapse and menu remounts), `rail-commit.test.tsx` and
+`commit-ai-store.test.ts`/`rail-commit-ai.test.tsx` (commit and generation
+races), and the real-window `tests/e2e/composer-drafts.spec.ts`.
 
 Checkpoints is deliberately folder-wide rather than per-session: the store is per
 folder, and hiding older folder state behind a session filter would make a

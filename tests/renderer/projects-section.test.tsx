@@ -2,6 +2,7 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_PREFS } from "../../src/shared/prefs";
+import { EMPTY_EXTENSION_UI } from "../../src/shared/extension-ui";
 import type { ProjectInspection, ProjectRecord } from "../../src/shared/projects";
 import type { TabRecord } from "../../src/shared/session-ipc";
 import { ProjectsSection } from "../../src/renderer/src/projects/ProjectsSection";
@@ -47,6 +48,12 @@ function inspection(): ProjectInspection {
       needsPrompt: true,
     },
   };
+}
+
+const LONG_BRANCH = "feature/rail-overflow-with-a-branch-name-that-cannot-fit-anywhere";
+
+function longBranchInspection(): ProjectInspection {
+  return { ...inspection(), gitBranch: LONG_BRANCH };
 }
 
 function tab(status: TabRecord["status"]): TabRecord {
@@ -100,6 +107,7 @@ function resetStore(): void {
     activeTabId: null,
     transcripts: {},
     sessionStates: {},
+    extensionUi: {},
   });
 }
 
@@ -132,6 +140,31 @@ describe("ProjectsSection", () => {
     expect(screen.getByText(/sessions\\--C--work-pi-desktop--/)).toBeInTheDocument();
     expect(screen.getByText("Fix the sidebar")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /new session here/i })).toBeInTheDocument();
+  });
+
+  it("keeps the full chip and branch text when they cannot fit", () => {
+    installBridge({ projects: [record(PATH)], activeProject: PATH });
+    useAppStore.setState({
+      projects: [record(PATH)],
+      project: { path: PATH, name: "pi-desktop" },
+      projectInspections: { [PATH]: longBranchInspection() },
+    });
+
+    render(<ProjectsSection />);
+
+    const chipText = screen.getByText("settings.json");
+    expect(chipText).toHaveTextContent("settings.json");
+    expect(chipText).toHaveClass("min-w-0", "truncate");
+
+    const chip = screen.getByTitle("settings.json");
+    expect(chip).toHaveClass("min-w-0", "max-w-full");
+    expect(chip).toContainElement(chipText);
+    expect(chip.parentElement).toHaveClass("min-w-0", "max-w-full");
+
+    const branch = screen.getByTitle(LONG_BRANCH);
+    expect(branch).toHaveClass("min-w-0", "max-w-full");
+    expect(branch).toHaveTextContent(LONG_BRANCH);
+    expect(screen.getByText(LONG_BRANCH)).toHaveClass("min-w-0", "truncate");
   });
 
   it("lists session and Office tabs but not editor tabs under a project", () => {
@@ -214,6 +247,55 @@ describe("ProjectsSection", () => {
     await userEvent.clear(input);
     await userEvent.type(input, "Renamed{Enter}");
     expect(rename).toHaveBeenCalledWith("tab-1", "Renamed");
+  });
+
+  it("paints an idle session as working while an extension owns it", () => {
+    installBridge({ projects: [record(PATH)], activeProject: PATH });
+    useAppStore.setState({
+      projects: [record(PATH)],
+      project: { path: PATH, name: "pi-desktop" },
+      projectInspections: { [PATH]: inspection() },
+      tabs: [tab("idle")],
+      extensionUi: {
+        "tab-1": {
+          ...EMPTY_EXTENSION_UI,
+          working: {
+            message: "Working · ESC to pause",
+            visible: true,
+            frames: null,
+            intervalMs: null,
+          },
+        },
+      },
+    });
+    const { unmount } = render(<ProjectsSection />);
+
+    const row = screen.getByTestId("sidebar-session-tab-1");
+    expect(row).toHaveAttribute("data-status", "running");
+    // The persisted lifecycle fact is still idle.
+    expect(row).toHaveAttribute("data-host-status", "idle");
+    expect(row).toHaveTextContent("●");
+    expect(screen.getByTestId("project-running")).toBeInTheDocument();
+    unmount();
+
+    // Hiding the working row returns the row and the project dot to idle.
+    useAppStore.setState({
+      extensionUi: {
+        "tab-1": {
+          ...EMPTY_EXTENSION_UI,
+          working: {
+            message: "Working · ESC to pause",
+            visible: false,
+            frames: null,
+            intervalMs: null,
+          },
+        },
+      },
+    });
+    render(<ProjectsSection />);
+    expect(screen.getByTestId("sidebar-session-tab-1")).toHaveAttribute("data-status", "idle");
+    expect(screen.getByTestId("sidebar-session-tab-1")).toHaveTextContent("○");
+    expect(screen.queryByTestId("project-running")).toBeNull();
   });
 
   it("shows the trust state and asks when it needs a decision", async () => {

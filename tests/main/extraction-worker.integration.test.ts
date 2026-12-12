@@ -14,6 +14,15 @@ import { EXTRACTION_WORKER_PROTOCOL_VERSION } from "../../src/shared/extraction-
  * Real bundled-worker integration (plan step 18). CI builds the host bundle
  * before tests (`npm run build:host`); set PI_REQUIRE_EXTRACTION_WORKER=1 to make
  * a missing bundle a failure instead of a skip.
+ *
+ * These cases spawn real processes, so they are load-sensitive by nature. They
+ * used to flake in the parallel full-suite run on Windows: the supervisor's
+ * recursive delete of the per-job temp directory failed with EBUSY while the
+ * just-killed worker still held its cwd, the failure was swallowed, and the "no
+ * temp state" assertion below saw a leftover `job-*` directory. The supervisor
+ * now awaits a single idempotent disposal that retries a transient delete, so
+ * the directory is gone before a job's promise settles (regression tests:
+ * tests/main/extraction-supervisor.test.ts).
  */
 const WORKER = join(process.cwd(), "out", "host", "extraction-worker.mjs");
 const required = process.env.PI_REQUIRE_EXTRACTION_WORKER === "1";

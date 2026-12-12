@@ -1,13 +1,18 @@
 /**
- * Pure helpers for the History section (git-checkpoint plan step 15).
+ * Pure helpers for the History section (commit-graph plan).
  *
- * The log needs two pieces of presentation the wire model does not carry: a
- * human relative time (git gives epoch seconds) and the ref chips a commit
- * carries (branch/tag decorations). Both live here so they are testable with a
- * fixed clock instead of the wall clock.
+ * The wire model carries namespace-typed refs and parent ids; this module turns
+ * those into the chips a one-line row can afford, the tone each chip gets, and
+ * the freshness key the section reloads on. Everything here is testable with a
+ * fixed clock and fixed data.
  */
 
-import type { GitCommitEntry, GitRepoInfo } from "../../../shared/git";
+import type {
+  GitCommitEntry,
+  GitCommitRef,
+  GitLogTracking,
+  GitRepoInfo,
+} from "../../../shared/git";
 
 /**
  * A compact relative time: `just now`, `5m ago`, `3h ago`, `2d ago`, `3w ago`,
@@ -31,49 +36,38 @@ export function relativeTime(at: number, now: number): string {
   return `${Math.round(days / 365)}y ago`;
 }
 
-/**
- * Every branch/tag name `%D` reported, minus symbolic remote-HEAD aliases
- * (`origin/HEAD`). Uncapped: the hover card lists them all (`parseRefs` already
- * bounds `%D` at 12).
- */
-export function commitRefs(entry: GitCommitEntry): string[] {
-  return entry.refs.filter((ref) => !/\/HEAD$/.test(ref));
-}
-
-/** A ref is remote only when a configured remote names it or prefixes it. */
-function isRemoteRef(ref: string, remotes: readonly string[]): boolean {
-  return remoteLeaf(ref, remotes) !== null;
-}
-
-/** The branch leaf after a remote name (`origin/main` → `main`), or null. */
-function remoteLeaf(ref: string, remotes: readonly string[]): string | null {
-  for (const remote of remotes) {
-    if (ref === remote) return ref;
-    if (ref.startsWith(`${remote}/`)) return ref.slice(remote.length + 1);
-  }
-  return null;
+/** Every decoration the reader reported (symbolic remote aliases are already out). */
+export function commitRefs(entry: GitCommitEntry): GitCommitRef[] {
+  return entry.refs;
 }
 
 /** The tones a commit chip can carry, matching the Badge primitive. */
 export type CommitChipTone = "accent" | "info" | "neutral";
 
 /**
- * How a chip is coloured: the current branch keeps the accent, a
- * remote-tracking ref (`origin/main`) gets the info tone, and anything else —
- * a tag or another local branch — stays neutral.
- *
- * A chip is a remote ref only when it is one of the repository's remotes or
- * starts with `<remote>/`. Splitting on the first slash would mislabel a tag
- * such as `release/v1`, which is why the remote list is consulted instead.
+ * How a chip is coloured: the checked-out branch keeps the accent, a
+ * remote-tracking ref gets the info tone, and a tag stays neutral. Identity is
+ * exact (`refname`), never a name that merely looks like the branch.
  */
 export function commitChipTone(
-  chip: string,
-  branch: string | null | undefined,
-  remotes: readonly string[],
+  ref: GitCommitRef,
+  tracking: GitLogTracking | undefined,
 ): CommitChipTone {
-  if (branch && chip === branch) return "accent";
-  if (isRemoteRef(chip, remotes)) return "info";
+  if (tracking?.branchRef !== null && tracking?.branchRef === ref.refname) return "accent";
+  if (ref.kind === "remote") return "info";
   return "neutral";
+}
+
+/**
+ * True only when the configured upstream resolves to exactly this commit.
+ *
+ * The rule is stated once because two places need it: the row badge/accessible
+ * text and the graph's tip marker. A tag or a remote branch that merely shares
+ * a label is not the upstream.
+ */
+export function isUpstreamTip(tracking: GitLogTracking | null | undefined, sha: string): boolean {
+  if (!tracking || tracking.upstream.state !== "resolved") return false;
+  return tracking.upstream.sha === sha;
 }
 
 /**
@@ -82,79 +76,131 @@ export function commitChipTone(
  * remote-only ref is a `remote:main` chip. The card still shows the raw refs.
  */
 export interface CommitRowChip {
-  /** React key: `local:main` / `remote:main`. */
+  /** React key: `local:main` / `remote:main` / `tag:v1`. */
   key: string;
   /** The branch leaf or tag name shown in the chip. */
   label: string;
-  /** Remote-tracking refs folded into this chip (`origin/main`, `upstream/main`). */
+  /** Remote names folded into this chip (`origin`, `upstream`). */
   remotes: string[];
   /** True when a local ref with this label is decorated on the commit. */
   local: boolean;
+  /** The ref namespace the chip leads with. */
+  kind: GitCommitRef["kind"];
   tone: CommitChipTone;
+  /** True for the checked-out branch's local ref (exact refname match). */
+  current: boolean;
+  /** True when this chip carries the configured upstream ref. */
+  upstream: boolean;
 }
 
 /** How many chips the one-line row shows before a `+N` marker. */
 export const COMMIT_ROW_CHIP_LIMIT = 2;
 
+interface PendingChip extends CommitRowChip {
+  /** Full remote refnames folded in, for the upstream match. */
+  remoteRefnames: string[];
+}
+
+/** The remote and leaf a remote-tracking label names, using the repo's remotes. */
+function remoteLabel(
+  label: string,
+  remotes: readonly string[],
+): { name: string; leaf: string } | null {
+  let best: { name: string; leaf: string } | null = null;
+  for (const remote of remotes) {
+    if (label === remote) continue;
+    if (!label.startsWith(`${remote}/`)) continue;
+    if (best === null || remote.length > best.name.length) {
+      best = { name: remote, leaf: label.slice(remote.length + 1) };
+    }
+  }
+  return best;
+}
+
 /**
  * Folds a commit's decorations into the chips the one-line row can afford. The
- * current branch leads; other refs keep git's order; `hidden` counts the chips
- * the card still carries in full.
+ * current branch leads; other refs keep the reader's order; `hidden` counts the
+ * chips the card still carries in full.
  */
 export function commitRowChips(
   entry: GitCommitEntry,
-  branch: string | null | undefined,
+  tracking: GitLogTracking | undefined,
   remotes: readonly string[],
 ): { chips: CommitRowChip[]; hidden: number } {
-  const refs = [...new Set(commitRefs(entry))];
-  const remotesByLeaf = new Map<string, string[]>();
-  const localLabels = new Set<string>();
+  const refs = entry.refs;
+  const upstreamRef = tracking?.upstream.state === "resolved" ? tracking.upstream.refname : null;
+  const chips: PendingChip[] = [];
+  const localByLabel = new Map<string, PendingChip>();
+  const remoteByLeaf = new Map<string, { names: string[]; refnames: string[] }>();
 
   for (const ref of refs) {
-    const leaf = remoteLeaf(ref, remotes);
-    if (leaf === null) {
-      localLabels.add(ref);
-      continue;
-    }
-    const group = remotesByLeaf.get(leaf);
-    if (group) group.push(ref);
-    else remotesByLeaf.set(leaf, [ref]);
+    if (ref.kind !== "remote") continue;
+    const parsed = remoteLabel(ref.label, remotes);
+    const leaf = parsed?.leaf ?? ref.label;
+    const group = remoteByLeaf.get(leaf) ?? { names: [], refnames: [] };
+    if (parsed && !group.names.includes(parsed.name)) group.names.push(parsed.name);
+    if (!group.refnames.includes(ref.refname)) group.refnames.push(ref.refname);
+    remoteByLeaf.set(leaf, group);
   }
 
-  const chips: CommitRowChip[] = [];
-  const emittedRemotes = new Set<string>();
   for (const ref of refs) {
-    const leaf = remoteLeaf(ref, remotes);
-    if (leaf === null) {
-      chips.push({
-        key: `local:${ref}`,
-        label: ref,
-        remotes: remotesByLeaf.get(ref) ?? [],
-        local: true,
-        tone: branch && ref === branch ? "accent" : "neutral",
-      });
+    if (ref.kind === "remote") continue;
+    const current = tracking?.branchRef !== null && tracking?.branchRef === ref.refname;
+    const upstream = upstreamRef !== null && upstreamRef === ref.refname;
+    const chip: PendingChip = {
+      key: `${ref.kind}:${ref.label}`,
+      label: ref.label,
+      remotes: [],
+      remoteRefnames: [],
+      local: ref.kind === "local",
+      kind: ref.kind,
+      tone: current ? "accent" : ref.kind === "tag" ? "neutral" : "neutral",
+      current,
+      upstream,
+    };
+    chips.push(chip);
+    if (ref.kind === "local") localByLabel.set(ref.label, chip);
+  }
+
+  for (const [leaf, group] of remoteByLeaf) {
+    const local = localByLabel.get(leaf);
+    if (local) {
+      for (const name of group.names) {
+        if (!local.remotes.includes(name)) local.remotes.push(name);
+      }
+      for (const refname of group.refnames) {
+        if (!local.remoteRefnames.includes(refname)) local.remoteRefnames.push(refname);
+      }
+      if (upstreamRef !== null && group.refnames.includes(upstreamRef)) local.upstream = true;
       continue;
     }
-    // A local ref with the same leaf already carries this remote group.
-    if (localLabels.has(leaf) || emittedRemotes.has(leaf)) continue;
-    emittedRemotes.add(leaf);
+    if (chips.some((chip) => chip.key === `remote:${leaf}`)) continue;
     chips.push({
       key: `remote:${leaf}`,
       label: leaf,
-      remotes: remotesByLeaf.get(leaf) ?? [ref],
+      remotes: [...group.names],
+      remoteRefnames: [...group.refnames],
       local: false,
+      kind: "remote",
       tone: "info",
+      current: false,
+      upstream: upstreamRef !== null && group.refnames.includes(upstreamRef),
     });
   }
 
-  const current = chips.findIndex((chip) => chip.local && chip.label === branch);
-  if (current > 0) {
-    const [chip] = chips.splice(current, 1);
+  const currentIndex = chips.findIndex((chip) => chip.current);
+  if (currentIndex > 0) {
+    const [chip] = chips.splice(currentIndex, 1);
     if (chip) chips.unshift(chip);
   }
 
   const hidden = Math.max(0, chips.length - COMMIT_ROW_CHIP_LIMIT);
-  return { chips: chips.slice(0, COMMIT_ROW_CHIP_LIMIT), hidden };
+  return {
+    chips: chips
+      .slice(0, COMMIT_ROW_CHIP_LIMIT)
+      .map(({ remoteRefnames: _ignored, ...chip }) => chip),
+    hidden,
+  };
 }
 
 /**
@@ -169,16 +215,13 @@ export function fullCommitMessage(entry: GitCommitEntry): string {
 }
 
 /**
- * The repo facts a History page depends on. A change in any of them can move a
- * decoration (`origin/main`), the branch tip or the paging offsets, so the page
- * is re-read. `fetchedAt` and the stash list are deliberately absent: neither
- * changes what the log says.
+ * The one repo fact that can move the loaded history: every local branch,
+ * remote-tracking ref, tag and HEAD, digested by the engine. `null` means the
+ * inventory could not be verified, which is its own page state — never "no
+ * commits".
  */
 export function historyKey(repo: GitRepoInfo | undefined): string | null {
-  if (!repo) return null;
-  return [repo.branch ?? "", repo.head ?? "", repo.upstream ?? "", repo.ahead, repo.behind].join(
-    "|",
-  );
+  return repo?.historyRefsKey ?? null;
 }
 
 /** The exact time for the hover card, in the user's locale. */

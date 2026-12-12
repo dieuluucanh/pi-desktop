@@ -35,7 +35,7 @@
  *    never executed on the user's behalf.
  */
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { ChevronDown, Ellipsis, Loader2, Sparkles } from "lucide-react";
 import { Button } from "../ui/button";
@@ -44,6 +44,8 @@ import { COMMIT_MESSAGE_MAX_HEIGHT_PX, useAutoGrowTextarea } from "../ui/auto-gr
 import { CommitModelMenu } from "./CommitModelMenu";
 import { RailMenuItem } from "./RailMenuItem";
 import { useAppStore } from "../state/app-store";
+import { resolveCommitDraftOwner, type CommitDraftOwner } from "../state/commit-draft";
+import { gitWriteBlockReason, gitWritesBlocked } from "./changes-view";
 import {
   commitBlockedNotice,
   commitReadiness,
@@ -55,19 +57,49 @@ import {
 export interface CommitBoxProps {
   /** The folder the rail is showing. */
   projectPath: string;
+  /**
+   * Who owns this draft. The Source Control panel resolves it from the rail's
+   * destination and the active tab; a standalone box (tests, previews) uses the
+   * project fallback for its folder, which is the same owner a genuinely empty
+   * selection uses.
+   */
+  owner?: CommitDraftOwner;
 }
 
-export function CommitBox({ projectPath }: CommitBoxProps) {
-  const snapshot = useAppStore((state) => state.git[projectPath]);
+export function CommitBox({ projectPath, owner }: CommitBoxProps) {
+  // The destination is both the draft bucket and the Git target. The resolver
+  // never normalises it: two spellings that `sameFolder` treats as equal still
+  // own separate drafts.
+  const ownerValue = owner ?? resolveCommitDraftOwner({ folder: projectPath, activeTabId: null });
+  const destination = ownerValue.destination;
+  const ownerKey =
+    ownerValue.kind === "tab" ? `tab:${ownerValue.tabId}:${destination}` : `project:${destination}`;
+  const snapshot = useAppStore((state) => state.git[destination]);
+  // A missing/unavailable snapshot renders no textarea at all. Readiness is a
+  // dependency of the selection restore so a later available snapshot for the
+  // *same* owner still restores the saved range; ordinary refreshes keep this
+  // boolean true and must not re-apply it.
+  const snapshotAvailable = snapshot?.available === true;
   const runGitAction = useAppStore((state) => state.runGitAction);
   const loadHeadCommitMessage = useAppStore((state) => state.loadHeadCommitMessage);
   const generateCommitMessage = useAppStore((state) => state.generateCommitMessage);
   const cancelCommitMessage = useAppStore((state) => state.cancelCommitMessage);
-  const generation = useAppStore((state) => state.commitGeneration[projectPath]);
+  const generation = useAppStore((state) => state.commitGenerationFor(ownerValue));
   const modelChoice = useAppStore((state) => state.prefs.commitMessage.model);
+  const message = useAppStore((state) => state.commitDraftFor(ownerValue).text);
+  const writeCommitDraft = useAppStore((state) => state.writeCommitDraft);
+  const setCommitDraftSelection = useAppStore((state) => state.setCommitDraftSelection);
+  const applyCommitDraftText = useAppStore((state) => state.applyCommitDraftText);
+  const commitDraftSnapshot = useAppStore((state) => state.commitDraftSnapshot);
+  const captureDraftLifetime = useAppStore((state) => state.captureDraftLifetime);
 
-  const [message, setMessage] = useState("");
   const messageRef = useRef<HTMLTextAreaElement | null>(null);
+  // A deferred HEAD prefill or generation result must do nothing after the box
+  // has remounted for another owner.
+  const mountedRef = useRef(true);
+  // Amend is transient local state (it resets on remount), but its async
+  // prefill must see the current value without waiting for a re-render.
+  const amendRef = useRef(false);
   // The message grows with its content up to a cap, then scrolls. The box is
   // still non-resizable: a drag would be overwritten by the next keystroke.
   useAutoGrowTextarea(messageRef, message, COMMIT_MESSAGE_MAX_HEIGHT_PX);
@@ -84,6 +116,36 @@ export function CommitBox({ projectPath }: CommitBoxProps) {
   const [consent, setConsent] = useState(false);
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  // Restore the owner's saved selection after the textarea has the draft value,
+  // without focusing it. A remount (owner or destination change) must not steal
+  // the keyboard from the session. `setSelectionRange` is silent, so there is no
+  // input event to write the new DOM's default range back.
+  //
+  // The textarea only exists while the folder's snapshot is available, so a
+  // box that mounts before Git answers has a null ref here; `snapshotAvailable`
+  // re-runs the effect when it arrives (and after an unavailable→available
+  // flap). A normal snapshot refresh leaves the boolean true, so it cannot
+  // reset a range the user has since moved.
+  useLayoutEffect(() => {
+    const textarea = messageRef.current;
+    if (!textarea) return;
+    const draft = useAppStore.getState().commitDraftFor(ownerValue);
+    const limit = textarea.value.length;
+    const start = Math.max(0, Math.min(draft.selection.start, limit));
+    const end = Math.max(0, Math.min(draft.selection.end, limit));
+    textarea.setSelectionRange(start, end);
+    // `ownerKey` is the identity of this box's draft (tab + destination);
+    // reading the record through the store keeps the object out of the deps.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ownerKey, snapshotAvailable]);
 
   // Escape closes the options list and hands focus back to its trigger, so a
   // keyboard user is never stranded in a list they cannot see.
@@ -102,6 +164,18 @@ export function CommitBox({ projectPath }: CommitBoxProps) {
   // Nothing to commit from a folder git cannot serve.
   if (!snapshot?.available) return null;
 
+  // An active (or unverifiable) operation blocks every write here: committing,
+  // amending, auto-staging and saving identity. The draft and a running
+  // generation survive; the generation can still be cancelled.
+  const blocked = gitWritesBlocked(snapshot);
+  const blockReason = gitWriteBlockReason(snapshot);
+
+  /** The live reason a write is blocked, or null when it may proceed. */
+  const liveBlockReason = (): string | null => {
+    const live = useAppStore.getState().git[destination];
+    return gitWritesBlocked(live) ? gitWriteBlockReason(live) : null;
+  };
+
   const identity = snapshot.repo?.identity ?? null;
   const readiness = commitReadiness(snapshot, message, identity);
   const count = messageCount(message);
@@ -115,10 +189,42 @@ export function CommitBox({ projectPath }: CommitBoxProps) {
   // `generateCommitMessage` owns the context read, the prompt and the request;
   // this is only the paint: a success fills the box, a failure leaves the draft.
   const runGeneration = async (): Promise<void> => {
-    const result = await generateCommitMessage(projectPath);
+    // Revalidate the live Git guard at the actual start path. The sparkle's own
+    // click checks it, but the replace confirmation is deferred: an operation
+    // can begin while that dialog is open, and confirming it must not launch a
+    // generation into a read-only rail. Cancel stays available for a live run.
+    const blockedReason = liveBlockReason();
+    if (blockedReason) {
+      toast.warning(blockedReason);
+      return;
+    }
+    // Capture the origin before awaiting. The owner/destination, the exact
+    // draft revision and (for a tab) its lifetime all belong to the click. A
+    // late result can neither land in another owner's draft nor clear or
+    // overwrite a newer one.
+    const capturedOwner = ownerValue;
+    const base = commitDraftSnapshot(capturedOwner);
+    const lifetime =
+      capturedOwner.kind === "tab" ? captureDraftLifetime(capturedOwner.tabId) : undefined;
+    const result = await generateCommitMessage(capturedOwner);
+    // A box that unmounted (tab switch, owner remount, rail collapse) never
+    // applies text in the background and never toasts.
+    if (!mountedRef.current) return;
     if (result.ok) {
-      setMessage(result.message);
-      toast.success(`Message generated with ${result.model.provider}/${result.model.id}`);
+      // The CAS is the last guard: if the draft moved on (typing, an ABA edit,
+      // a newer run), the generated text is dropped instead of replacing the
+      // user's work — and no success is claimed for a result that did not land.
+      if (applyCommitDraftText(capturedOwner, base, result.message, lifetime)) {
+        toast.success(`Message generated with ${result.model.provider}/${result.model.id}`);
+      }
+      return;
+    }
+    // Cancelled or superseded: a silent drop, not a failure to report.
+    if (result.canceled) return;
+    // A Git operation that started during the run is a state warning, the same
+    // one the disabled control would have given.
+    if (result.blocked) {
+      toast.warning(result.error);
       return;
     }
     // The draft is the user's work, not the failed attempt's: never clear it.
@@ -127,11 +233,15 @@ export function CommitBox({ projectPath }: CommitBoxProps) {
 
   const startGeneration = (): void => {
     if (generating) {
-      void cancelCommitMessage(projectPath);
+      void cancelCommitMessage(ownerValue);
       return;
     }
     // A commit in flight owns the box; generating into it would race the click.
     if (busy) return;
+    if (blocked) {
+      toast.warning(liveBlockReason() ?? blockReason);
+      return;
+    }
     if (snapshot.staged.length === 0) {
       // Staged-only, like `/commit` and unlike `/commit -a`: never stage here.
       toast.warning("Stage the changes you want to commit first.");
@@ -147,6 +257,13 @@ export function CommitBox({ projectPath }: CommitBoxProps) {
 
   const submit = async (): Promise<void> => {
     if (busy) return;
+    const blockedReason = liveBlockReason();
+    if (blockedReason) {
+      // The operation notice above is the explanation; the click gets the same
+      // truthful sentence so a keyboard commit is not silently ignored.
+      toast.warning(blockedReason);
+      return;
+    }
     if (!readiness.canCommit) {
       // The box spends no row on advice (2026-10-30 project-scoped rail plan): a
       // permanent "Write a commit message" beside an empty textarea is noise in a
@@ -159,41 +276,81 @@ export function CommitBox({ projectPath }: CommitBoxProps) {
       if (!identity) setIdentityOpen(true);
       return;
     }
+    // Everything the operation needs to know about its origin is captured
+    // before the first await: the owner/destination, the exact text, its
+    // revision (for the success CAS) and the tab lifetime. A later switch,
+    // remount or close cannot redirect this commit or let it clear another
+    // owner's message.
+    const capturedOwner = ownerValue;
+    const submittedMessage = message;
+    const base = commitDraftSnapshot(capturedOwner);
+    const capturedAmend = amend;
+    const lifetime =
+      capturedOwner.kind === "tab" ? captureDraftLifetime(capturedOwner.tabId) : undefined;
     setBusy(true);
     try {
       // The label promised to stage first when nothing was staged yet.
       if (snapshot.staged.length === 0 && snapshot.changed.length > 0) {
-        const staged = await runGitAction(projectPath, {
+        const staged = await runGitAction(destination, {
           kind: "stage",
           paths: snapshot.changed.map((file) => file.path),
         });
         // A failed stage must not be followed by a commit of the old index.
         if (!staged.ok) return;
       }
-      const result = await runGitAction(projectPath, { kind: "commit", message, amend });
+      const result = await runGitAction(destination, {
+        kind: "commit",
+        message: submittedMessage,
+        amend: capturedAmend,
+      });
       if (result.ok) {
-        // A committed message belongs to the commit, not to the next one.
-        setMessage("");
-        setAmend(false);
+        // A committed message belongs to the commit, not to the next one. The
+        // CAS clears only this origin's message when it is still the text that
+        // was submitted; typing, an ABA edit or a newer owner keeps its draft.
+        // The lifetime fence makes this safe even after the box unmounted.
+        applyCommitDraftText(capturedOwner, base, "", lifetime);
+        if (mountedRef.current) {
+          setAmend(false);
+          amendRef.current = false;
+        }
       }
     } finally {
-      setBusy(false);
+      if (mountedRef.current) setBusy(false);
     }
   };
 
   const onAmendChange = async (next: boolean): Promise<void> => {
+    const blockedReason = liveBlockReason();
+    if (blockedReason) {
+      toast.warning(blockedReason);
+      return;
+    }
     setAmend(next);
+    amendRef.current = next;
     setOptionsOpen(false);
     if (!next) return;
-    const head = await loadHeadCommitMessage(projectPath);
-    if (head !== null) setMessage(head);
+    // The prefill is deferred and therefore may land after the box remounted,
+    // amend was released, or the user kept typing. Capture the origin and its
+    // revision, then apply only if all three still hold.
+    const capturedOwner = ownerValue;
+    const base = commitDraftSnapshot(capturedOwner);
+    const lifetime =
+      capturedOwner.kind === "tab" ? captureDraftLifetime(capturedOwner.tabId) : undefined;
+    const head = await loadHeadCommitMessage(destination);
+    if (!mountedRef.current || !amendRef.current) return;
+    if (head !== null) applyCommitDraftText(capturedOwner, base, head, lifetime);
   };
 
   const saveIdentity = async (): Promise<void> => {
     if (!consent || busy) return;
+    const blockedReason = liveBlockReason();
+    if (blockedReason) {
+      toast.warning(blockedReason);
+      return;
+    }
     setBusy(true);
     try {
-      const result = await runGitAction(projectPath, {
+      const result = await runGitAction(destination, {
         kind: "set-identity",
         name: name.trim(),
         email: email.trim(),
@@ -218,7 +375,24 @@ export function CommitBox({ projectPath }: CommitBoxProps) {
           placeholder="Commit message"
           rows={2}
           value={message}
-          onChange={(event) => setMessage(event.target.value)}
+          onChange={(event) => {
+            const value = event.target.value;
+            const selection = {
+              start: event.target.selectionStart ?? value.length,
+              end: event.target.selectionEnd ?? value.length,
+            };
+            // Text and selection are one owned draft; neither is local state,
+            // so a remount restores both and another tab can never see them.
+            writeCommitDraft(ownerValue, value);
+            setCommitDraftSelection(ownerValue, selection);
+          }}
+          onSelect={(event) => {
+            const element = event.currentTarget;
+            setCommitDraftSelection(ownerValue, {
+              start: element.selectionStart ?? 0,
+              end: element.selectionEnd ?? 0,
+            });
+          }}
           onKeyDown={(event) => {
             if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
               event.preventDefault();
@@ -238,14 +412,17 @@ export function CommitBox({ projectPath }: CommitBoxProps) {
             variant="ghost"
             data-testid="commit-generate"
             aria-label={generating ? "Cancel commit message generation" : "Generate commit message"}
+            // A commit in flight owns the box, and a cancellable run is never
+            // disabled: the second click is the abort. Without a live run, an
+            // operation blocks starting a new generation.
+            disabled={busy || (blocked && !generating)}
             title={
               generating
                 ? "Cancel the generation that is running"
-                : `Generate from staged changes (${modelLabel})`
+                : blocked
+                  ? blockReason
+                  : `Generate from staged changes (${modelLabel})`
             }
-            // A commit in flight owns the box, and a cancellable run is never
-            // disabled: the second click is the abort.
-            disabled={busy}
             onClick={startGeneration}
           >
             {generating ? (
@@ -276,7 +453,7 @@ export function CommitBox({ projectPath }: CommitBoxProps) {
       {/* In flow, never a portal: a popup in this 320 px column clips. */}
       {modelMenuOpen ? (
         <CommitModelMenu
-          projectPath={projectPath}
+          projectPath={destination}
           onClose={closeModelMenu}
           returnFocusTo={modelTrigger}
         />
@@ -335,6 +512,11 @@ export function CommitBox({ projectPath }: CommitBoxProps) {
           <RailMenuItem
             ariaLabel={identity ? "Change identity" : "Set identity"}
             onSelect={() => {
+              const blockedReason = liveBlockReason();
+              if (blockedReason) {
+                toast.warning(blockedReason);
+                return;
+              }
               setOptionsOpen(false);
               setIdentityOpen(true);
             }}
@@ -413,7 +595,9 @@ export function CommitBox({ projectPath }: CommitBoxProps) {
               size="sm"
               variant="secondary"
               type="submit"
-              disabled={!consent || name.trim().length === 0 || email.trim().length === 0 || busy}
+              disabled={
+                !consent || name.trim().length === 0 || email.trim().length === 0 || busy || blocked
+              }
             >
               Save identity
             </Button>

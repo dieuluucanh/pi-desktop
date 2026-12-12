@@ -3,6 +3,7 @@ import type { IpcDependencies } from "../../src/main/ipc";
 import { IPC } from "../../src/shared/ipc";
 import { DEFAULT_PREFS } from "../../src/shared/prefs";
 import type { SessionTabsEnvelope } from "../../src/shared/session-ipc";
+import type { WebTabBounds } from "../../src/shared/web-tabs";
 import type { ProjectsSnapshot } from "../../src/shared/projects";
 import { emptyGitSnapshot, type GitAction, type GitActionResult } from "../../src/shared/git";
 import {
@@ -51,6 +52,7 @@ interface Recording {
   sessionRequestCalls: { tabId: string; method: string; params?: unknown }[];
   attachmentCalls: { kind: string; senderId: number; arg?: unknown }[];
   tuiFocusCalls: { windowId: number; tabId: string | null }[];
+  webBounds: { tabId: string; bounds: WebTabBounds }[];
 }
 
 const OPEN_PROJECT = "/work/app";
@@ -295,12 +297,15 @@ async function register(recording: Recording): Promise<void> {
     },
     web: {
       open: async () => envelope(),
-      setBounds: () => true,
+      setBounds: (tabId, bounds) => {
+        recording.webBounds.push({ tabId, bounds });
+        return true;
+      },
       command: () => true,
       decideNavigation: () => true,
     },
     diagnostics: {
-      get: () => ({}) as never,
+      get: () => ({ web: { tabs: 0, liveViews: 0, limit: 0, views: [] } }) as never,
       export: async () => ({}) as never,
       save: async () => ({}) as never,
       record: () => true,
@@ -334,7 +339,17 @@ async function register(recording: Recording): Promise<void> {
       },
       log: async () => {
         recording.gitCalls.push({ kind: "log" });
-        return [];
+        return {
+          kind: "page" as const,
+          entries: [],
+          hasMore: false,
+          revision: "a".repeat(32),
+          tracking: {
+            headSha: null,
+            branchRef: null,
+            upstream: { state: "none" as const },
+          },
+        };
       },
       headMessage: async () => null,
       branches: async () => [],
@@ -466,10 +481,15 @@ async function register(recording: Recording): Promise<void> {
 }
 
 function invoke(channel: string, ...args: unknown[]): unknown {
+  return invokeWithEvent({}, channel, ...args);
+}
+
+/** Same as `invoke`, with a controllable IPC event (e.g. a zoomed sender). */
+function invokeWithEvent(event: unknown, channel: string, ...args: unknown[]): unknown {
   const handler = handlers.get(channel);
   if (!handler) throw new Error(`no handler for ${channel}`);
   // The first argument of a real `ipcMain.handle` callback is the event.
-  return handler({}, ...args);
+  return handler(event, ...args);
 }
 
 /** Delivers one `ipcMain.on` frame from a fake window, like a renderer send. */
@@ -492,6 +512,7 @@ beforeEach(async () => {
     sessionRequestCalls: [],
     attachmentCalls: [],
     tuiFocusCalls: [],
+    webBounds: [],
   };
   liveTabIds = ["t1"];
   retiredTabIds = new Set();
@@ -1171,5 +1192,50 @@ describe("extension TUI focus frames", () => {
     ];
     for (const payload of malformed) send(IPC.tuiFocus, 7, payload);
     expect(recording.tuiFocusCalls).toEqual([]);
+  });
+});
+
+describe("web:set-bounds conversion", () => {
+  const cssBounds = { x: 10.4, y: 20.6, width: 300.2, height: 200.9, visible: false };
+  const eventWithZoom = (getZoomFactor: unknown): unknown => ({
+    sender: { getZoomFactor: () => getZoomFactor },
+  });
+
+  it("converts sanitized CSS pixels to DIP with the sender's zoom", () => {
+    const cases = [
+      [0.9, { x: 9, y: 19, width: 270, height: 181 }],
+      [1, { x: 10, y: 21, width: 300, height: 201 }],
+      [2, { x: 20, y: 42, width: 600, height: 402 }],
+    ] as const;
+    for (const [factor, expected] of cases) {
+      expect(invokeWithEvent(eventWithZoom(factor), IPC.webSetBounds, "t1", cssBounds)).toBe(true);
+      expect(recording.webBounds.at(-1)).toEqual({
+        tabId: "t1",
+        bounds: { ...expected, visible: false },
+      });
+    }
+  });
+
+  it("falls back to zoom 1 without a usable sender", () => {
+    for (const event of [{}, null, eventWithZoom(Number.NaN)]) {
+      expect(invokeWithEvent(event, IPC.webSetBounds, "t1", cssBounds)).toBe(true);
+      expect(recording.webBounds.at(-1)?.bounds).toEqual({
+        x: 10,
+        y: 21,
+        width: 300,
+        height: 201,
+        visible: false,
+      });
+    }
+  });
+
+  it("still refuses a malformed rectangle or an unknown tab", () => {
+    expect(() => invokeWithEvent(eventWithZoom(0.9), IPC.webSetBounds, "t1", { x: 0 })).toThrow(
+      /bounds rectangle/,
+    );
+    expect(() =>
+      invokeWithEvent(eventWithZoom(0.9), IPC.webSetBounds, "missing", cssBounds),
+    ).toThrow();
+    expect(recording.webBounds).toEqual([]);
   });
 });

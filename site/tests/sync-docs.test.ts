@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { unified } from "unified";
 import remarkParse from "remark-parse";
@@ -19,11 +19,32 @@ const packageJson = JSON.parse(readFileSync(join(DEFAULT_REPO_ROOT, "package.jso
 };
 const currentVersion = packageJson.version;
 
+/** Every Markdown source under docs/, repo-relative with forward slashes. */
+function docsSources(dir = join(DEFAULT_REPO_ROOT, "docs"), prefix = ""): string[] {
+  return readdirSync(join(dir, prefix), { withFileTypes: true })
+    .flatMap((entry) => {
+      const relative = prefix ? `${prefix}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) return docsSources(dir, relative);
+      return entry.name.endsWith(".md") ? [`docs/${relative}`] : [];
+    })
+    .sort((left, right) => left.localeCompare(right));
+}
+
 describe("docs sync", () => {
   it("maps every docs source and keeps the release routes dotted", () => {
     const manifest = syncDocs({ validate: true });
-    expect(manifest.docs).toHaveLength(55);
-    expect(manifest.releases).toHaveLength(18);
+    const sources = docsSources();
+    const releaseVersions = sources
+      .map((source) => /^docs\/releases\/v(.+)\.md$/.exec(source)?.[1])
+      .filter((version): version is string => version !== undefined)
+      .sort((left, right) => {
+        const [aMajor = 0, aMinor = 0, aPatch = 0] = left.split(".").map(Number);
+        const [bMajor = 0, bMinor = 0, bPatch = 0] = right.split(".").map(Number);
+        return bMajor - aMajor || bMinor - aMinor || bPatch - aPatch;
+      });
+    // Every source is mapped exactly once, so a new doc cannot hide behind a
+    // stale count.
+    expect(manifest.docs.map((doc: { source: string }) => doc.source)).toEqual(sources);
     expect(manifest.version).toBe(currentVersion);
     expect(manifest.docs.map((doc: { route: string }) => doc.route)).toEqual(
       expect.arrayContaining([
@@ -33,28 +54,13 @@ describe("docs sync", () => {
         `/releases/v${currentVersion}/`,
       ]),
     );
+    // Releases are the v*.md subset, newest first, each on its dotted route.
     expect(manifest.releases.map((release: { version: string | null }) => release.version)).toEqual(
-      [
-        currentVersion,
-        "0.11.0",
-        "0.10.1",
-        "0.10.0",
-        "0.9.0",
-        "0.8.2",
-        "0.8.1",
-        "0.8.0",
-        "0.7.3",
-        "0.7.2",
-        "0.7.1",
-        "0.7.0",
-        "0.6.0",
-        "0.5.0",
-        "0.4.0",
-        "0.3.0",
-        "0.2.0",
-        "0.1.0",
-      ],
+      releaseVersions,
     );
+    for (const release of manifest.releases as Array<{ version: string; route: string }>) {
+      expect(release.route).toBe(`/releases/v${release.version}/`);
+    }
   });
 
   it("routes docs README to /docs/ and keeps the source for edit links", () => {

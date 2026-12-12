@@ -1,7 +1,11 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it } from "vitest";
 
 import { useAppStore, type AppStateShape } from "../../src/renderer/src/state/app-store";
+import {
+  createComposerDraft,
+  withDraftSelection,
+} from "../../src/renderer/src/session/composer-draft";
 import { beginTabDrag } from "../../src/renderer/src/state/tab-drag-session";
 import { WorkspaceView } from "../../src/renderer/src/views/WorkspaceView";
 import { DEFAULT_PREFS } from "../../src/shared/prefs";
@@ -186,6 +190,40 @@ describe("workspace view", () => {
     await waitFor(() =>
       expect(screen.getByTestId("workspace-view")).toHaveAttribute("data-grid-mode", "grid"),
     );
+  });
+
+  it("remounts a reassigned pane's composer for the newly assigned tab", () => {
+    setup("two", ["swap-1", "swap-2"], { prefix: "swap" });
+    useAppStore.setState((state) => ({
+      prefs: {
+        ...state.prefs,
+        drafts: { "swap-1": "first", "swap-3": "third" },
+      },
+      composerDrafts: {
+        "swap-1": withDraftSelection(createComposerDraft("first"), { start: 2, end: 2 }),
+        "swap-3": withDraftSelection(createComposerDraft("third"), { start: 0, end: 5 }),
+      },
+    }));
+    const { rerender } = render(<WorkspaceView />);
+    expect((screen.getAllByLabelText("Prompt")[0] as HTMLTextAreaElement).value).toBe("first");
+
+    // A pane reassignment reuses the same `TabSurface` slot; the composer is
+    // keyed by tab id, so it remounts for the tab now in that pane.
+    act(() => {
+      useAppStore.setState((state) => ({
+        activeTabId: "swap-3",
+        prefs: {
+          ...state.prefs,
+          grid: { ...state.prefs.grid, panes: ["swap-3", "swap-2"] },
+        },
+      }));
+    });
+    rerender(<WorkspaceView />);
+
+    const pane = screen.getAllByLabelText("Prompt")[0] as HTMLTextAreaElement;
+    expect(pane.value).toBe("third");
+    expect([pane.selectionStart, pane.selectionEnd]).toEqual([0, 5]);
+    expect(pane).not.toHaveFocus();
   });
 
   it("renders Welcome when nothing is open", () => {

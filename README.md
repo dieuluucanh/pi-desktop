@@ -5,22 +5,21 @@
 [Website](https://dieuluucanh.github.io/pi-desktop/) ·
 [Installation](https://dieuluucanh.github.io/pi-desktop/#installation) ·
 [Documentation](https://dieuluucanh.github.io/pi-desktop/docs/) ·
-[Release notes](https://dieuluucanh.github.io/pi-desktop/releases/v0.12.0/)
+[Release notes](https://dieuluucanh.github.io/pi-desktop/releases/v0.13.0/)
 
 A desktop app for the [Pi coding agent](https://pi.dev) — no terminal, no global
 installs. Projects, sessions, chat, providers, models, extensions, packages,
 skills, themes and settings are managed through a UI, using the **same
 `~/.pi/agent` profile as terminal Pi**, so the two are interchangeable.
 
-> **Status:** v0.12.0 — the eleventh public release, a workspace and extension release.
-> Managed file attachments and document extraction; the generic extension contribution
-> contract, related sessions and the experimental Orchestrator; one working bar with a
-> mode cycle; prompt refinement; a full-width editor, rail scroll memory and native
-> commit-message generation; and session-reliability fixes. The bundled Pi SDK is 1.7.0
-> and the bundled Workflow is 0.17.5. Windows, Linux and macOS installers are built and
-> published from CI on a version tag; Windows is the primary artefact, macOS and Linux
-> are beta, and builds are unsigned. Known limitations and the deferred backlog are
-> recorded in [docs/releases/v0.12.0.md](docs/releases/v0.12.0.md) and
+> **Status:** v0.13.0 (prepared, not yet published) — the twelfth public release, a
+> workflow, source-control and reliability release. Composer and commit drafts, fenced
+> prompt refinement, the expanded Git rail with a paginated commit graph, zoom-aware
+> web-tab bounds, a fixed-height session footer and extension-aware status dots. The
+> bundled Pi SDK is 1.7.0 and the bundled Workflow is 0.21.0. Windows, Linux and macOS
+> installers are built and published from CI on a version tag; Windows is the primary
+> artefact, macOS and Linux are beta, and builds are unsigned. Known limitations and the deferred backlog are
+> recorded in [docs/releases/v0.13.0.md](docs/releases/v0.13.0.md) and
 > [docs/product/backlog.md](docs/product/backlog.md).
 >
 > **Pi for Office is an optional integration.** It installs from Extensions →
@@ -92,8 +91,17 @@ there.
 ```bash
 npm ci
 npm run runtime:fetch      # bundled Node + npm + shims (~37 MB, not committed)
-npm run dev                # Electron + watch builds; renderer dev server on 127.0.0.1:5273
+npm run dev                # isolated Desktop + Pi data; renderer on 127.0.0.1:5273
 ```
+
+For ordinary UI testing with your existing settings/authentication/extensions,
+use `npm run dev:shared-agent` instead. It retains private development Desktop
+state but **shares the writable `~/.pi/agent` profile**, including sessions. Never
+open the same session in stable and dev apps; use fully isolated `npm run dev`
+for migrations, package management and destructive tests. Run one dev instance
+at a time. Neither mode copies production Desktop layout. See
+[Safe self-development](CONTRIBUTING.md#safe-self-development) for data paths and
+process-cleanup rules.
 
 Gates (run before every commit; CI runs the same set):
 

@@ -33,6 +33,7 @@ import type {
   ComposerControlDescriptor,
   ComposerOperationDerived,
 } from "../../../shared/composer-operation";
+import { WORKFLOW_PUBLIC_COMMAND } from "../../../shared/workflow-bundle";
 import type { ComposerSendRefusalReason } from "./composer-send";
 
 /** One resolved `/command` invocation, as the host advertised it. */
@@ -43,6 +44,18 @@ export interface ComposerCommandTransformInput {
   argument: string;
   /** The resolved command's source (`extension`, `prompt`, `skill`, …). */
   source?: string;
+  /**
+   * True only for the staged built-in's own public command when this Desktop
+   * failed to negotiate the structured path. The store computes it from live
+   * owner and command provenance; the router never infers it from a name.
+   */
+  unsupportedRefineCommand?: boolean;
+  /**
+   * True when the typed name is the built-in's public command but live
+   * provenance proves a different command. It must not borrow the built-in's
+   * control — the foreign command keeps its own routing.
+   */
+  foreignRefineCommand?: boolean;
   /** The projected composer controls for this tab/composer. */
   controls: readonly ComposerControlDescriptor[];
   operation: ComposerOperationDerived;
@@ -83,6 +96,22 @@ export function planComposerCommandTransform(
   // name happens to match an advertised command.
   if (input.source !== "extension") return { kind: "not-transform" };
 
+  // The staged built-in is the one command Desktop must not run through the
+  // legacy editor path: without a negotiated control that path reports a false
+  // draft conflict and sends the task to the model. The flag is computed from
+  // live owner/source provenance by the store, never from a bare name; the name
+  // guard keeps collision-suffixed invitations on their existing route.
+  if (input.foreignRefineCommand === true && input.name === WORKFLOW_PUBLIC_COMMAND) {
+    return { kind: "not-transform" };
+  }
+  if (input.unsupportedRefineCommand === true && input.name === WORKFLOW_PUBLIC_COMMAND) {
+    return {
+      kind: "refuse",
+      reason: "unsupported-host",
+      hint: "Refine prompt is unavailable in this host — the draft was left unchanged and nothing was sent",
+    };
+  }
+
   const matches = matchComposerTransformCommand(input.controls, input.name);
   if (matches.length === 0) return { kind: "not-transform" };
   if (matches.length > 1) {
@@ -115,7 +144,7 @@ export function planComposerCommandTransform(
     };
   }
 
-  if (operation.isRunning || operation.isAwaitingInput || operation.hasCandidate) {
+  if (operation.isRunning || operation.isAwaitingInput) {
     return {
       kind: "refuse",
       reason: "active-operation",

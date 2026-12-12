@@ -106,6 +106,14 @@ describe("SDK attachment submission associations", () => {
       message: h.message,
     });
     expect(findPersistedUserEntry(h.session, 1, h.message)).toBeNull();
+    // A trusted extension may replace the message object before persistence;
+    // the delivered content still identifies the entry.
+    const rewritten = { role: "user", content: [{ type: "text", text: h.text }] };
+    h.entries[0] = { type: "message", id: "user-entry-1", message: rewritten };
+    expect(findPersistedUserEntry(h.session, 0, h.message)).toBeNull();
+    expect(
+      findPersistedUserEntry(h.session, 0, h.message, { text: h.text, images: [] }),
+    ).toMatchObject({ id: "user-entry-1", message: rewritten });
     expect(h.association).toMatchObject({
       associationEntryId: "association-entry-1",
       metadata: {
@@ -117,6 +125,28 @@ describe("SDK attachment submission associations", () => {
       },
     });
     expect(readAttachmentSubmissionAssociations(h.session)).toEqual([h.association]);
+  });
+
+  it("falls back to the only new user entry when a rewrite changes object and text", () => {
+    const h = fixture();
+    h.entries[0] = {
+      type: "message",
+      id: "user-entry-1",
+      message: { role: "user", content: [{ type: "text", text: "rewritten beyond recognition" }] },
+    };
+    expect(
+      findPersistedUserEntry(h.session, 0, h.message, { text: h.text, images: [] }),
+    ).toMatchObject({ id: "user-entry-1" });
+
+    // A second new user entry makes the fallback ambiguous.
+    h.entries.push({
+      type: "message",
+      id: "user-entry-2",
+      message: { role: "user", content: [{ type: "text", text: "a second prompt" }] },
+    });
+    expect(
+      findPersistedUserEntry(h.session, 0, h.message, { text: h.text, images: [] }),
+    ).toBeNull();
   });
 
   it("rejects a persisted user entry whose text structure no longer matches the association", () => {

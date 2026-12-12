@@ -21,6 +21,12 @@ import * as path from "node:path";
 
 export type ExistingPathKind = "file" | "directory";
 
+export function fileErrorCode(error: unknown): string | null {
+  if (!error || typeof error !== "object") return null;
+  const code = (error as { code?: unknown }).code;
+  return typeof code === "string" ? code : null;
+}
+
 export interface FsPort {
   readTextFile(target: string): Promise<string | null>;
   writeTextFile(target: string, contents: string): Promise<void>;

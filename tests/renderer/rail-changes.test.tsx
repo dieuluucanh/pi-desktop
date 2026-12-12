@@ -1,4 +1,4 @@
-import { render, screen, within } from "@testing-library/react";
+import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ChangesSection } from "../../src/renderer/src/rail/ChangesSection";
@@ -47,6 +47,7 @@ function snapshot(overrides: Partial<GitSnapshot> = {}): GitSnapshot {
       behind: 0,
       remotes: [],
       identity: { name: "Ada", email: "ada@example.com", source: "global" },
+      operation: null,
     },
     ...overrides,
   };
@@ -126,6 +127,33 @@ describe("grouping", () => {
     expect(screen.getByTestId("changes-group-staged")).toHaveTextContent("1");
     expect(screen.getByTestId("changes-group-changed")).toHaveTextContent("Changes");
     expect(screen.getByTestId("changes-group-changed")).toHaveTextContent("2");
+  });
+
+  it("shows unmerged paths once in a Conflicts group and counts them", () => {
+    seed(
+      snapshot({
+        changed: [file("src/b.ts")],
+        conflicts: [file("src/a.ts", { status: "conflicted", staged: false, unstaged: false })],
+        conflictCount: 1,
+      }),
+    );
+    render(<ChangesSection projectPath={PROJECT} />);
+
+    expect(screen.getByTestId("changes-group-conflicts")).toHaveTextContent("Conflicts");
+    expect(screen.getByTestId("changes-group-conflicts")).toHaveTextContent("1");
+    // The conflict is not duplicated into the ordinary Changes group, and the
+    // header counts it exactly once (one conflict + one ordinary change).
+    expect(
+      within(screen.getByTestId("changes-group-changed")).queryByTestId("change-row-src/a.ts"),
+    ).not.toBeInTheDocument();
+    expect(screen.getByTestId("changes-count")).toHaveTextContent("2");
+  });
+
+  it("never looks clean when only a conflict without a row remains", () => {
+    seed(snapshot({ conflictCount: 3 }));
+    render(<ChangesSection projectPath={PROJECT} />);
+    expect(screen.queryByTestId("changes-group-conflicts")).not.toBeInTheDocument();
+    expect(screen.getByTestId("changes-count")).toHaveTextContent("3");
   });
 
   it("omits a group that has no files", () => {
@@ -274,6 +302,63 @@ describe("per-file actions", () => {
     ]);
   });
 
+  it("offers a read-only diff notice, Open and a deliberate conflict stage on a conflict row", () => {
+    seed(
+      snapshot({
+        conflicts: [file("src/a.ts", { status: "conflicted", staged: false, unstaged: false })],
+        conflictCount: 1,
+      }),
+    );
+    render(<ChangesSection projectPath={PROJECT} />);
+
+    const row = screen.getByTestId("change-row-src/a.ts");
+    // The path opens the conflict notice (a working-tree read); no ordinary
+    // stage/unstage/discard appears beside it.
+    expect(buttonNames(row)).toEqual(["src/a.ts", "Open src/a.ts", "Stage conflict in src/a.ts"]);
+    expect(within(row).queryByRole("button", { name: "Stage src/a.ts" })).not.toBeInTheDocument();
+    expect(
+      within(row).queryByRole("button", { name: "Discard changes in src/a.ts" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("requests the conflict notice as a working-tree diff when the row is clicked", async () => {
+    seed(
+      snapshot({
+        conflicts: [file("src/a.ts", { status: "conflicted", staged: false, unstaged: false })],
+        conflictCount: 1,
+      }),
+    );
+    render(<ChangesSection projectPath={PROJECT} />);
+
+    await userEvent.click(screen.getByRole("button", { name: "src/a.ts" }));
+    expect(handles.gitCalls.filter((call) => call.kind === "diff")).toEqual([
+      { kind: "diff", projectPath: PROJECT, payload: { path: "src/a.ts" } },
+    ]);
+  });
+
+  it("suppresses Open for a conflict whose work-tree file is gone", () => {
+    seed(
+      snapshot({
+        conflicts: [
+          file("gone.ts", {
+            status: "conflicted",
+            staged: false,
+            unstaged: false,
+            worktreeMissing: true,
+          }),
+        ],
+        conflictCount: 1,
+      }),
+    );
+    render(<ChangesSection projectPath={PROJECT} />);
+    // No Open (there is no working-tree file), but the conflict note is still
+    // reachable — it is a read, and the deletion is part of the story.
+    expect(buttonNames(screen.getByTestId("change-row-gone.ts"))).toEqual([
+      "gone.ts",
+      "Stage conflict in gone.ts",
+    ]);
+  });
+
   it("does not offer a discard on a staged-only row", () => {
     seed(snapshot({ staged: [file("src/a.ts", { staged: true, unstaged: false })] }));
     render(<ChangesSection projectPath={PROJECT} />);
@@ -296,6 +381,22 @@ describe("group actions", () => {
     });
   });
 
+  it("stages only the regular changes when conflicts are present", async () => {
+    seed(
+      snapshot({
+        changed: [file("a.ts")],
+        conflicts: [file("conflict.ts", { status: "conflicted" })],
+        conflictCount: 1,
+      }),
+    );
+    render(<ChangesSection projectPath={PROJECT} />);
+
+    await userEvent.click(screen.getByRole("button", { name: "Stage all" }));
+
+    // The ordinary bulk action never includes an unmerged path.
+    expect(lastAction()?.payload).toEqual({ kind: "stage", paths: ["a.ts"] });
+  });
+
   it("unstages every staged file", async () => {
     seed(
       snapshot({
@@ -310,6 +411,83 @@ describe("group actions", () => {
       kind: "unstage",
       paths: ["a.ts", "b.ts"],
     });
+  });
+});
+
+describe("conflict staging", () => {
+  function seedConflict(overrides: Partial<GitFileEntry> = {}): void {
+    seed(
+      snapshot({
+        conflicts: [
+          file("src/a.ts", {
+            status: "conflicted",
+            staged: false,
+            unstaged: false,
+            ...overrides,
+          }),
+        ],
+        conflictCount: 1,
+      }),
+    );
+  }
+
+  it("asks before staging the current contents", async () => {
+    seedConflict();
+    render(<ChangesSection projectPath={PROJECT} />);
+
+    await userEvent.click(screen.getByRole("button", { name: "Stage conflict in src/a.ts" }));
+
+    expect(handles.gitCalls.some((call) => call.kind === "action")).toBe(false);
+    expect(screen.getByTestId("confirm-dialog")).toHaveTextContent(/current contents/i);
+    expect(screen.getByTestId("confirm-dialog")).toHaveTextContent(/does not choose a side/i);
+  });
+
+  it("dispatches the explicit conflict stage on confirmation", async () => {
+    seedConflict();
+    render(<ChangesSection projectPath={PROJECT} />);
+
+    await userEvent.click(screen.getByRole("button", { name: "Stage conflict in src/a.ts" }));
+    await userEvent.click(screen.getByRole("button", { name: "Stage conflict" }));
+
+    expect(lastAction()?.payload).toEqual({ kind: "stage-conflict", path: "src/a.ts" });
+  });
+
+  it("cancels without dispatching", async () => {
+    seedConflict();
+    render(<ChangesSection projectPath={PROJECT} />);
+
+    await userEvent.click(screen.getByRole("button", { name: "Stage conflict in src/a.ts" }));
+    await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+
+    expect(handles.gitCalls.some((call) => call.kind === "action")).toBe(false);
+    expect(screen.queryByTestId("confirm-dialog")).not.toBeInTheDocument();
+  });
+
+  it("records a deletion when the work-tree file is gone", async () => {
+    seedConflict({ worktreeMissing: true });
+    render(<ChangesSection projectPath={PROJECT} />);
+
+    await userEvent.click(screen.getByRole("button", { name: "Stage conflict in src/a.ts" }));
+    expect(screen.getByTestId("confirm-dialog")).toHaveTextContent(/deletion/i);
+    await userEvent.click(screen.getByRole("button", { name: "Record deletion" }));
+
+    expect(lastAction()?.payload).toEqual({ kind: "stage-conflict", path: "src/a.ts" });
+  });
+
+  it("drops a confirmation when the snapshot changes underneath it", async () => {
+    seedConflict();
+    render(<ChangesSection projectPath={PROJECT} />);
+    await userEvent.click(screen.getByRole("button", { name: "Stage conflict in src/a.ts" }));
+
+    // A new snapshot is a new truth: the old confirmation is no longer valid.
+    act(() => {
+      useAppStore.setState({
+        git: { [PROJECT]: snapshot({ conflicts: [], conflictCount: 0 }) },
+      });
+    });
+
+    expect(screen.queryByTestId("confirm-dialog")).not.toBeInTheDocument();
+    expect(handles.gitCalls.some((call) => call.kind === "action")).toBe(false);
   });
 });
 
@@ -409,14 +587,24 @@ describe("empty states", () => {
     expect(screen.getByTestId("changes-empty")).toHaveTextContent("Bare repository");
   });
 
-  it("explains an in-flight git operation", () => {
+  it("explains a status read failure and offers a retry, never Initialize", () => {
     seed({
-      ...emptyGitSnapshot(PROJECT, "operation_in_progress"),
-      message: "a rebase is in progress",
+      ...emptyGitSnapshot(PROJECT, "status_failed"),
+      message: "fatal: Unable to create index.lock: File exists.",
+      statusError: {
+        code: "index_locked",
+        message: "fatal: Unable to create index.lock: File exists.",
+        fix: "Close the other git process.",
+        recoverable: true,
+      },
     });
     render(<ChangesSection projectPath={PROJECT} />);
-    expect(screen.getByTestId("changes-empty")).toHaveTextContent("Git is busy");
-    expect(screen.getByTestId("changes-empty")).toHaveTextContent(/rebase/);
+    expect(screen.getByTestId("changes-empty")).toHaveTextContent(
+      "Git could not read this repository",
+    );
+    expect(screen.getByTestId("changes-empty")).toHaveTextContent(/index\.lock/);
+    expect(screen.getByTestId("changes-retry")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Initialize repository" })).not.toBeInTheDocument();
   });
 
   it("explains a git timeout without offering init", () => {
@@ -428,6 +616,7 @@ describe("empty states", () => {
     expect(screen.getByTestId("changes-empty")).toHaveTextContent("Git did not answer");
     expect(screen.getByTestId("changes-empty")).toHaveTextContent(/did not answer within 10 s/);
     expect(screen.queryByRole("button", { name: "Initialize repository" })).not.toBeInTheDocument();
+    expect(screen.getByTestId("changes-retry")).toBeInTheDocument();
   });
 
   it("explains a missing folder", () => {
@@ -652,5 +841,78 @@ describe("collapsible groups", () => {
       header.compareDocumentPosition(firstGroup) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
     expect(header.className).not.toContain("gap-1");
+  });
+});
+
+describe("the operation read-only gate", () => {
+  function operating(overrides: Partial<GitSnapshot> = {}): GitSnapshot {
+    return snapshot({
+      repo: { ...snapshot().repo!, operation: "merge" },
+      staged: [file("src/staged.ts", { staged: true, unstaged: false })],
+      changed: [file("src/a.ts")],
+      ...overrides,
+    });
+  }
+
+  it("disables every file and group write while keeping rows readable", () => {
+    seed(operating());
+    render(<ChangesSection projectPath={PROJECT} />);
+
+    expect(screen.getByTestId("change-path-src/a.ts")).toHaveTextContent("src/a.ts");
+    expect(screen.getByRole("button", { name: "Stage src/a.ts" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Discard changes in src/a.ts" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Unstage src/staged.ts" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Stage all" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Unstage all" })).toBeDisabled();
+    expect(lastAction()).toBeUndefined();
+  });
+
+  it("closes a discard confirmation when the operation state changes", async () => {
+    seed(snapshot({ changed: [file("src/a.ts")] }));
+    render(<ChangesSection projectPath={PROJECT} />);
+
+    await userEvent.click(screen.getByRole("button", { name: "Discard changes in src/a.ts" }));
+    expect(screen.getByTestId("confirm-dialog")).toBeInTheDocument();
+
+    act(() => {
+      useAppStore.setState({ git: { [PROJECT]: operating() } });
+    });
+    expect(screen.queryByTestId("confirm-dialog")).not.toBeInTheDocument();
+
+    // A recovered snapshot is a new read; the old confirmation stays closed.
+    act(() => {
+      useAppStore.setState({
+        git: { [PROJECT]: snapshot({ changed: [file("src/a.ts")] }) },
+      });
+    });
+    expect(screen.queryByTestId("confirm-dialog")).not.toBeInTheDocument();
+    expect(lastAction()).toBeUndefined();
+  });
+
+  it("does not carry a discard confirmation to another project", async () => {
+    const other = "/work/other";
+    const value = snapshot({ changed: [file("src/a.ts")] });
+    const otherValue: GitSnapshot = {
+      ...value,
+      projectPath: other,
+      repo: { ...value.repo!, root: other, gitDir: `${other}/.git` },
+    };
+    seed(value);
+    useAppStore.setState({ git: { [PROJECT]: value, [other]: otherValue } });
+
+    const { rerender } = render(<ChangesSection projectPath={PROJECT} />);
+    await userEvent.click(screen.getByRole("button", { name: "Discard changes in src/a.ts" }));
+    expect(screen.getByTestId("confirm-dialog")).toBeInTheDocument();
+
+    rerender(<ChangesSection projectPath={other} />);
+    expect(screen.queryByTestId("confirm-dialog")).not.toBeInTheDocument();
+    expect(lastAction()).toBeUndefined();
+  });
+
+  it("still opens a normal file diff while blocked", async () => {
+    seed(operating());
+    render(<ChangesSection projectPath={PROJECT} />);
+    await userEvent.click(screen.getByTestId("change-path-src/a.ts"));
+    expect(handles.gitCalls.some((call) => call.kind === "diff")).toBe(true);
   });
 });

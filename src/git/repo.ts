@@ -13,8 +13,13 @@
  * of them are bounded by the runner's timeouts.
  */
 
-import type { GitIdentity, GitRepoInfo, GitUnavailableReason } from "../shared/git";
-import type { GitRunner } from "./runner";
+import type {
+  GitIdentity,
+  GitRepoInfo,
+  GitRepoOperation,
+  GitUnavailableReason,
+} from "../shared/git";
+import type { GitResult, GitRunner } from "./runner";
 import { GIT_STATUS_TIMEOUT_MS } from "./runner";
 
 /** One probe's outcome, so the caller can tell "no answer" from "empty answer". */
@@ -23,12 +28,37 @@ export interface RepoProbe {
   gitDir: string;
 }
 
+/** The kind of filesystem entry an injected metadata probe observed. */
+export type GitMetadataKind = "file" | "directory" | "other";
+
+/**
+ * Injected per-work-tree metadata probe. Resolves the entry kind, or `null` when
+ * the path is confirmed absent. A permission or I/O failure rejects, and the
+ * operation probe turns that into `unknown` instead of dropping it or inventing
+ * a marker. Main supplies the only `stat`-backed adapter; the engine stays
+ * filesystem-free (AGENTS rule 2).
+ */
+export type GitMetadataProbe = (target: string) => Promise<GitMetadataKind | null>;
+
 export interface RepoReadResult {
   available: boolean;
   reason?: GitUnavailableReason;
-  repo?: GitRepoInfo;
+  /**
+   * The repository facts discovery could verify. Operation state is deliberately
+   * absent: discovery never reads markers (row 1), so the caller publishes it
+   * after its own separate probe.
+   */
+  repo?: Omit<GitRepoInfo, "operation" | "historyRefsKey">;
   /** A raw git message for Diagnostics; the rail uses `reason` instead. */
   detail?: string;
+  /** The work-tree root, even when a confirmed operation made the repo unavailable. */
+  root?: string;
+  /**
+   * The per-work-tree Git directory when `rev-parse` resolved it, else `null`.
+   * Never a guessed `<root>/.git`; callers that need markers must treat `null`
+   * as unverifiable instead of probing the common directory.
+   */
+  gitDir?: string | null;
 }
 
 export interface ReadRepoOptions {
@@ -86,26 +116,7 @@ export async function readRepo(
     return { available: false, reason: "bare_repo" };
   }
 
-  const gitDirResult = await runner.run(root, ["rev-parse", "--absolute-git-dir"], {
-    timeoutMs,
-  });
-  // `--absolute-git-dir` is modern git; a very old binary falls back to the
-  // relative `--git-dir`, which is still a usable path for Diagnostics.
-  const gitDir =
-    gitDirResult.code === 0 && line(gitDirResult.stdout)
-      ? (line(gitDirResult.stdout) as string)
-      : ((line(gitDirResult.stdout) ?? `${root}/.git`) as string);
-
-  // An in-flight merge/rebase/cherry-pick makes several actions fail with a
-  // confusing message; telling the user up front is kinder.
-  const operation = await detectOperation(runner, gitDir, options.pathKind, timeoutMs);
-  if (operation) {
-    return {
-      available: false,
-      reason: "operation_in_progress",
-      detail: `${operation} in progress`,
-    };
-  }
+  const gitDir = await resolveGitDir(runner, root, timeoutMs);
 
   const [branchResult, headResult, upstreamResult, remoteResult, identity] = await Promise.all([
     runner.run(root, ["symbolic-ref", "--short", "HEAD"], { timeoutMs }),
@@ -148,7 +159,7 @@ export async function readRepo(
     available: true,
     repo: {
       root,
-      gitDir,
+      gitDir: gitDir ?? root,
       branch,
       head,
       detached: branch === null && head !== null,
@@ -159,43 +170,146 @@ export async function readRepo(
       remotes,
       identity,
     },
+    root,
+    gitDir,
   };
 }
 
+/** The absolute path shape git can print on either platform. */
+function isAbsolutePath(value: string): boolean {
+  return value.startsWith("/") || value.startsWith("\\\\") || /^[a-zA-Z]:[\\/]/.test(value);
+}
+
+/** Joins a git-relative marker onto an absolute Git directory. */
+function joinGitPath(base: string, relative: string): string {
+  const separator = base.includes("\\") && !base.includes("/") ? "\\" : "/";
+  const root = base.replace(/[\\/]+$/, "");
+  return `${root}${separator}${relative.split("/").join(separator)}`;
+}
+
 /**
- * Which long-running git operation is in progress, if any. Each one leaves a
- * marker inside the git directory: a file for a merge/cherry-pick/revert, a
- * directory for a rebase. `rev-parse --git-path` resolves the marker correctly
- * for a linked worktree too (where it lives outside the main `.git`).
- *
- * Without an injected folder probe the check is skipped rather than guessed:
- * claiming an operation is in progress when it is not would disable the rail.
+ * True only for the old-git error shape that means `--absolute-git-dir` is not
+ * supported. Any other failure (a timeout, a bad repository) must not fall back
+ * to `--git-dir`, because that would guess a layout we could not verify.
  */
-async function detectOperation(
+function absoluteGitDirUnsupported(result: GitResult): boolean {
+  return (
+    /absolute-git-dir/i.test(result.stderr) &&
+    /unknown option|unrecognized option|invalid option|not a git command/i.test(result.stderr)
+  );
+}
+
+/**
+ * Resolves the actual per-work-tree Git directory. `--absolute-git-dir` is the
+ * modern form; a checked `--git-dir` fallback covers an old binary and is
+ * resolved against the invocation directory (`root`, the work-tree top level).
+ * Returns `null` instead of guessing `<root>/.git`, because a linked worktree's
+ * markers live somewhere else entirely.
+ */
+export async function resolveGitDir(
   runner: GitRunner,
-  gitDir: string,
-  pathKind: ReadRepoOptions["pathKind"],
-  timeoutMs: number,
+  root: string,
+  timeoutMs: number = GIT_STATUS_TIMEOUT_MS,
 ): Promise<string | null> {
-  if (!pathKind) return null;
-  const markers: ReadonlyArray<{ name: string; label: string }> = [
-    { name: "MERGE_HEAD", label: "a merge" },
-    { name: "rebase-merge", label: "a rebase" },
-    { name: "rebase-apply", label: "a rebase" },
-    { name: "CHERRY_PICK_HEAD", label: "a cherry-pick" },
-    { name: "REVERT_HEAD", label: "a revert" },
-  ];
-  for (const marker of markers) {
-    const resolved = await runner.run(
-      gitDir,
-      ["rev-parse", "--path-format=absolute", "--git-path", marker.name],
-      { timeoutMs },
-    );
-    const target = resolved.code === 0 ? line(resolved.stdout) : null;
-    if (!target) continue;
-    if ((await pathKind(target)) !== null) return marker.label;
+  const absolute = await runner.run(root, ["rev-parse", "--absolute-git-dir"], { timeoutMs });
+  if (absolute.missing || absolute.timedOut) return null;
+  if (absolute.code === 0) {
+    const value = line(absolute.stdout);
+    // An old git can echo the unknown option back on exit 0 (`rev-parse` treats
+    // it as a path). Treat that, an empty answer and a relative answer as an
+    // unsupported absolute option, not as a usable Git directory.
+    if (value && value !== "--absolute-git-dir" && isAbsolutePath(value)) return value;
+  } else if (!absoluteGitDirUnsupported(absolute)) {
+    // A real permission/layout failure cannot be repaired by guessing a
+    // `--git-dir` answer, so it stays unverified.
+    return null;
   }
-  return null;
+
+  const relative = await runner.run(root, ["rev-parse", "--git-dir"], { timeoutMs });
+  if (relative.code !== 0) return null;
+  const value = line(relative.stdout);
+  if (!value || value === "--git-dir") return null;
+  return isAbsolutePath(value) ? value : joinGitPath(root, value);
+}
+
+/** The fixed per-work-tree markers, in precedence order. */
+const OPERATION_MARKERS: ReadonlyArray<{
+  name: string;
+  kind: GitMetadataKind;
+  operation: Exclude<GitRepoOperation, "unknown">;
+}> = [
+  // A rebase leaves one of these directories and may also leave a nested
+  // MERGE_HEAD/CHERRY_PICK_HEAD, so it must win before those files are read.
+  { name: "rebase-merge", kind: "directory", operation: "rebase" },
+  { name: "rebase-apply", kind: "directory", operation: "rebase-apply" },
+  { name: "MERGE_HEAD", kind: "file", operation: "merge" },
+  { name: "CHERRY_PICK_HEAD", kind: "file", operation: "cherry-pick" },
+  { name: "REVERT_HEAD", kind: "file", operation: "revert" },
+  // A multi-commit cherry-pick/revert has a todo list even between individual
+  // commits, when neither HEAD marker is present. A bare `sequencer/` directory
+  // is not an operation; the todo file is.
+  { name: "sequencer/todo", kind: "file", operation: "sequencer" },
+];
+
+/** A user-facing label for a confirmed operation (never used for `unknown`). */
+export function gitOperationLabel(operation: GitRepoOperation): string {
+  switch (operation) {
+    case "merge":
+      return "a merge";
+    case "rebase":
+      return "a rebase";
+    case "rebase-apply":
+      return "a rebase or patch application";
+    case "cherry-pick":
+      return "a cherry-pick";
+    case "revert":
+      return "a revert";
+    case "sequencer":
+      return "a cherry-pick or revert sequence";
+    case "unknown":
+      return "an unverifiable operation";
+  }
+}
+
+/**
+ * Probes the fixed markers directly through the injected metadata probe (one
+ * `stat` per path, no git subprocesses). `null` is verified absence; `unknown`
+ * is failed verification, which the write guard treats as fail-closed and the
+ * read path treats as usable. Markers are never edited or removed.
+ */
+export async function probeOperation(
+  probe: GitMetadataProbe,
+  gitDir: string | null,
+): Promise<GitRepoOperation | null> {
+  if (!gitDir) return "unknown";
+  try {
+    // The Git directory itself has to be readable before any marker answer is
+    // trustworthy, and it is never a regular file.
+    if ((await probe(gitDir)) !== "directory") return "unknown";
+  } catch {
+    return "unknown";
+  }
+
+  let unverified = false;
+  for (const marker of OPERATION_MARKERS) {
+    try {
+      const kind = await probe(joinGitPath(gitDir, marker.name));
+      if (kind === null) continue;
+      if (kind !== marker.kind) {
+        // A malformed entry is a negative check we cannot trust; keep looking
+        // so a later confirmed marker (for example MERGE_HEAD after a malformed
+        // rebase directory) still wins.
+        unverified = true;
+        continue;
+      }
+      return marker.operation;
+    } catch {
+      unverified = true;
+    }
+  }
+  // `null` states that every marker was verifiably absent. One malformed or
+  // unreadable check is enough to make that statement false.
+  return unverified ? "unknown" : null;
 }
 
 /**

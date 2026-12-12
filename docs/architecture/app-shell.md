@@ -25,12 +25,14 @@ working bar      one thin extension row directly above the composer (the old
                  publisher controls, a linked-tab button, the three-dot action
                  menu and the input-lock marker; it is absent when a tab has
                  nothing to show
-session footer   one responsive status rail under the composer: pwd (branch) ·
-                 tokens/cost/context · model • thinking · extension statuses
-                 (ctx.ui.setStatus) · contribution status/progress rows ·
-                 single-line extension widgets; it wraps inside a bounded rail,
-                 and an extension ctx.ui.setFooter() replaces the whole footer
-                 (so the contribution rows are not injected into it)
+session footer   one fixed 40px scroll viewport under the composer, owned by
+                 SessionView: pwd (branch) · tokens/cost/context · model •
+                 thinking · extension statuses (ctx.ui.setStatus) ·
+                 contribution status/progress rows · single-line extension
+                 widgets. Built-in columns wrap/truncate in the rail; a custom
+                 ctx.ui.setFooter() frame replaces the whole footer, keeps its
+                 whitespace-pre lines and scrolls horizontally to reach them
+                 (contribution rows are not injected into it)
 overlays         command palette (Ctrl+K), toast host
 ```
 
@@ -159,6 +161,20 @@ it survives when an extension shows a non-overlay `ctx.ui.custom()` UI and
 `<TuiSurface>` replaces the composer. An extension's
 `ctx.ui.setEditorComponent()` is recorded but never mounted: the native composer
 is always the editor (2026-10-26 plan).
+
+**Current state (2026-11-30).** `SessionView` owns one fixed **40 px** scroll
+region for both the built-in rail and a custom `ctx.ui.setFooter()` frame.
+`src/renderer/src/session/footer-layout.ts` is the single source of truth for the
+region's height, test id (`session-footer-region`) and class; `SessionFooter`
+owns only the built-in content and `TuiSlotFrame` is content-only. The working
+bar, composer, TODO widget strips and related-session bar stay outside the
+region and are unchanged; the transcript absorbs the reclaimed height. Built-in
+columns wrap/truncate and keep the app's thin native scrollbar. Custom frame
+lines remain `whitespace-pre` instead of wrapping, so the region scrolls
+horizontally to reach them; that variant hides its native scrollbars and draws
+its separator as an inset shadow (`border-t-0`), so wheel/trackpad scrolling
+still works without consuming the 40 px viewport. The replacement rule applies
+to any publisher that sets a custom footer, not to one named extension.
 
 **Right-click is the platform's editing menu.** Electron ships no default
 context menu, so the app builds one from `src/main/context-menu.ts` and attaches
@@ -388,7 +404,10 @@ renderer's Tailwind scan root, so `styles.css` also declares them with
   the active tab when the folder has none — so Welcome shows while the rail keeps
   the project's source control and checkpoints. Selecting a session selects its
   project. The rail is hidden on Settings, Extensions, Connections, Skills and
-  Diagnostics, which get the full width.
+  Diagnostics, which get the full width. The **commit composer** is the one part
+  of the rail that follows the tab instead of the project: its owner, the
+  mismatch rule and its renderer-only lifetime are in
+  `docs/architecture/source-control.md`.
 - **No scope row.** The panel header names the folder in its `title`
   (`RailMenuSpec.scopeTitle`); there is no per-menu project line and no
   _Go to project_ button, because the panel and the sidebar always agree now.
@@ -437,7 +456,14 @@ renderer's Tailwind scan root, so `styles.css` also declares them with
   `src/main/web-view-host.ts`. The renderer draws the chrome (`WebTabView`) and
   reports the rectangle the native view must occupy over `web:set-bounds`; a
   native view always paints above React, so the chrome reports `visible: false`
-  whenever a dialog/menu is open (`src/renderer/src/web/overlay-detect.ts`). A
+  whenever a dialog/menu is open (`src/renderer/src/web/overlay-detect.ts`).
+  Those rectangles are viewport-relative CSS pixels: main converts them to
+  window DIPs with the app renderer's zoom factor at the IPC boundary
+  (`src/main/web-bounds.ts`), because fixed chrome is CSS-sized too and the
+  host's DIP rectangle changes with display zoom. The correction after a zoom
+  or rail/sidebar change is a fresh renderer measurement, never a cached
+  rectangle; `src/main/web-view-host.ts` clips any still-out-of-window rectangle
+  as a last resort and warns when that safety net fires. A
   loopback URL that arrives in an extension notification or tool result opens a
   tab automatically (`openLoopbackUrl`); anything else that would leave the page
   is refused and answered through `WebNavigationDialog`. Security is structural:
@@ -547,6 +573,24 @@ The app treats failure as a first-class state rather than a silent no-op:
   session does not read as inactive. Window focus/visibility and
   `powerMonitor` resume call `sessions.reconcile()`; any interaction calls the
   coalesced `ensureSession()`, which repairs a stopped or sessionless host.
+  The persisted `TabStatus` stays the host lifecycle fact. Every status dot
+  (tab strip, grid-pane header, sidebar session row and the project dot) paints
+  `effectiveTabStatus` instead, which upgrades an `idle` tab to the running
+  accent while `extensionOwnsWork(working)` is true — a non-null message the
+  extension has not hidden (`message != null && visible !== false`). That is
+  the in-process Orchestrator Build child and manual review: the host streams
+  nothing, but the extension owns the tab, so the dot keeps the accent until
+  the extension clears the working surface. Only `idle` is upgraded;
+  `starting`, `running`, `crashed`, `failed` and `stopped` keep their raw
+  meaning, so a stopped host cannot inherit a stale extension message. The
+  predicate is exactly the extension-busy/Escape routing predicate;
+  `WorkingBar`'s extra `frames: []` indicator-visibility rule is deliberately
+  **not** part of the dot contract, so a message with no frames still counts
+  as work ownership and keeps the dot accent. The extension's paused, settling
+  and “Report ready” phases do publish a non-null visible message, but that
+  projection lives in the external `@dieulc/workflow` package, outside this
+  repository: it is covered only by the manual walkthrough, not by a
+  repository test.
 - **Only host-backed tabs receive host RPCs.** `isHostBackedTab(kind)` is true for
   `session` and `office` only. Cross-tab fan-outs (model scope, queue modes,
   project-settings reload) go through `hostBackedTabs()`; an `editor` or `web`
@@ -1019,6 +1063,14 @@ installers themselves are verified on a clean machine (step 27).
 - Sidebar session rows reuse the tab lifecycle menu and support double-click
   inline rename (Enter/blur commits, Escape cancels).
 
+**Current state (2026-11-30).** The 40 px viewport remains, but “two-line” is a
+historical description of the built-in rail: `SessionView` wraps both the
+built-in rail and a custom `ctx.ui.setFooter()` frame in one scrolling region,
+with height, test id and class owned by `footer-layout.ts`. Built-in content
+wraps/truncates; custom `whitespace-pre` lines stay unbroken and are reached by
+horizontal scrolling, with native bars hidden to preserve the viewport (see
+“Two surfaces, one job each”).
+
 ## Modal layers and body locks (2026-11-03)
 
 Radix keeps the modal `pointer-events: none` lock in **module-level** state, so
@@ -1081,6 +1133,47 @@ Closing a tab drops its record with the other tab-scoped caches
 `tests/renderer/composer-draft-store.test.tsx` (store, remount, duplicates,
 close-tab cleanup, host-failure restore) and the existing composer/completion
 suites.
+
+### One draft per open tab (2026-12-05)
+
+A tab id, not a repository, pane slot or session-file path, is the draft owner.
+`SessionView` renders the composer with `key={tabId}` in both solo and grid, so a
+switch is a real remount and an in-flight completion from the old surface cannot
+apply to the new one.
+
+- **Component state is transient by design.** Suggestions, the picked completion
+  source, a pending caret and the local send lock reset on remount; text,
+  attachments and selection live in `composerDrafts[tabId]`.
+- **Focus and selection are restored deliberately.** The mount seeds its
+  last-seen `composerFocusToken` from the prop and focuses only on a later
+  increment, so a token carried over from the previous tab cannot pull focus.
+  The saved `selection` is applied without `focus()` and before the mount-time
+  caret sync, and a matching `composerCaretRequests[tabId]` is acknowledged
+  after placement so a remount cannot replay it or clear a newer request.
+- **Hydration never erases recent typing.** `loadPrefs` adopts a whole saved
+  draft map only when there is no local draft record and no history browse;
+  otherwise saved entries are adopted only for untouched ids. The terminal and
+  editor preference replies never adopt `saved.drafts`. `writeComposerDraft`
+  compares against the stored record (not the lazy fallback), so an explicit
+  clear materialises an empty record that wins over later saved text; writing
+  identical content is still a no-op.
+- **Late writers carry their origin.** The expanded editor stores
+  `expandedEditorTabId` and carries it through the OS-editor fallback; image
+  conversion and other deferred work use `captureTabLifetime` /
+  `tabLifetimeIsCurrent` (including `closedTabIds`/`closingTabIds`) so a closed
+  or reused owner cannot receive a result. A successful send clears only the
+  submitted images, never images added to a newer draft.
+- **Close versus restart.** Closing a tab prunes its live record; the persisted
+  `prefs.drafts` text survives (a restored tab can still offer it), while
+  attachments and paste bodies do not. A restart restores prompt text but starts
+  with no live attachments. The commit composer's separate renderer-only slice
+  is documented in `docs/architecture/source-control.md`.
+
+Tests: `tests/renderer/composer.test.tsx` (mount focus, saved selection, caret
+acknowledgement, stale completion after unmount/focus move, image lifecycle),
+`tests/renderer/composer-draft-store.test.tsx` (hydration and echoes),
+`tests/renderer/expanded-editor.test.tsx` (origin capture) and the real-window
+`tests/e2e/composer-drafts.spec.ts`.
 
 ### Atomic snapshot capture and CAS application (2026-11-22, row 19)
 
@@ -1233,3 +1326,12 @@ is in unreleased W 0.17.2 work and is not in the pinned 0.15.0 bundle. Tests: `t
 `tests/shared/extension-contributions-view.test.ts` and
 `docs/architecture/extension-ui.md` (“One working bar, grouped actions and the
 mode menu”).
+
+**Current state (2026-11-30).** The `min-h-10 max-h-24` rail described above was
+the 2026-11-25 relaxation; it is now superseded by the single fixed 40 px scroll
+region `SessionView` applies to both footer branches.
+`src/renderer/src/session/footer-layout.ts` owns its class, height and test id.
+The working bar, composer, TODO widget strips and related-session bar keep
+their positions outside that region, and the transcript takes back the
+reclaimed height. See “Two surfaces, one job each” for the custom-frame scroll
+trade-off.

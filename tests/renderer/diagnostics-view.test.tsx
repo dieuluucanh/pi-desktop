@@ -51,7 +51,7 @@ function snapshot(overrides: Partial<DiagnosticsSnapshot> = {}): Partial<Diagnos
       totalBytes: 17_179_869_184,
       freeBytes: 8_589_934_592,
     },
-    web: { tabs: 1, liveViews: 1, limit: 4 },
+    web: { tabs: 1, liveViews: 1, limit: 4, views: [] },
     terminal: {
       hosts: [
         {

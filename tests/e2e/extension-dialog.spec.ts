@@ -54,7 +54,7 @@ async function launchWithPrompt(current: FakeApp): Promise<void> {
   const newSession = current.window.getByRole("button", { name: /new session/i }).first();
   await expect(newSession).toBeVisible({ timeout: 60_000 });
   await newSession.click({ timeout: 60_000 });
-  const composer = current.window.getByLabel("Prompt");
+  const composer = current.window.getByLabel("Prompt", { exact: true });
   await expect(composer).toBeVisible({ timeout: 60_000 });
   await composer.fill("/ask");
   await composer.press("Enter");

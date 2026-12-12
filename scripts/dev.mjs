@@ -15,14 +15,46 @@
  */
 
 import { spawn } from "node:child_process";
+import { mkdirSync } from "node:fs";
+import { homedir } from "node:os";
+import { fileURLToPath } from "node:url";
+import { createDevEnvironment, parseDevMode } from "./dev-environment.mjs";
 import { stopChild } from "./dev-stop.mjs";
 
 const isWindows = process.platform === "win32";
 const npm = isWindows ? "npm.cmd" : "npm";
+const mode = parseDevMode(process.argv.slice(2));
+const env = createDevEnvironment({
+  env: process.env,
+  platform: process.platform,
+  homeDir: homedir(),
+  mode,
+});
+// Fail before spawning anything if private data directories are unavailable.
+// Shared-agent mode leaves the normal profile's creation/writes to the app.
+mkdirSync(env.PI_DESKTOP_USER_DATA_DIR, { recursive: true });
+if (mode === "isolated") mkdirSync(env.PI_CODING_AGENT_DIR, { recursive: true });
+console.log(`[dev] Mode: ${mode}`);
+if (mode === "shared-agent") {
+  console.warn(
+    "[dev] WARNING: shared Pi profile is writable. Settings, authentication, extensions and sessions " +
+      "affect your normal Pi environment. Do not open the same session in both apps. " +
+      "Use npm run dev for migrations, package management or destructive tests.",
+  );
+}
+console.log(`[dev] Desktop data: ${env.PI_DESKTOP_USER_DATA_DIR}`);
+console.log(`[dev] Pi profile: ${env.PI_CODING_AGENT_DIR}`);
+console.log(`[dev] Renderer: http://127.0.0.1:${env.PI_DESKTOP_RENDERER_PORT}`);
 
+const options = {
+  stdio: "inherit",
+  shell: isWindows,
+  cwd: fileURLToPath(new URL("..", import.meta.url)),
+  env,
+};
 const children = [
-  spawn(npm, ["run", "dev:host"], { stdio: "inherit", shell: isWindows }),
-  spawn(npm, ["run", "dev:electron"], { stdio: "inherit", shell: isWindows }),
+  spawn(npm, ["run", "dev:host"], options),
+  spawn(npm, ["run", "dev:electron"], options),
 ];
 
 let stopping = false;

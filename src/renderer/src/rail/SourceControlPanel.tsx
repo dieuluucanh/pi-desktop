@@ -42,9 +42,12 @@
 
 import { useRef, useState } from "react";
 import { DEFAULT_RAIL_SPLIT, type RailSplitPrefs } from "../../../shared/rail";
+import { sameFolder } from "../../../shared/rail-scope";
 import { useAppStore } from "../state/app-store";
+import { resolveCommitDraftOwner, type CommitDraftOwner } from "../state/commit-draft";
 import { BlockSplitter } from "./BlockSplitter";
 import { ChangesSection } from "./ChangesSection";
+import { operationNotice } from "./changes-view";
 import { CommitBox } from "./CommitBox";
 import { GitBranchRow, GitSyncNote, GitSyncStatus, StashList } from "./GitSection";
 import { HistorySection } from "./HistorySection";
@@ -56,13 +59,52 @@ export interface SourceControlPanelProps {
   projectPath: string;
 }
 
+/** The identity a box is keyed by: one draft per tab (or the fallback). */
+function commitOwnerKey(owner: CommitDraftOwner): string {
+  return owner.kind === "tab" ? `tab:${owner.tabId}` : "project";
+}
+
+/**
+ * The composer-only boundary. It renders no DOM of its own, so the box remains
+ * the direct sibling of the branch/sync rows and Stashes. The host keys it by
+ * destination (a different draft bucket), and the box inside it is keyed by
+ * owner, so a tab switch remounts dialogs, identity consent, amend and local
+ * busy state while the stored message and selection survive.
+ */
+function CommitComposer({ projectPath, owner }: { projectPath: string; owner: CommitDraftOwner }) {
+  return <CommitBox key={commitOwnerKey(owner)} projectPath={projectPath} owner={owner} />;
+}
+
 export function SourceControlPanel({ projectPath }: SourceControlPanelProps) {
   const split = useAppStore((state) => state.prefs.rail.split);
   const setRailSplit = useAppStore((state) => state.setRailSplit);
+  const tabs = useAppStore((state) => state.tabs);
+  const activeTabId = useAppStore((state) => state.activeTabId);
   // Narrow selectors: a snapshot or log page for another folder must not
   // re-render this panel, and `undefined` is the one true "loading" state.
   const snapshot = useAppStore((state) => state.git[projectPath]);
   const logPage = useAppStore((state) => state.gitLog[projectPath]);
+  // One notice for the displayed project, above the branch row. Healthy
+  // snapshots have `operation: null` and render nothing at all.
+  const operation = snapshot?.available ? (snapshot.repo?.operation ?? null) : null;
+  const notice = operationNotice(operation);
+
+  // The rail stays project-first; the commit box is the only part that follows
+  // the tab. A non-web tab with a known cwd that disagrees with the rail's
+  // folder must not show a fallback draft (it would be another project's work),
+  // and a selected id that has not resolved yet is not a selection to act on.
+  const activeTab =
+    activeTabId === null ? null : (tabs.find((tab) => tab.id === activeTabId) ?? null);
+  const unresolvedSelection = activeTabId !== null && activeTab === null;
+  const folderMismatch =
+    activeTab !== null &&
+    activeTab.kind !== "web" &&
+    activeTab.cwd.trim().length > 0 &&
+    !sameFolder(activeTab.cwd, projectPath);
+  const commitOwner =
+    unresolvedSelection || folderMismatch
+      ? null
+      : resolveCommitDraftOwner({ folder: projectPath, activeTabId: activeTab?.id ?? null });
 
   const sourceControlScroll = useScrollMemory({
     key: `source-control:${projectPath}`,
@@ -94,10 +136,26 @@ export function SourceControlPanel({ projectPath }: SourceControlPanelProps) {
         style={{ flex: flex[0] }}
         data-testid={blockTestId("source-control")}
       >
+        {notice ? (
+          <div
+            className="mx-3 mt-2 rounded-sm border border-warn/40 bg-warn/10 px-2 py-1 text-[11px] text-warn"
+            role="status"
+            data-testid="git-operation-notice"
+          >
+            <p className="font-medium">{notice.title}</p>
+            <p className="mt-0.5 text-ink-muted">{notice.body}</p>
+          </div>
+        ) : null}
         <GitBranchRow projectPath={projectPath} />
         <GitSyncStatus projectPath={projectPath} />
         <GitSyncNote projectPath={projectPath} />
-        <CommitBox projectPath={projectPath} />
+        {commitOwner ? (
+          <CommitComposer
+            key={`commit:${commitOwner.destination}`}
+            projectPath={projectPath}
+            owner={commitOwner}
+          />
+        ) : null}
         {/* No divider here: spacing alone separates the commit button from Stashes. */}
         <StashList projectPath={projectPath} />
       </div>

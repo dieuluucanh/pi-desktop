@@ -135,19 +135,19 @@ export function DocumentsScope({
 
   return (
     <div
-      className="flex shrink-0 flex-col gap-1 border-b border-line px-3 py-1 text-[11px]"
+      className="flex min-w-0 shrink-0 flex-col gap-1 border-b border-line px-3 py-1 text-[11px]"
       data-testid="documents-scope"
     >
       {available && host ? (
         <>
           {note ? (
             <p
-              className="flex items-start gap-1.5 text-ink-faint"
+              className="flex min-w-0 items-start gap-1.5 text-ink-faint"
               data-testid={isHost ? "documents-scope-this-is-host" : "documents-scope-host"}
               title={host.projectPath}
             >
               <Plug className="mt-0.5 size-3 shrink-0" aria-hidden />
-              <span className="min-w-0 flex-1">{note.text}</span>
+              <span className="min-w-0 flex-1 break-words">{note.text}</span>
             </p>
           ) : null}
 
@@ -234,11 +234,11 @@ export function DocumentsScope({
       ) : available ? (
         <>
           <p
-            className="flex items-start gap-1.5 text-ink-faint"
+            className="flex min-w-0 items-start gap-1.5 text-ink-faint"
             data-testid="documents-scope-external"
           >
             <Plug className="mt-0.5 size-3 shrink-0" aria-hidden />
-            <span className="min-w-0 flex-1">{ownerSentence(owner)}</span>
+            <span className="min-w-0 flex-1 break-words">{ownerSentence(owner)}</span>
           </p>
           <div className="flex flex-wrap items-center gap-1">
             {legacy ? (
@@ -351,10 +351,10 @@ export function DocumentsScope({
           open
           title="Take over the Office bridge?"
           description={
-            <>
+            <span className="break-words">
               {ownerSentence(owner)} Taking over terminates the process that owns port 38617. If
               that process is a terminal Pi session, reopening it is up to you.
-            </>
+            </span>
           }
           confirmLabel="Take over"
           onConfirm={() => void takeover()}

@@ -6,6 +6,7 @@ import { useAppStore, type AppStateShape } from "../../src/renderer/src/state/ap
 import { PaneGrid } from "../../src/renderer/src/layout/PaneGrid";
 import { panePickerModel } from "../../src/renderer/src/layout/PanePicker";
 import { DEFAULT_PREFS } from "../../src/shared/prefs";
+import { EMPTY_EXTENSION_UI } from "../../src/shared/extension-ui";
 import type { GridLayout } from "../../src/shared/session-grid";
 import { TAB_DRAG_MIME, TAB_DRAG_VERSION } from "../../src/shared/tab-drag";
 import type { TabRecord } from "../../src/shared/session-ipc";
@@ -156,6 +157,28 @@ describe("panes", () => {
 
     expect(screen.getByRole("heading", { name: "second" })).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "other project" })).toBeInTheDocument();
+  });
+
+  it("paints a pane glyph as working while an extension owns the work", () => {
+    setGrid("two", ["tab-1", null], {
+      extensionUi: {
+        "tab-1": {
+          ...EMPTY_EXTENSION_UI,
+          working: {
+            message: "Working · ESC to pause",
+            visible: true,
+            frames: null,
+            intervalMs: null,
+          },
+        },
+      },
+    });
+    render(<PaneGrid />);
+
+    const dot = screen.getByTestId("pane-0").querySelector("header [data-status]");
+    expect(dot).toHaveAttribute("data-status", "running");
+    expect(dot).toHaveAttribute("data-host-status", "idle");
+    expect(dot).toHaveAttribute("title", "working");
   });
 
   it("focuses a pane's tab on pointer-down", () => {

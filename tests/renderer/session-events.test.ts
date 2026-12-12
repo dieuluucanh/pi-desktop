@@ -35,6 +35,36 @@ function firstMessage(state: { items: TranscriptItem[] }) {
   return item.message;
 }
 
+describe("attachment turn metadata", () => {
+  const TURN_ID = "123e4567-e89b-42d3-a456-426614174099";
+
+  it("keeps the turn id when message_end appends the user message", () => {
+    const state = reduceSessionEvents(createTranscriptState(), [
+      {
+        event: "message_end",
+        payload: { attachmentTurnId: TURN_ID, message: { role: "user", content: "hi" } },
+      } as SessionEventEntry,
+    ]);
+    expect(firstMessage(state).attachmentTurnId).toBe(TURN_ID);
+  });
+
+  it("keeps the turn id when message_end finalizes an opened message", () => {
+    let state = reduceSessionEvents(createTranscriptState(), [
+      {
+        event: "message_start",
+        payload: { attachmentTurnId: TURN_ID, message: { role: "user", content: "hi" } },
+      } as SessionEventEntry,
+    ]);
+    state = reduceSessionEvents(state, [
+      {
+        event: "message_end",
+        payload: { attachmentTurnId: TURN_ID, message: { role: "user", content: "hi" } },
+      } as SessionEventEntry,
+    ]);
+    expect(firstMessage(state).attachmentTurnId).toBe(TURN_ID);
+  });
+});
+
 describe("streaming assembly", () => {
   it("assembles text deltas into one block and replaces it at message_end", () => {
     let state = createTranscriptState();

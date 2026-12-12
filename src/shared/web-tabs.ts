@@ -50,7 +50,15 @@ export type WebCommand =
   | { command: "zoom"; factor: number }
   | { command: "navigate"; url: string };
 
-/** A rectangle in the window's content area; the native view is placed there. */
+/**
+ * A rectangle for a native web view.
+ *
+ * The renderer reports viewport-relative **CSS pixels** (`getBoundingClientRect()`).
+ * Main converts them with the app renderer's zoom factor into window-content DIPs
+ * before `WebContentsView.setBounds`. Fixed chrome (sidebar, rail panel, strip) is
+ * CSS-sized too, so the host's DIP rectangle changes with app zoom: a cached rect
+ * is never the correction after a zoom change — a fresh renderer report is.
+ */
 export interface WebTabBounds {
   x: number;
   y: number;

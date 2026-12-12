@@ -66,7 +66,7 @@ export interface ComposerControlDescriptor {
   enabled: boolean;
   disabledReason?: string;
   behavior: ComposerControlBehavior;
-  actionRef: string;
+  actionRef?: string;
   transformActionRef: string;
   /**
    * The registered command the same-owner transform action invokes, when the
@@ -171,6 +171,18 @@ function contributorGeneration(
 }
 
 /**
+ * Which publishers have no arming step in this host.
+ *
+ * The projection is deliberately publisher-neutral: a host that renders a
+ * direct action passes the owners whose published `checked` flag is legacy
+ * state rather than an arm. Every other publisher keeps its checked contract.
+ */
+export interface ComposerProjectionOptions {
+  /** Owners whose published `checked` flag is ignored (never projected). */
+  nonArmingOwnerIds?: readonly string[];
+}
+
+/**
  * Projects renderer-safe composer controls from a sanitized snapshot.
  *
  * A control is dropped (never guessed) when its descriptor has no owner
@@ -179,8 +191,10 @@ function contributorGeneration(
  */
 export function projectComposerControls(
   snapshot: ContributionSnapshot | undefined,
+  options: ComposerProjectionOptions = {},
 ): ComposerControlProjection {
   if (!snapshot) return EMPTY_COMPOSER_CONTROL_PROJECTION;
+  const nonArming = new Set(options.nonArmingOwnerIds ?? []);
   const { actions, ownersById, commands } = actionIdsByOwner(snapshot);
   const controls: ComposerControlDescriptor[] = [];
   const rejected: ComposerControlRejection[] = [];
@@ -205,12 +219,12 @@ export function projectComposerControls(
 
     const actionRef = entry.actionRef;
     const transformActionRef = entry.transformActionRef;
-    if (!actionRef || !transformActionRef || actionRef === transformActionRef) {
+    if (!transformActionRef || (actionRef !== undefined && actionRef === transformActionRef)) {
       reject("invalid-references");
       continue;
     }
     const ownedActions = actions.get(entry.ownerId) ?? new Set<string>();
-    if (!ownedActions.has(actionRef)) {
+    if (actionRef !== undefined && !ownedActions.has(actionRef)) {
       reject(
         ownersById.has(actionRef) && !(ownersById.get(actionRef) as Set<string>).has(entry.ownerId)
           ? "foreign-action"
@@ -240,11 +254,11 @@ export function projectComposerControls(
       ...(entry.detail === undefined ? {} : { description: entry.detail }),
       ...(entry.icon === undefined ? {} : { icon: entry.icon }),
       tone: entry.tone,
-      checked: entry.checked === true,
+      checked: nonArming.has(entry.ownerId) ? false : entry.checked === true,
       enabled: entry.enabled === true,
       ...(entry.disabledReason === undefined ? {} : { disabledReason: entry.disabledReason }),
       behavior: entry.behavior,
-      actionRef,
+      ...(actionRef === undefined ? {} : { actionRef }),
       transformActionRef,
       ...(transformCommand === undefined ? {} : { transformCommand }),
       descriptorGeneration: generation,
@@ -340,11 +354,28 @@ export interface ComposerOperationFailure {
   retryable: boolean;
 }
 
+/**
+ * The target identity an operation was started against.
+ *
+ * A benign republish (a status/progress contribution update, or a capability
+ * hello that changed nothing) moves the owner revision without changing what
+ * this operation points at. Comparing these fields is what separates that from
+ * a real retarget, which must still fence apply.
+ */
+export interface ComposerOperationTarget {
+  actionRef?: string;
+  transformActionRef: string;
+  transformCommand: string | null;
+  behavior: ComposerControlBehavior;
+}
+
 export interface ComposerOperationRecord {
   requestId: string;
   operationId?: string;
   ownerId: string;
   controlId: string;
+  /** The target captured at start; absent on a pre-upgrade record. */
+  target?: ComposerOperationTarget;
   descriptorGeneration: ComposerDescriptorGeneration;
   binding: ComposerTransformBinding;
   baseRevision: number;
@@ -364,6 +395,37 @@ export interface ComposerOperationRecord {
   /** Monotonic local revision of this record (never decreases). */
   revision: number;
   updatedAt: number;
+}
+
+function sameTarget(a: ComposerOperationTarget | undefined, b: ComposerOperationTarget): boolean {
+  return (
+    a !== undefined &&
+    a.actionRef === b.actionRef &&
+    a.transformActionRef === b.transformActionRef &&
+    a.transformCommand === b.transformCommand &&
+    a.behavior === b.behavior
+  );
+}
+
+function targetOf(control: ComposerControlDescriptor): ComposerOperationTarget {
+  return {
+    ...(control.actionRef === undefined ? {} : { actionRef: control.actionRef }),
+    transformActionRef: control.transformActionRef,
+    transformCommand: control.transformCommand ?? null,
+    behavior: control.behavior,
+  };
+}
+
+/**
+ * True while the control still points at exactly what the operation started
+ * against. Presentation fields (label/description/icon/tone/checked) and the
+ * owner revision are deliberately excluded.
+ */
+export function composerOperationTargetCurrent(
+  operation: ComposerOperationRecord,
+  control: ComposerControlDescriptor | null,
+): boolean {
+  return control !== null && control.enabled && sameTarget(operation.target, targetOf(control));
 }
 
 export interface ComposerTabOperationState {
@@ -425,15 +487,12 @@ export interface ComposerOperationDerived {
   runningControl: ComposerControlDescriptor | null;
   isRunning: boolean;
   isAwaitingInput: boolean;
+  /** Retained for compatibility/diagnostics; the UI never renders a result. */
   hasCandidate: boolean;
   candidateText: string | null;
-  /** The publisher's short change summary for a ready candidate. */
   candidateSummary: string | null;
-  /** The typed stage the publisher reported (never parsed from a label). */
   stage: string | null;
-  /** The publisher's bounded progress line (model + stage for refinement). */
   statusMessage: string | null;
-  /** Captured original text, present only while the record still holds it. */
   originalText: string | null;
   isConflict: boolean;
   conflict: ComposerOperationConflict | null;
@@ -548,6 +607,7 @@ function controlFor(
 }
 
 function isArmed(state: ComposerTabOperationState, control: ComposerControlDescriptor): boolean {
+  if (control.actionRef === undefined) return false;
   return state.armedOverrides[controlKey(control.ownerId, control.id)] ?? control.checked;
 }
 
@@ -589,7 +649,10 @@ export function deriveComposerOperation(
         kind: "publisher-withdrawn",
         message: "The publisher withdrew this control while an operation was active.",
       };
-    } else if (!sameGeneration(control.descriptorGeneration, operation.descriptorGeneration)) {
+    } else if (
+      !sameGeneration(control.descriptorGeneration, operation.descriptorGeneration) &&
+      !composerOperationTargetCurrent(operation, control)
+    ) {
       conflict ??= {
         kind: "stale-descriptor",
         message: "The control was republished after this operation started.",
@@ -636,8 +699,6 @@ export function deriveComposerOperation(
     isRunning,
     isAwaitingInput,
     hasCandidate,
-    // A candidate stays viewable through a conflict: the text is recoverable
-    // even when it must not replace a newer draft automatically.
     candidateText: operation?.candidate?.text ?? null,
     candidateSummary: operation?.candidate?.summary ?? null,
     stage: operation?.progress?.phase ?? null,
@@ -654,7 +715,13 @@ export function deriveComposerOperation(
       armed[0]?.enabled === true &&
       (operation === null || isTerminalStatus(operation.status)),
     canCancel: active && operation !== null && !isTerminalStatus(operation.status),
-    canApply: hasCandidate && conflict === null,
+    canApply:
+      operation !== null &&
+      operation.status === "candidate" &&
+      operation.candidate !== undefined &&
+      operation.applied === undefined &&
+      (conflict === null || conflict.kind === "stale-base") &&
+      composerOperationTargetCurrent(operation, runningControl),
   };
 }
 
@@ -849,21 +916,36 @@ function applyDescriptorEvent(
         },
       };
     } else if (!sameGeneration(control.descriptorGeneration, operation.descriptorGeneration)) {
-      // A republished descriptor is a new generation: the old operation cannot
-      // deliver an applicable result under it.
-      next = {
-        ...next,
-        operation: {
-          ...operation,
-          status: "cancelled",
-          conflict: {
-            kind: "stale-descriptor",
-            message: "The control was republished after this operation started.",
+      if (composerOperationTargetCurrent(operation, control)) {
+        // Benign republish: the control still names the same target, only the
+        // owner revision moved (a status/progress update or an equivalent
+        // hello). Rebase the generation instead of cancelling real work.
+        next = {
+          ...next,
+          operation: {
+            ...operation,
+            descriptorGeneration: control.descriptorGeneration,
+            revision: operation.revision + 1,
+            updatedAt: at,
           },
-          revision: operation.revision + 1,
-          updatedAt: at,
-        },
-      };
+        };
+      } else {
+        // A republished descriptor is a new target: the old operation cannot
+        // deliver an applicable result under it.
+        next = {
+          ...next,
+          operation: {
+            ...operation,
+            status: "cancelled",
+            conflict: {
+              kind: "stale-descriptor",
+              message: "The control was republished after this operation started.",
+            },
+            revision: operation.revision + 1,
+            updatedAt: at,
+          },
+        };
+      }
     }
   }
   return next;
@@ -884,6 +966,18 @@ export function reduceComposerOperation(
   switch (event.type) {
     case "descriptor":
       return applyDescriptorEvent(state, event, at);
+
+    case "reset": {
+      if (!state.operation && !state.conflict) return state;
+      return {
+        ...state,
+        operation: null,
+        conflict: undefined,
+        armedOverrides: {},
+        revision: state.revision + 1,
+        updatedAt: at,
+      };
+    }
 
     case "binding": {
       const binding = parseBinding(event.binding);
@@ -919,7 +1013,7 @@ export function reduceComposerOperation(
       const controlId = text(event.controlId);
       if (!ownerId || !controlId || typeof event.armed !== "boolean") return state;
       const control = controlFor(state.projection, ownerId, controlId);
-      if (!control) return state;
+      if (!control || control.actionRef === undefined) return state;
       // Arming a control the publisher disabled is refused, not remembered: a
       // missing capability stays disabled instead of becoming a pending Send
       // that can only fail later (plan step 29). Toggle-off is still accepted so
@@ -1007,7 +1101,11 @@ export function reduceComposerOperation(
         );
       }
       const armed = state.projection.controls.filter((entry) => isArmed(state, entry));
-      if (armed.length > 1) {
+      // An explicit start (a direct action or a typed `/prompt`) needs no arm.
+      // The event is produced only by this host's own resolution of a live
+      // control; every binding/descriptor/enabled fence below still applies.
+      const direct = event.direct === true;
+      if (!direct && armed.length > 1) {
         return withConflict(
           state,
           {
@@ -1017,7 +1115,7 @@ export function reduceComposerOperation(
           at,
         );
       }
-      if (!isArmed(state, control)) {
+      if (!direct && !isArmed(state, control)) {
         return withConflict(
           state,
           { kind: "not-armed", message: "This transform control is not armed." },
@@ -1033,6 +1131,7 @@ export function reduceComposerOperation(
           requestId,
           ownerId,
           controlId,
+          target: targetOf(control),
           descriptorGeneration,
           binding,
           baseRevision,
@@ -1119,9 +1218,14 @@ export function reduceComposerOperation(
       if (!candidate || !operation || operation.operationId === undefined) return state;
       if (fenceMismatch(operation, event)) return state;
       if (isTerminalStatus(operation.status)) return state;
+      // Candidate ordering is monotonic in the candidate namespace only: an
+      // equal or older candidate frame is a duplicate/late delivery and must
+      // never replace a newer one. The transport/status revision is a separate
+      // namespace (prompt-refinement follow-up), so this comparison never
+      // involves it.
       if (
         operation.candidate &&
-        operation.candidate.candidateRevision === candidate.candidateRevision
+        operation.candidate.candidateRevision >= candidate.candidateRevision
       ) {
         return state;
       }
@@ -1198,12 +1302,34 @@ export function reduceComposerOperation(
         updatedAt: at,
         operation: {
           ...operation,
-          status: "failed",
+          // A cancelled failure is a cancellation, not a failure. Keep the
+          // failure record for diagnostics but settle the UI as cancelled.
+          status: code === "cancelled" ? "cancelled" : "failed",
           failure: {
             code,
             message,
             retryable: failure.retryable === true,
           },
+          revision: operation.revision + 1,
+          updatedAt: at,
+        },
+      };
+    }
+
+    case "drop": {
+      // A candidate that can no longer be applied ends the operation without
+      // leaving an invisible active record. The candidate text is discarded
+      // because this UI deliberately has no recovery surface.
+      const operation = state.operation;
+      if (!operation || isTerminalStatus(operation.status)) return state;
+      return {
+        ...state,
+        revision: state.revision + 1,
+        updatedAt: at,
+        operation: {
+          ...operation,
+          status: "cancelled",
+          candidate: undefined,
           revision: operation.revision + 1,
           updatedAt: at,
         },

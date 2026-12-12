@@ -2,7 +2,8 @@ import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CommitHoverCard } from "../../src/renderer/src/rail/CommitHoverCard";
-import type { GitCommitEntry } from "../../src/shared/git";
+import type { GitCommitEntry, GitCommitRef, GitLogTracking } from "../../src/shared/git";
+import { graphRows } from "../../src/renderer/src/rail/history-graph";
 
 /**
  * The commit hover card (commit-history plan step 4).
@@ -15,6 +16,14 @@ import type { GitCommitEntry } from "../../src/shared/git";
 const NOW = 1_700_000_000_000;
 const SHA = "a".repeat(40);
 
+function ref(kind: GitCommitRef["kind"], label: string): GitCommitRef {
+  return {
+    kind,
+    label,
+    refname: `refs/${kind === "local" ? "heads" : kind === "remote" ? "remotes" : "tags"}/${label}`,
+  };
+}
+
 function commit(overrides: Partial<GitCommitEntry> = {}): GitCommitEntry {
   return {
     sha: SHA,
@@ -23,6 +32,7 @@ function commit(overrides: Partial<GitCommitEntry> = {}): GitCommitEntry {
     body: "",
     author: "Ada",
     at: NOW - 5 * 60_000,
+    parents: [],
     refs: [],
     head: false,
     ...overrides,
@@ -55,8 +65,15 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+const TRACKING: GitLogTracking = {
+  headSha: null,
+  branchRef: "refs/heads/main",
+  upstream: { state: "resolved", refname: "refs/remotes/origin/main", sha: "" },
+};
+
 function renderCard(entry: GitCommitEntry = commit()): void {
-  render(<CommitHoverCard entry={entry} branch="main" remotes={["origin"]} now={NOW} />);
+  const graph = graphRows([entry])[0]!;
+  render(<CommitHoverCard entry={entry} tracking={TRACKING} now={NOW} graph={graph} />);
 }
 
 describe("the commit hover card", () => {
@@ -64,7 +81,7 @@ describe("the commit hover card", () => {
     renderCard(
       commit({
         body: "Body line one\nBody line two",
-        refs: ["main", "origin/main", "v1.0"],
+        refs: [ref("local", "main"), ref("remote", "origin/main"), ref("tag", "v1.0")],
       }),
     );
 

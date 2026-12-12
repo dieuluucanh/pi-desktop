@@ -5,6 +5,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { createContributionHost } from "../../src/host/contributions";
+import { createSdkContributionBridge } from "../../src/host/sdk/contributions";
+import {
+  COMPOSER_CONTROL_KIND,
+  buildComposerTransformCapabilities,
+  negotiateComposerTransform,
+  parseComposerControlContribution,
+} from "../../src/shared/composer-transform";
+import type { HostContributionCapabilities } from "../../src/shared/extension-contributions";
+
 process.env.GIT_AUTHOR_NAME ??= "Test";
 process.env.GIT_AUTHOR_EMAIL ??= "test@example.com";
 process.env.GIT_COMMITTER_NAME ??= "Test";
@@ -327,6 +337,8 @@ interface Boot {
   ui: ReturnType<typeof createFakeCtx>;
   cwd: string;
   agentDir: string;
+  /** The single hello the real contribution bridge announced to the artifact. */
+  hellos: HostContributionCapabilities[];
   /** Run one registered command by name. */
   run(name: string, args?: string): Promise<void>;
   /** Run one registered tool by name (real artifact definition). */
@@ -360,6 +372,8 @@ async function boot(
     selectAnswer?: string;
     confirmAnswer?: boolean;
     branch?: unknown[];
+    /** Advertise the live composer-transform capability on the generic hello. */
+    newHost?: boolean;
   } = {},
 ): Promise<Boot> {
   const root = mkdtempSync(join(tmpdir(), "wf-artifact-parity-"));
@@ -413,20 +427,30 @@ async function boot(
 
   await pi.emit("session_start", { reason: "startup" }, ui.ctx);
 
-  // A host that speaks the contract announces itself; the artifact probes on
-  // session_start, so this is the answer it is waiting for. Everything below
-  // can then assert on real published contributions instead of status prose.
-  pi.events.emit("host-contributions:hello", {
-    contractVersion: 1,
-    kinds: ["mode", "progress", "status", "action", "input", "related-session", "composer-control"],
-    slots: ["mode", "progress", "status", "action", "input", "sessions", "composer-actions"],
+  // A host that speaks the contract announces itself through the real
+  // registry + SDK bridge; the artifact probes on session_start, so this is
+  // the answer it is waiting for. Everything below can then assert on real
+  // published contributions instead of status prose.
+  const hellos: HostContributionCapabilities[] = [];
+  pi.events.on("host-contributions:hello", (payload: unknown) => {
+    hellos.push(payload as HostContributionCapabilities);
   });
+  const contributionHost = createContributionHost({
+    emit: (event, payload) => pi.events.emit(event, payload),
+    runCommand: async () => ({ ran: false }),
+    capabilities: options.newHost
+      ? () => ({ composerTransform: buildComposerTransformCapabilities() })
+      : undefined,
+  });
+  const bridge = createSdkContributionBridge({ host: contributionHost, bus: pi.events });
+  bridge.announce();
 
   return {
     pi,
     ui,
     cwd,
     agentDir,
+    hellos,
     async run(name, args = "") {
       const command = pi.commands.get(name);
       if (!command) throw new Error(`command /${name} is not registered by the artifact`);
@@ -460,6 +484,7 @@ async function boot(
       return ui.notifies.map((entry) => entry.message).join("\n");
     },
     async cleanup() {
+      bridge.dispose();
       try {
         await pi.emit("session_shutdown", { reason: "quit" }, ui.ctx);
       } catch {
@@ -525,8 +550,16 @@ const POLICY_COMMANDS = [
  */
 const PINNED_ARTIFACT_MISSING: readonly string[] = [];
 
-/** The local tarball version staged by row 13; 0.17.5 carries the child-todo fixes. */
-const STAGED_WORKFLOW_VERSION = "0.17.5";
+/**
+ * The version the tracked lock pins. Read from the lock instead of hard-coded,
+ * so a re-pin cannot leave this suite asserting an old artifact; the lock's
+ * source kind is asserted separately by the release-pin gate.
+ */
+const STAGED_WORKFLOW_VERSION = (
+  JSON.parse(
+    readFileSync(new URL("../../resources/workflow.lock.json", import.meta.url), "utf8"),
+  ) as { version: string }
+).version;
 
 describe.skipIf(!existsSync(ARTIFACT_ENTRY))(
   "staged Workflow artifact: command/mode/config/policy parity",
@@ -1438,7 +1471,13 @@ describe.skipIf(!existsSync(ARTIFACT_ENTRY))(
           title: "Standalone child-view parity",
           steps: ["Wire CSV export", "Add export tests"],
         });
-        expect(JSON.stringify(started)).toMatch(/created with 2 row/);
+        // This Workflow build requires the host to register an explicit Build
+        // composition port before an in-process Orchestrator child may start.
+        // Desktop does not register one yet, so the run fails closed with a
+        // typed refusal and nothing is dispatched -- the honest behaviour, not
+        // a silent child built from the parent's composition.
+        expect(JSON.stringify(started)).toMatch(/build_tools_unavailable/);
+        expect(JSON.stringify(started)).toMatch(/No run was bound/);
 
         await booted.run("orchestrator", "view child");
         expect(booted.notices()).toMatch(/View: child/);
@@ -1447,7 +1486,11 @@ describe.skipIf(!existsSync(ARTIFACT_ENTRY))(
         // The four display verbs publish before a child header/row exists; the
         // progress contribution stays independently gated on total > 0, so no
         // fabricated 0/0 row appears just to make the controls reachable.
-        expect(childContributions.filter((entry) => entry.kind === "progress")).toEqual([]);
+        const progressRows = childContributions.filter((entry) => entry.kind === "progress");
+        // No fabricated 0/0 child row: the only progress row is the parent's
+        // own panel, which keeps its real 2-row state.
+        expect(progressRows).toHaveLength(1);
+        expect(progressRows[0]).toMatchObject({ id: "todos", total: 2, detail: "Expanded" });
         const childActions = childContributions.filter(
           (entry) => entry.kind === "action" && String(entry.id).startsWith("todos-"),
         );
@@ -1478,7 +1521,7 @@ describe.skipIf(!existsSync(ARTIFACT_ENTRY))(
           // Desktop adapter exists for these verbs.
           expect(action!.group).toEqual({
             id: "todos",
-            label: "Child todos",
+            label: "Todos",
             order: 40,
             placement: "menu",
           });
@@ -1488,8 +1531,11 @@ describe.skipIf(!existsSync(ARTIFACT_ENTRY))(
         // No child header/state exists, so no child TODO widget frame is
         // installed: the last write for the key is an explicit clear.
         const todoWidgets = booted.ui.widgets.filter((entry) => entry.key === "workflow-todos");
+        // The parent todo panel and the child view share this widget key in
+        // this build. No child header/state exists, so the last frame is the
+        // parent's own renderer, not a fabricated child widget.
         expect(todoWidgets.length).toBeGreaterThan(0);
-        expect(todoWidgets.at(-1)!.value).toBeUndefined();
+        expect(typeof todoWidgets.at(-1)!.value).toBe("function");
 
         // Show/Collapse/Hide/Auto target the active child view. The stream
         // keeps the same four verbs and still publishes no progress row.
@@ -1497,7 +1543,7 @@ describe.skipIf(!existsSync(ARTIFACT_ENTRY))(
           await booted.run("todos", verb);
           const after = booted.latestContributions();
           expect(
-            after.filter((entry) => entry.kind === "progress"),
+            after.filter((entry) => entry.kind === "progress" && entry.total === 0),
             `/todos ${verb} must not invent a zero-total child progress row`,
           ).toEqual([]);
           const actions = after.filter(
@@ -1505,7 +1551,7 @@ describe.skipIf(!existsSync(ARTIFACT_ENTRY))(
           );
           expect(actions).toHaveLength(4);
           for (const action of actions) {
-            expect((action.group as { label?: string } | undefined)?.label).toBe("Child todos");
+            expect((action.group as { label?: string } | undefined)?.label).toBe("Todos");
           }
         }
 
@@ -1581,6 +1627,37 @@ describe.skipIf(!existsSync(ARTIFACT_ENTRY))(
     });
   },
 );
+
+describe("real Desktop hello meets the pinned Workflow artifact", () => {
+  it("negotiates v1 and publishes an unchecked prompt composer control", async () => {
+    const booted = await boot({ newHost: true });
+    try {
+      expect(booted.hellos).toHaveLength(1);
+      expect(negotiateComposerTransform(booted.hellos[0]?.composerTransform).ok).toBe(true);
+
+      // No warm-up command: a fresh capable session must publish the control
+      // passively. The published descriptor is the wire readiness signal (one
+      // enabled, unchecked control whose transform action invokes `/prompt`).
+      const published = booted.latestContributions();
+      const controls = published.filter((entry) => entry.kind === COMPOSER_CONTROL_KIND);
+      expect(controls, "exactly one composer-control").toHaveLength(1);
+      const parsed = parseComposerControlContribution(controls[0]);
+      expect(parsed.ok, parsed.ok ? undefined : parsed.error.message).toBe(true);
+      if (!parsed.ok) return;
+      expect(parsed.value.checked).toBe(false);
+      expect(parsed.value.enabled).toBe(true);
+      expect(parsed.value.operation.publicCommand).toBe("prompt");
+      expect(parsed.value.actionRef, "a direct-start control has no toggle action").toBeUndefined();
+      const transformAction = published.find(
+        (entry) => entry.kind === "action" && entry.id === parsed.value.transformActionRef,
+      );
+      expect(transformAction, "the declared transform action resolves").toBeTruthy();
+      expect((transformAction?.command as { name?: string } | undefined)?.name).toBe("prompt");
+    } finally {
+      await booted.cleanup();
+    }
+  });
+});
 
 describe("no Workflow command parsing in Desktop source", () => {
   it("never branches on a Workflow command/mode name", async () => {

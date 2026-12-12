@@ -494,6 +494,8 @@ describe("per-tab operation reducer", () => {
       });
     })();
 
+    // A benign republish (an unrelated status row moved the owner revision, the
+    // control still names the same target) keeps the operation alive.
     const republished = reduceComposerOperation(startState, {
       type: "descriptor",
       snapshot: snapshot(
@@ -506,7 +508,24 @@ describe("per-tab operation reducer", () => {
         { revision: 2 },
       ),
     });
-    expect(deriveComposerOperation(republished).conflict?.kind).toBe("stale-descriptor");
+    const benign = deriveComposerOperation(republished);
+    expect(benign.conflict).toBeNull();
+    expect(benign.isRunning).toBe(true);
+
+    // A retarget (the control now resolves a different same-owner action) is a
+    // real descriptor change and must still fence the old operation.
+    const retargeted = reduceComposerOperation(republished, {
+      type: "descriptor",
+      snapshot: snapshot(
+        [
+          control("alpha-composer", { checked: true, actionRef: "toggle-2" }),
+          action("toggle-2", "prompt-toggle"),
+          action("transform"),
+        ],
+        { revision: 3 },
+      ),
+    });
+    expect(deriveComposerOperation(retargeted).conflict?.kind).toBe("stale-descriptor");
 
     const rebound = reduceComposerOperation(startState, {
       type: "binding",
@@ -667,5 +686,121 @@ describe("generic runtime has no extension identifiers", () => {
     ]) {
       expect(withoutComments(path).toLowerCase()).not.toContain("workflow");
     }
+  });
+});
+
+describe("candidate authorization", () => {
+  function withCandidate(conflictKind?: string) {
+    let state = reduceComposerOperation(
+      composerTabOperation(createComposerOperationRegistry(), "tab-1"),
+      {
+        type: "descriptor",
+        snapshot: snapshot([
+          control("alpha-composer", { checked: true }),
+          action("toggle", "prompt-toggle"),
+          action("transform"),
+        ]),
+      },
+    );
+    state = reduceComposerOperation(state, { type: "binding", binding: BINDING });
+    state = reduceComposerOperation(state, {
+      type: "start",
+      requestId: "req-candidate-1",
+      ownerId: OWNER,
+      controlId: "alpha-composer",
+      binding: BINDING,
+      descriptorGeneration: state.projection.controls[0]!.descriptorGeneration,
+      baseRevision: 1,
+      baseAttachmentRevision: 1,
+    });
+    state = reduceComposerOperation(state, {
+      type: "started",
+      receipt: {
+        contract: "composer-transform-v1",
+        requestId: "req-candidate-1",
+        operationId: "op-candidate-1",
+        status: "started",
+        binding: BINDING,
+        startedAt: 1,
+      },
+    });
+    state = reduceComposerOperation(state, {
+      type: "candidate",
+      candidate: {
+        contract: "composer-transform-v1",
+        requestId: "req-candidate-1",
+        operationId: "op-candidate-1",
+        candidateRevision: 1,
+        text: "Please improve the prompt.",
+        at: 2,
+      },
+    });
+    if (conflictKind) {
+      state = reduceComposerOperation(state, {
+        type: "candidate-conflict",
+        kind: conflictKind,
+        message: "Your draft changed while it was being refined.",
+      });
+    }
+    return deriveComposerOperation(state);
+  }
+
+  it("allows an explicit replace after a draft-moved conflict", () => {
+    const plain = withCandidate();
+    expect(plain.canApply).toBe(true);
+    const moved = withCandidate("stale-base");
+    expect(moved.canApply).toBe(true);
+    expect(moved.candidateText).toBe("Please improve the prompt.");
+  });
+
+  it("refuses replace once the operation is no longer current", () => {
+    let state = reduceComposerOperation(
+      composerTabOperation(createComposerOperationRegistry(), "tab-1"),
+      {
+        type: "descriptor",
+        snapshot: snapshot([
+          control("alpha-composer", { checked: true }),
+          action("toggle", "prompt-toggle"),
+          action("transform"),
+        ]),
+      },
+    );
+    state = reduceComposerOperation(state, { type: "binding", binding: BINDING });
+    state = reduceComposerOperation(state, {
+      type: "start",
+      requestId: "req-candidate-2",
+      ownerId: OWNER,
+      controlId: "alpha-composer",
+      binding: BINDING,
+      descriptorGeneration: state.projection.controls[0]!.descriptorGeneration,
+      baseRevision: 1,
+    });
+    state = reduceComposerOperation(state, {
+      type: "started",
+      receipt: {
+        contract: "composer-transform-v1",
+        requestId: "req-candidate-2",
+        operationId: "op-candidate-2",
+        status: "started",
+        binding: BINDING,
+        startedAt: 1,
+      },
+    });
+    state = reduceComposerOperation(state, {
+      type: "candidate",
+      candidate: {
+        contract: "composer-transform-v1",
+        requestId: "req-candidate-2",
+        operationId: "op-candidate-2",
+        candidateRevision: 1,
+        text: "Please improve the prompt.",
+        at: 2,
+      },
+    });
+    state = reduceComposerOperation(state, { type: "cancel" });
+    const view = deriveComposerOperation(state);
+    expect(view.canApply).toBe(false);
+    // The text stays viewable even though it can no longer replace the draft.
+    expect(view.candidateText).toBe("Please improve the prompt.");
   });
 });

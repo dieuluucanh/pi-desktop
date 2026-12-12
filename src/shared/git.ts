@@ -56,8 +56,12 @@ export type GitUnavailableReason =
   | "bare_repo"
   /** The folder does not exist or cannot be read. */
   | "no_folder"
-  /** The repository is in the middle of an operation git wants finished first. */
-  | "operation_in_progress";
+  /**
+   * Discovery succeeded but `git status` failed for a reason that is not a
+   * missing binary or a timeout (an index lock, a half-written index). The
+   * folder is a repository, so the rail must offer a retry, never Initialize.
+   */
+  | "status_failed";
 
 /** A repository git is willing to work with. */
 export interface GitRepoInfo {
@@ -83,6 +87,19 @@ export interface GitRepoInfo {
   remotes: string[];
   /** `{ name, source }` where source says which config file supplied it. */
   identity: GitIdentity | null;
+  /**
+   * The per-worktree operation Git left in place, verified by a separate probe.
+   * `null` is a verified absence (ordinary reads and writes are allowed);
+   * `unknown` means the metadata could not be checked, so reads stay available
+   * but every write fails closed without claiming a merge.
+   */
+  operation: GitRepoOperation | null;
+  /**
+   * Opaque revision key over HEAD, the active upstream and every observed ref.
+   * Absent or `null` means the ref inventory could not be verified (a timeout, a
+   * failed read or a truncated buffer), so History must not claim "no commits".
+   */
+  historyRefsKey?: string | null;
 }
 
 /** The commit account, and where git read it from. */
@@ -92,6 +109,15 @@ export interface GitIdentity {
   /** `repo` is `.git/config`, `global` is the user's `~/.gitconfig`, `system` the rest. */
   source: "repo" | "global" | "system" | "unknown";
 }
+
+/**
+ * A long-running operation git left in place, as observed from *this* worktree's
+ * Git directory. `null` means verification succeeded and nothing is in flight;
+ * `unknown` means the metadata could not be read, so a writer must fail closed
+ * without claiming a merge while reads stay available.
+ */
+export type GitRepoOperation =
+  "merge" | "rebase" | "rebase-apply" | "cherry-pick" | "revert" | "sequencer" | "unknown";
 
 /* ------------------------------------------------------------------- files */
 
@@ -114,6 +140,23 @@ export interface GitFileEntry {
   staged: boolean;
   /** True when the work tree differs from the index (the "Changes" group). */
   unstaged: boolean;
+  /**
+   * True for an unmerged path whose work-tree file does not exist (porcelain v2
+   * `<mW>` all zeros). A conflict row must not offer Open when it is set.
+   */
+  worktreeMissing?: boolean;
+}
+
+/** The namespace a decoration belongs to. */
+export type GitRefKind = "local" | "remote" | "tag";
+
+/** One decoration on a commit, typed by the ref namespace it came from. */
+export interface GitCommitRef {
+  kind: GitRefKind;
+  /** Full refname (`refs/heads/main`, `refs/remotes/origin/main`, `refs/tags/v1`). */
+  refname: string;
+  /** Display label (`main`, `origin/main`, `v1`). */
+  label: string;
 }
 
 /** One page of the commit log. */
@@ -130,11 +173,41 @@ export interface GitCommitEntry {
   author: string;
   /** Author time, epoch milliseconds. */
   at: number;
-  /** Branch/tag decoration names, without `HEAD ->` noise. */
-  refs: string[];
+  /** Ordered parent shas (`%P`), in git's order. */
+  parents: string[];
+  /** Branch/tag decorations, namespace-typed. */
+  refs: GitCommitRef[];
   /** True for the commit HEAD points at. */
   head: boolean;
 }
+
+/** The exact upstream state for the checked-out branch. */
+export type GitUpstreamState =
+  | { state: "none" }
+  | { state: "gone"; refname: string }
+  | { state: "resolved"; refname: string; sha: string };
+
+/** HEAD identity and the configured upstream of the loaded history page. */
+export interface GitLogTracking {
+  /** Full HEAD commit id, or null on an unborn HEAD. */
+  headSha: string | null;
+  /** Exact `refs/heads/...` when attached, null when detached or unborn. */
+  branchRef: string | null;
+  upstream: GitUpstreamState;
+}
+
+/** The History block's log read outcome, never a bare array on failure. */
+export type GitLogResult =
+  | {
+      kind: "page";
+      entries: GitCommitEntry[];
+      hasMore: boolean;
+      /** Opaque revision token to echo on the next continuation. */
+      revision: string;
+      tracking: GitLogTracking;
+    }
+  | { kind: "changed" }
+  | { kind: "error"; message: string; retryable: true };
 
 /** A stash entry, for the Git section's stash list. */
 export interface GitStashEntry {
@@ -167,13 +240,35 @@ export interface GitSnapshot {
   staged: GitFileEntry[];
   /** Files the work tree differs by (the Changes group). */
   changed: GitFileEntry[];
+  /**
+   * Unmerged paths, represented exactly once and never duplicated into
+   * `staged`/`changed`. The rail renders these as their own Conflicts group.
+   */
+  conflicts: GitFileEntry[];
+  /**
+   * Unmerged paths observed before the snapshot cap. Commit readiness and the
+   * clean state use this count, so a conflict without a surviving row still
+   * blocks a commit and never reads as clean.
+   */
+  conflictCount: number;
   /** Truncated at {@link MAX_STATUS_PATHS}. */
   truncated: boolean;
-  /** Files changed relative to HEAD (`staged.length + changed.length`, capped). */
+  /**
+   * Unique changed paths relative to HEAD, each counted once — including an
+   * unmerged path that is neither staged nor unstaged in the ordinary sense.
+   * This is the pre-truncation total; the three lists are capped separately.
+   */
   totalChanged: number;
   stashes: GitStashEntry[];
   /** A recent operation failure the rail should show once (cleared on refresh). */
   error?: GitOperationError;
+  /**
+   * The classified reason the last `git status` read failed, for a retriable
+   * read error (an index lock, an unreadable index). It is carried only by an
+   * unavailable snapshot and is absent again after the next successful read; it
+   * is deliberately separate from `error`, which records an action failure.
+   */
+  statusError?: GitOperationError;
   /** ISO timestamp of the status read. */
   fetchedAt: string;
 }
@@ -228,6 +323,20 @@ export interface GitDiff {
   /** True when the patch exceeded {@link MAX_DIFF_BYTES} and was not parsed. */
   tooLarge: boolean;
   truncated: boolean;
+  /**
+   * True when the live index (or Git's own output) showed unresolved conflicts
+   * for this read. Git prints a combined section for a three-stage work-tree
+   * conflict and a `* Unmerged path` line for other shapes; neither is a
+   * unified patch. When true there is nothing here to stage hunk by hunk.
+   */
+  conflicted?: boolean;
+  /**
+   * Display-safe, deduplicated, bounded conflict paths. Empty is not evidence
+   * of a clean index: a name can be unsafe to show or beyond the display cap.
+   */
+  conflictedPaths?: string[];
+  /** Fixed application copy explaining what the reader did and did not show. */
+  conflictMessage?: string;
 }
 
 /**
@@ -285,6 +394,10 @@ export interface GitLogRequest {
   limit?: number;
   skip?: number;
   path?: string;
+  /** The previous page's opaque revision token; required for a continuation. */
+  revision?: string;
+  /** The last loaded full sha; checked with a one-row overlap. */
+  anchor?: string;
 }
 
 /** The outcome of a git action, including a classified failure. */
@@ -318,6 +431,13 @@ export type GitAction =
   | { kind: "discard"; paths: string[]; untracked: boolean }
   /** Commit the index. `amend` replaces HEAD instead of adding a commit. */
   | { kind: "commit"; message: string; amend: boolean }
+  /**
+   * Deliberately stage one currently unmerged path's work-tree state: its
+   * current contents (including conflict markers the user kept), or its
+   * deletion when the file is gone. Never inferred and never part of a bulk
+   * stage; the caller confirms which outcome it expects.
+   */
+  | { kind: "stage-conflict"; path: string }
   /** Write a repository-local identity (never global: that is the user's file). */
   | { kind: "set-identity"; name: string; email: string }
   | { kind: "stash-push"; message: string | null }
@@ -342,6 +462,7 @@ export const GIT_ACTION_KINDS: readonly GitActionKind[] = [
   "unstage-hunk",
   "discard",
   "commit",
+  "stage-conflict",
   "set-identity",
   "stash-push",
   "stash-pop",
@@ -402,6 +523,8 @@ export function syncProgressLabel(kind: GitActionKind): string {
 export type GitFailureCode =
   | "git_missing"
   | "not_a_repo"
+  | "operation_in_progress"
+  | "operation_check_failed"
   | "index_locked"
   | "auth_required"
   | "non_fast_forward"
@@ -481,6 +604,10 @@ const FAILURE_PATTERNS: ReadonlyArray<{ code: GitFailureCode; pattern: RegExp }>
 const FIX_BY_CODE: Partial<Record<GitFailureCode, string>> = {
   git_missing:
     "Install Git and make sure it is on PATH, then reopen the rail. Source control and checkpoints need it.",
+  operation_in_progress:
+    "Finish or abort the operation in a terminal (for example git merge --abort, git rebase --abort, or git cherry-pick --abort), then refresh Source Control and retry.",
+  operation_check_failed:
+    "Check that the repository and its Git directory are readable, then refresh Source Control and retry.",
   index_locked:
     "Another git process is running (or an earlier one crashed). Close it, or delete .git/index.lock if nothing else is running.",
   auth_required:
@@ -503,6 +630,8 @@ const FIX_BY_CODE: Partial<Record<GitFailureCode, string>> = {
 };
 
 const RECOVERABLE: ReadonlySet<GitFailureCode> = new Set<GitFailureCode>([
+  "operation_in_progress",
+  "operation_check_failed",
   "index_locked",
   "auth_required",
   "non_fast_forward",
@@ -531,6 +660,22 @@ export function firstGitLine(text: string | undefined): string {
     .map((entry) => entry.replace(/^(?:error|fatal|warning):\s*/i, "").trim())
     .find((entry) => entry.length > 0);
   return (line ?? "").slice(0, 500);
+}
+
+/**
+ * Builds a failure for a code the engine already knows (a marker it confirmed,
+ * an unreadable Git directory). It shares `FIX_BY_CODE`/`RECOVERABLE` with
+ * {@link classifyGitFailure} so the two paths cannot drift, and never invents
+ * stderr for a condition that did not come from git's output.
+ */
+export function buildGitFailure(code: GitFailureCode, message: string): GitOperationError {
+  const fix = FIX_BY_CODE[code];
+  return {
+    code,
+    message,
+    ...(fix ? { fix } : {}),
+    recoverable: RECOVERABLE.has(code),
+  };
 }
 
 /**
@@ -577,13 +722,7 @@ export function classifyGitFailure(input: {
   const match = FAILURE_PATTERNS.find((entry) => entry.pattern.test(text));
   const code: GitFailureCode = match?.code ?? "unknown";
   const message = firstGitLine(text) || `git exited with code ${input.code ?? "unknown"}`;
-  const fix = FIX_BY_CODE[code];
-  return {
-    code,
-    message,
-    ...(fix ? { fix } : {}),
-    recoverable: RECOVERABLE.has(code),
-  };
+  return buildGitFailure(code, message);
 }
 
 /** The user-facing sentence for a folder git cannot serve. */
@@ -599,8 +738,8 @@ export function gitUnavailableMessage(reason: GitUnavailableReason): string {
       return "This folder is a bare repository, so it has no working tree to show.";
     case "no_folder":
       return "This folder does not exist any more.";
-    case "operation_in_progress":
-      return "Git is in the middle of an operation (a merge, rebase or cherry-pick). Finish it in a terminal first.";
+    case "status_failed":
+      return "Git could not read this repository's status. Another git process may be holding the index; try again, or use a terminal.";
   }
 }
 
@@ -765,6 +904,10 @@ export function parseGitAction(value: unknown): GitAction | null {
       if (record.amend !== undefined && typeof record.amend !== "boolean") return null;
       return { kind: "commit", message, amend: record.amend === true };
     }
+    case "stage-conflict": {
+      if (!isSafeRepoPath(record.path)) return null;
+      return { kind: "stage-conflict", path: record.path };
+    }
     case "set-identity": {
       const name = sanitizeIdentityName(record.name);
       const email = sanitizeIdentityEmail(record.email);
@@ -886,6 +1029,18 @@ export function parseGitLogRequest(value: unknown): GitLogRequest {
     if (!isSafeRepoPath(record.path)) throw new Error("git: invalid log path");
     request.path = record.path;
   }
+  if (record.revision !== undefined) {
+    if (typeof record.revision !== "string" || !/^[0-9a-f]{16,64}$/.test(record.revision)) {
+      throw new Error("git: invalid log revision");
+    }
+    request.revision = record.revision;
+  }
+  if (record.anchor !== undefined) {
+    if (typeof record.anchor !== "string" || !/^[0-9a-f]{40,64}$/.test(record.anchor)) {
+      throw new Error("git: invalid log anchor");
+    }
+    request.anchor = record.anchor;
+  }
   return request;
 }
 
@@ -918,6 +1073,11 @@ function sanitizeFileEntry(value: unknown): GitFileEntry | null {
     status,
     staged: record.staged === true,
     unstaged: record.unstaged === true,
+    // A valid boolean survives either way: `false` is a meaningful "the
+    // work-tree file exists", not a missing value.
+    ...(typeof record.worktreeMissing === "boolean"
+      ? { worktreeMissing: record.worktreeMissing }
+      : {}),
   };
 }
 
@@ -948,6 +1108,28 @@ function sanitizeIdentity(value: unknown): GitIdentity | null {
   };
 }
 
+const GIT_OPERATIONS: readonly GitRepoOperation[] = [
+  "merge",
+  "rebase",
+  "rebase-apply",
+  "cherry-pick",
+  "revert",
+  "sequencer",
+  "unknown",
+];
+
+/**
+ * Keeps a valid operation value or an explicit verified-absence `null`; a
+ * missing or unrecognised value becomes `unknown`, never `null`, because an
+ * unreadable answer is not evidence that nothing is in flight.
+ */
+function sanitizeRepoOperation(value: unknown): GitRepoOperation | null {
+  if (value === null) return null;
+  return GIT_OPERATIONS.includes(value as GitRepoOperation)
+    ? (value as GitRepoOperation)
+    : "unknown";
+}
+
 function sanitizeRepoInfo(value: unknown): GitRepoInfo | null {
   const record = RECORD(value);
   if (typeof record.root !== "string" || record.root.length === 0) return null;
@@ -970,6 +1152,11 @@ function sanitizeRepoInfo(value: unknown): GitRepoInfo | null {
           .slice(0, 50)
       : [],
     identity: sanitizeIdentity(record.identity),
+    operation: sanitizeRepoOperation(record.operation),
+    historyRefsKey:
+      typeof record.historyRefsKey === "string" && /^[0-9a-f]{16,64}$/.test(record.historyRefsKey)
+        ? record.historyRefsKey
+        : null,
   };
 }
 
@@ -1008,7 +1195,7 @@ const UNAVAILABLE_REASONS: readonly GitUnavailableReason[] = [
   "not_a_repo",
   "bare_repo",
   "no_folder",
-  "operation_in_progress",
+  "status_failed",
   "timeout",
 ];
 
@@ -1021,20 +1208,45 @@ export function sanitizeGitSnapshot(value: unknown): GitSnapshot {
   const available = record.available === true && record.repo !== undefined;
   const staged = sanitizeFileEntries(record.staged);
   const changed = sanitizeFileEntries(record.changed);
+  const conflicts = sanitizeFileEntries(record.conflicts);
+  // The count is pre-cap, so it is at least the retained rows. A hostile or
+  // missing value can never report fewer conflicts than the list shows.
+  const conflictCount = Math.max(
+    conflicts.length,
+    Math.floor(asNumber(record.conflictCount, conflicts.length)),
+  );
+  // Count each path once. A partially staged file appears in both `staged` and
+  // `changed` but is one changed path; unmerged rows are counted once too, and
+  // the pre-cap conflict count adds the rows the list could not retain.
+  const ordinaryPaths = new Set<string>();
+  for (const entry of staged) ordinaryPaths.add(entry.path);
+  for (const entry of changed) ordinaryPaths.add(entry.path);
+  const conflictPaths = new Set<string>();
+  for (const entry of conflicts) conflictPaths.add(entry.path);
+  let listedUnique = ordinaryPaths.size;
+  for (const path of conflictPaths) {
+    if (!ordinaryPaths.has(path)) listedUnique += 1;
+  }
+  const unlistedConflicts = Math.max(0, conflictCount - conflictPaths.size);
+  const minimumChanged = listedUnique + unlistedConflicts;
   const error = sanitizeOperationError(record.error);
+  const statusError = sanitizeOperationError(record.statusError);
   const snapshot: GitSnapshot = {
     projectPath: typeof record.projectPath === "string" ? record.projectPath : "",
     available,
     staged,
     changed,
+    conflicts,
+    conflictCount,
     truncated: record.truncated === true,
     totalChanged: Math.max(
-      0,
-      Math.floor(asNumber(record.totalChanged, staged.length + changed.length)),
+      minimumChanged,
+      Math.floor(asNumber(record.totalChanged, minimumChanged)),
     ),
     stashes: sanitizeStashes(record.stashes),
     fetchedAt: typeof record.fetchedAt === "string" ? record.fetchedAt : new Date(0).toISOString(),
     ...(error ? { error } : {}),
+    ...(statusError ? { statusError } : {}),
   };
   if (!available) {
     const fallback: GitUnavailableReason = reason ?? "not_a_repo";
@@ -1067,6 +1279,8 @@ export function emptyGitSnapshot(
     message: gitUnavailableMessage(reason),
     staged: [],
     changed: [],
+    conflicts: [],
+    conflictCount: 0,
     truncated: false,
     totalChanged: 0,
     stashes: [],
@@ -1128,4 +1342,13 @@ export function describeGitHead(repo: GitRepoInfo | undefined): string {
 /** True when the snapshot has something worth committing. */
 export function hasStagedChanges(snapshot: GitSnapshot | undefined): boolean {
   return (snapshot?.staged.length ?? 0) > 0;
+}
+
+/**
+ * True when a support bundle should call the repository dirty. A conflict is a
+ * changed path even when it is one of the pre-cap rows the snapshot could not
+ * retain, so the count is consulted as well as the total.
+ */
+export function isGitSnapshotDirty(snapshot: GitSnapshot | undefined): boolean {
+  return (snapshot?.totalChanged ?? 0) > 0 || (snapshot?.conflictCount ?? 0) > 0;
 }

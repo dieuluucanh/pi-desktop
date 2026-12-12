@@ -1,9 +1,15 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it } from "vitest";
 import { DiffDialog } from "../../src/renderer/src/rail/DiffDialog";
 import { useAppStore } from "../../src/renderer/src/state/app-store";
-import type { GitDiff, GitDiffFile, GitDiffHunk } from "../../src/shared/git";
+import type {
+  GitDiff,
+  GitDiffFile,
+  GitDiffHunk,
+  GitRepoOperation,
+  GitSnapshot,
+} from "../../src/shared/git";
 import { DEFAULT_PREFS } from "../../src/shared/prefs";
 import { installBridge } from "./fixtures";
 
@@ -55,11 +61,42 @@ function diff(overrides: Partial<GitDiff> = {}): GitDiff {
 
 let handles: ReturnType<typeof installBridge>;
 
+/** A healthy repository snapshot; only the operation changes in these tests. */
+function snapshot(operation: GitRepoOperation | null = null): GitSnapshot {
+  return {
+    projectPath: PROJECT,
+    available: true,
+    repo: {
+      root: PROJECT,
+      gitDir: `${PROJECT}/.git`,
+      branch: "main",
+      head: "abc1234",
+      detached: false,
+      empty: false,
+      upstream: null,
+      ahead: 0,
+      behind: 0,
+      remotes: [],
+      identity: null,
+      operation,
+    },
+    staged: [],
+    changed: [],
+    conflicts: [],
+    conflictCount: 0,
+    truncated: false,
+    totalChanged: 0,
+    stashes: [],
+    fetchedAt: new Date(0).toISOString(),
+  };
+}
+
 function seed(overrides: Partial<GitDiff> = {}, loading = false): void {
   handles = installBridge();
   useAppStore.setState({
     prefs: { ...DEFAULT_PREFS, drafts: {} },
     gitDiff: { projectPath: PROJECT, request: { path: "src/a.ts" }, diff: diff(overrides) },
+    git: { [PROJECT]: snapshot() },
     gitDiffLoading: loading,
     gitErrors: {},
   });
@@ -197,6 +234,63 @@ describe("hunk staging", () => {
     expect(diffCall?.payload).toEqual({ path: "src/a.ts" });
   });
 
+  it("drops every hunk action when an operation starts with the dialog open", () => {
+    render(<DiffDialog />);
+    expect(screen.getByRole("button", { name: "Stage hunk 1 of src/a.ts" })).toBeInTheDocument();
+
+    act(() => useAppStore.setState({ git: { [PROJECT]: snapshot("merge") } }));
+    expect(
+      screen.queryByRole("button", { name: "Stage hunk 1 of src/a.ts" }),
+    ).not.toBeInTheDocument();
+    // The diff itself stays readable.
+    expect(screen.getByText("line one")).toBeInTheDocument();
+  });
+
+  it("drops every hunk action while the index has unmerged entries", () => {
+    render(<DiffDialog />);
+    expect(screen.getByRole("button", { name: "Stage hunk 1 of src/a.ts" })).toBeInTheDocument();
+
+    act(() =>
+      useAppStore.setState({
+        git: {
+          [PROJECT]: {
+            ...snapshot(),
+            conflicts: [
+              {
+                path: "src/conflict.ts",
+                origPath: null,
+                status: "conflicted",
+                staged: false,
+                unstaged: false,
+              },
+            ],
+            conflictCount: 1,
+          },
+        },
+      }),
+    );
+    // `git apply --cached` cannot carry a three-way resolution, so the button
+    // must not advertise it. The diff itself stays readable.
+    expect(
+      screen.queryByRole("button", { name: "Stage hunk 1 of src/a.ts" }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText("line one")).toBeInTheDocument();
+  });
+
+  it("drops every hunk action when the snapshot becomes unavailable", () => {
+    render(<DiffDialog />);
+    act(() =>
+      useAppStore.setState({
+        git: {
+          [PROJECT]: { ...snapshot(), available: false, repo: undefined, reason: "status_failed" },
+        },
+      }),
+    );
+    expect(
+      screen.queryByRole("button", { name: "Stage hunk 1 of src/a.ts" }),
+    ).not.toBeInTheDocument();
+  });
+
   it("offers no hunk action for a commit diff", () => {
     seed({ scope: "commit" });
     render(<DiffDialog />);
@@ -211,5 +305,81 @@ describe("hunk staging", () => {
     // side, so only the row's whole-file Stage action is meaningful.
     expect(screen.getByTestId("diff-file-src/a.ts")).toHaveTextContent("U");
     expect(screen.queryByRole("button", { name: /stage hunk/i })).not.toBeInTheDocument();
+  });
+});
+
+describe("conflict notice", () => {
+  const MESSAGE =
+    "Some changed paths have unresolved conflicts, so Git does not give them an ordinary unified diff. Ordinary changes are still listed. Resolve the conflicts in your editor or a terminal, then refresh.";
+
+  it("shows the notice and its paths instead of a false 'no differences'", () => {
+    seed({
+      files: [],
+      conflicted: true,
+      conflictedPaths: ["src/conflicted.ts"],
+      conflictMessage: MESSAGE,
+    });
+    render(<DiffDialog />);
+    expect(screen.getByTestId("diff-conflicts")).toHaveTextContent(MESSAGE);
+    expect(screen.getByTestId("diff-conflict-paths")).toHaveTextContent("src/conflicted.ts");
+    // A notice is not an empty diff.
+    expect(screen.queryByTestId("diff-empty")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /hunk/i })).not.toBeInTheDocument();
+  });
+
+  it("keeps the readable ordinary file beside the notice", () => {
+    seed({ conflicted: true, conflictedPaths: ["src/conflicted.ts"], conflictMessage: MESSAGE });
+    render(<DiffDialog />);
+    expect(screen.getByTestId("diff-conflicts")).toBeInTheDocument();
+    expect(screen.getByTestId("diff-file-src/a.ts")).toHaveTextContent("line one");
+    // The ordinary patch stays readable, but no hunk write is offered while the
+    // same read observed an unmerged index.
+    expect(screen.queryByRole("button", { name: /Stage hunk/i })).not.toBeInTheDocument();
+  });
+
+  it("warns even when no conflict path can be displayed", () => {
+    seed({
+      files: [],
+      conflicted: true,
+      conflictedPaths: [],
+      conflictMessage: `${MESSAGE} The conflict paths could not be shown here.`,
+    });
+    render(<DiffDialog />);
+    expect(screen.getByTestId("diff-conflicts")).toHaveTextContent("could not be shown");
+    expect(screen.queryByTestId("diff-conflict-paths")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("diff-empty")).not.toBeInTheDocument();
+  });
+
+  it("drops hunk actions when this diff observed a conflict, even on a clean snapshot", () => {
+    render(<DiffDialog />);
+    expect(screen.getByRole("button", { name: "Stage hunk 1 of src/a.ts" })).toBeInTheDocument();
+
+    act(() =>
+      useAppStore.setState({
+        gitDiff: {
+          projectPath: PROJECT,
+          request: { path: "src/a.ts" },
+          diff: diff({ conflicted: true, conflictedPaths: ["src/a.ts"], conflictMessage: MESSAGE }),
+        },
+      }),
+    );
+    expect(
+      screen.queryByRole("button", { name: "Stage hunk 1 of src/a.ts" }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText("line one")).toBeInTheDocument();
+  });
+
+  it("shows the too-large warning and the notice together", () => {
+    seed({ files: [], tooLarge: true, conflicted: true, conflictMessage: MESSAGE });
+    render(<DiffDialog />);
+    expect(screen.getByTestId("diff-too-large")).toBeInTheDocument();
+    expect(screen.getByTestId("diff-conflicts")).toHaveTextContent(MESSAGE);
+    expect(screen.queryByTestId("diff-empty")).not.toBeInTheDocument();
+  });
+
+  it("still starts every hunk action when the read is clean", () => {
+    render(<DiffDialog />);
+    expect(screen.getByRole("button", { name: "Stage hunk 1 of src/a.ts" })).toBeInTheDocument();
+    expect(screen.queryByTestId("diff-conflicts")).not.toBeInTheDocument();
   });
 });

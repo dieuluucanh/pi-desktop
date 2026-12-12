@@ -1,4 +1,4 @@
-import { act, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { beforeEach, describe, expect, it } from "vitest";
 
 import { ProjectRail } from "../../src/renderer/src/layout/ProjectRail";
@@ -50,6 +50,8 @@ function resetStore(): void {
     activeTabId: "t1",
     transcripts: {},
     sessionStates: {},
+    commitDrafts: {},
+    commitDraftFallback: {},
     git: {},
     checkpoints: {},
     gitWatched: null,
@@ -118,6 +120,35 @@ describe("where the rail appears", () => {
     expect(screen.queryByTestId("rail-panel")).not.toBeInTheDocument();
     expect(screen.getByTestId("rail-strip")).toBeInTheDocument();
   });
+
+  it("keeps the unsent commit message across a collapse and a menu switch", () => {
+    installBridge();
+    act(() => {
+      useAppStore.setState({
+        git: { [APP]: { ...emptyGitSnapshot(APP), available: true } },
+      });
+    });
+    render(<ProjectRail />);
+
+    // The message is the draft's; the box is only one view of it.
+    fireEvent.change(screen.getByLabelText("Commit message"), {
+      target: { value: "keep this unsent" },
+    });
+
+    // Clicking the active menu collapses the body, which unmounts the box.
+    fireEvent.click(screen.getByTestId("rail-menu-source-control"));
+    expect(screen.queryByTestId("rail-panel")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("commit-box")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("rail-menu-source-control"));
+    expect(screen.getByLabelText("Commit message")).toHaveValue("keep this unsent");
+
+    // A different menu replaces the body; returning restores the same draft.
+    fireEvent.click(screen.getByTestId("rail-menu-checkpoints"));
+    expect(screen.queryByLabelText("Commit message")).not.toBeInTheDocument();
+    expect(screen.getByTestId("rail-panel")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("rail-menu-source-control"));
+    expect(screen.getByLabelText("Commit message")).toHaveValue("keep this unsent");
+  });
 });
 
 describe("the scope the rail uses", () => {
@@ -131,6 +162,37 @@ describe("the scope the rail uses", () => {
     // The header names the project folder, not the tab's cwd.
     expect(screen.getByRole("heading", { name: "Source Control" })).toHaveAttribute("title", APP);
     expect(screen.getByTestId("rail-scope-folder")).toHaveTextContent("app");
+  });
+
+  it("keeps Git rail project-scoped while the commit box waits for tab agreement", () => {
+    installBridge();
+    const available = (folder: string) => ({
+      ...emptyGitSnapshot(folder),
+      available: true,
+    });
+    act(() => {
+      useAppStore.setState({
+        project: { path: APP, name: "app" },
+        tabs: [tab("t1", OTHER)],
+        activeTabId: "t1",
+        git: { [APP]: available(APP), [OTHER]: available(OTHER) },
+      });
+    });
+    render(<ProjectRail />);
+
+    // The rail describes the selected project, not the active tab's folder.
+    expect(screen.getByRole("heading", { name: "Source Control" })).toHaveAttribute("title", APP);
+    expect(screen.getByTestId("rail-scope-folder")).toHaveTextContent("app");
+    // The tab disagrees with the rail, so it must not show the project fallback.
+    expect(screen.queryByTestId("commit-box")).not.toBeInTheDocument();
+
+    // Selecting the tab's project keeps the same project-first rule and makes
+    // the owner eligible; the box then renders for that tab and destination.
+    act(() => {
+      useAppStore.setState({ project: { path: OTHER, name: "other" } });
+    });
+    expect(screen.getByRole("heading", { name: "Source Control" })).toHaveAttribute("title", OTHER);
+    expect(screen.getByTestId("commit-box")).toBeInTheDocument();
   });
 
   it("falls back to the session's folder when no project is selected", () => {
@@ -179,6 +241,42 @@ describe("the scope the rail uses", () => {
     render(<ProjectRail />);
 
     expect(screen.getByTestId("rail-menu-count-source-control")).toHaveTextContent("2");
+  });
+
+  it("counts a conflict once alongside the ordinary changes", () => {
+    installBridge();
+    act(() => {
+      useAppStore.setState({
+        tabs: [tab("t1", APP)],
+        activeTabId: "t1",
+        git: {
+          [APP]: {
+            ...emptyGitSnapshot(APP),
+            available: true,
+            staged: [
+              { path: "s.ts", origPath: null, status: "modified", staged: true, unstaged: false },
+            ],
+            changed: [
+              { path: "c.ts", origPath: null, status: "modified", staged: false, unstaged: true },
+            ],
+            conflicts: [
+              {
+                path: "x.ts",
+                origPath: null,
+                status: "conflicted",
+                staged: false,
+                unstaged: false,
+              },
+            ],
+            conflictCount: 1,
+          },
+        },
+      });
+    });
+    render(<ProjectRail />);
+
+    // One staged + one changed + one conflict, never the conflict twice.
+    expect(screen.getByTestId("rail-menu-count-source-control")).toHaveTextContent("3");
   });
 });
 

@@ -336,7 +336,10 @@ export async function dispatchSdkAttachments(
       try {
         const deadline = now() + PERSISTENCE_WINDOW_MS;
         for (;;) {
-          const entry = findPersistedUserEntry(safe!.session, baselineEntryCount, message);
+          const entry = findPersistedUserEntry(safe!.session, baselineEntryCount, message, {
+            text,
+            images,
+          });
           if (entry) {
             association = appendAttachmentSubmissionAssociation(safe!.session, {
               planId: safe!.planId,

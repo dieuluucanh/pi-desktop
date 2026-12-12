@@ -94,7 +94,10 @@ export function ProjectRail(): React.JSX.Element | null {
     },
     {
       id: "source-control",
-      count: (snapshot?.staged.length ?? 0) + (snapshot?.changed.length ?? 0),
+      count:
+        (snapshot?.staged.length ?? 0) +
+        (snapshot?.changed.length ?? 0) +
+        Math.max(snapshot?.conflictCount ?? 0, snapshot?.conflicts.length ?? 0),
       // Source Control pins the composer and the sync verbs and scrolls the lists
       // itself, so the host must not wrap it in a scroller.
       scroll: "self",

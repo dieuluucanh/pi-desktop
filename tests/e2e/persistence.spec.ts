@@ -33,7 +33,7 @@ test("@smoke restores a session tab and its transcript after a restart", async (
     .getByRole("button", { name: /new session/i })
     .first()
     .click();
-  const composer = app.window.getByLabel("Prompt");
+  const composer = app.window.getByLabel("Prompt", { exact: true });
   await expect(composer).toBeVisible({ timeout: 30_000 });
 
   app.provider.enqueue({ kind: "text", text: "before the restart" });
@@ -53,7 +53,7 @@ test("@smoke restores a session tab and its transcript after a restart", async (
 
   // The resumed session is usable: a new prompt streams a reply.
   app.provider.enqueue({ kind: "text", text: "after the restart" });
-  const resumed = app.window.getByLabel("Prompt");
+  const resumed = app.window.getByLabel("Prompt", { exact: true });
   await expect(resumed).toBeVisible({ timeout: 30_000 });
   await resumed.fill("are you still there?");
   await resumed.press("Enter");
@@ -101,7 +101,7 @@ test("@smoke restores more than eight session tabs and sixteen editor tabs", asy
   // A restored tab wakes on first use; the old cap would have rejected the
   // ninth tab instead of restoring it.
   await sessionStrip.getByRole("tab", { name: "session-9" }).click();
-  await expect(app.window.getByLabel("Prompt")).toBeVisible({ timeout: 30_000 });
+  await expect(app.window.getByLabel("Prompt", { exact: true })).toBeVisible({ timeout: 30_000 });
   const hint = app.window.getByTestId("status-hint");
   if ((await hint.count()) > 0) await expect(hint).not.toContainText(/limit/i);
 });

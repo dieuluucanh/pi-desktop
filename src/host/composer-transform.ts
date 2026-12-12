@@ -28,14 +28,12 @@
  */
 
 import {
-  COMPOSER_CONTROL_ICONS,
-  COMPOSER_CONTROL_KIND,
-  COMPOSER_CONTROL_SLOT,
   COMPOSER_TRANSFORM_CONTRACT,
   COMPOSER_TRANSFORM_EVENTS,
   COMPOSER_TRANSFORM_LIMITS,
-  COMPOSER_TRANSFORM_VERSION,
   armComposerRendezvous,
+  buildComposerTransformCapabilities,
+  buildComposerTransformSessionBlock,
   composerTransformDiagnostics,
   formatComposerBootstrapArgs,
   formatComposerGrant,
@@ -57,8 +55,10 @@ import {
   type ComposerControlContribution,
   type ComposerProjectedAction,
   type ComposerTransformApplyReceipt,
+  type ComposerTransformBinding,
   type ComposerTransformCancelReceipt,
   type ComposerTransformCandidate,
+  type ComposerTransformCapabilities,
   type ComposerTransformCurrentStatus,
   type ComposerTransformError,
   type ComposerTransformErrorCode,
@@ -66,6 +66,7 @@ import {
   type ComposerTransformOperation,
   type ComposerTransformProgress,
   type ComposerTransformResult,
+  type ComposerTransformSessionBlock,
   type ComposerTransformStartRequest,
   type ComposerTransformStartedReceipt,
   type ComposerTransformState,
@@ -155,13 +156,14 @@ export interface ComposerTransformHost {
   current(raw: unknown): ComposerTransformResult<ComposerTransformCurrentStatus>;
   cancel(raw: unknown): ComposerTransformResult<ComposerTransformCancelReceipt>;
   applied(raw: unknown): ComposerTransformResult<ComposerTransformApplyReceipt>;
-  capabilities(): {
-    contractVersion: typeof COMPOSER_TRANSFORM_VERSION;
-    kinds: readonly string[];
-    slots: readonly string[];
-    maxFrameBytes: number;
-    icons: readonly string[];
-  };
+  capabilities(): ComposerTransformSessionBlock | ComposerTransformCapabilities;
+  /**
+   * The canonical capability+binding block for the live session, or undefined
+   * when no session is bound. This is the single projection the composer hello,
+   * the generic contribution hello and `SessionSnapshot.composerTransform` all
+   * consume; it never mints a second identity per transport.
+   */
+  sessionBlock(): ComposerTransformSessionBlock | undefined;
   announce(): void;
   /**
    * Cancels every live operation/grant without dropping the bounded settled
@@ -311,6 +313,68 @@ export function createComposerTransformHost(
   const settled = new Map<string, SettledJob>();
   const offs: Array<() => void> = [];
   let disposed = false;
+
+  /**
+   * The canonical binding for the live session attachment.
+   *
+   * One identity, minted by the host that owns the session, consumed by both
+   * the Workflow extension (through the capability hello) and the renderer
+   * (through `SessionSnapshot.composerTransform`). The binding id is
+   * unpredictable CSPRNG output so a host restart cannot revive an old binding
+   * even when the SDK session id and the numeric epoch repeat. A missing
+   * CSPRNG or a missing session means no binding at all: the block is omitted
+   * and every consumer refuses instead of inventing identity.
+   */
+  let cachedBinding:
+    { sessionId: string; epoch: number; binding: ComposerTransformBinding } | undefined;
+
+  const bindingOrUndefined = (): ComposerTransformBinding | undefined => {
+    const current = options.binding();
+    if (!current.sessionId) {
+      cachedBinding = undefined;
+      return undefined;
+    }
+    if (
+      cachedBinding &&
+      cachedBinding.sessionId === current.sessionId &&
+      cachedBinding.epoch === current.epoch
+    ) {
+      return cachedBinding.binding;
+    }
+    if (typeof options.randomBytes !== "function") {
+      cachedBinding = undefined;
+      return undefined;
+    }
+    let bytes: Uint8Array;
+    try {
+      bytes = options.randomBytes(16);
+    } catch (error) {
+      report(error);
+      cachedBinding = undefined;
+      return undefined;
+    }
+    if (bytes.length !== 16) {
+      cachedBinding = undefined;
+      return undefined;
+    }
+    let hex = "";
+    for (const byte of bytes) hex += byte.toString(16).padStart(2, "0");
+    const binding: ComposerTransformBinding = {
+      sessionId: current.sessionId,
+      epoch: current.epoch,
+      bindingId: `host-${hex}`,
+      // The host's own attachment generation. The epoch already rotates on
+      // every attach/rebind, so a stale operation cannot match a newer one.
+      hostGeneration: current.epoch,
+    };
+    cachedBinding = { sessionId: current.sessionId, epoch: current.epoch, binding };
+    return binding;
+  };
+
+  const sessionBlock = (): ComposerTransformSessionBlock | undefined => {
+    const binding = bindingOrUndefined();
+    return binding ? buildComposerTransformSessionBlock(binding) : undefined;
+  };
 
   const report = (error: unknown): void => {
     try {
@@ -567,12 +631,22 @@ export function createComposerTransformHost(
         },
       };
     }
-    if (targets.value.toggle.id !== request.actionId) {
+    if (targets.value.toggle) {
+      if (targets.value.toggle.id !== request.actionId) {
+        return {
+          ok: false,
+          error: {
+            code: "invalid-reference",
+            message: "actionId does not name the declared toggle action",
+          },
+        };
+      }
+    } else if (request.actionId !== undefined) {
       return {
         ok: false,
         error: {
           code: "invalid-reference",
-          message: "actionId does not name the declared toggle action",
+          message: "a toggle-less control must not send an actionId",
         },
       };
     }
@@ -678,22 +752,30 @@ export function createComposerTransformHost(
         onCandidate(candidate: ComposerTransformCandidate) {
           if (job.disposed || isComposerTransformTerminal(job.state)) return;
           markClaimed(job);
-          if (candidate.candidateRevision <= job.revision) {
+          // Candidate identity and the transport/status sequence are separate
+          // namespaces (prompt-refinement follow-up). The real Workflow adapter
+          // emits its first candidate as revision 1 while the status sequence
+          // has already advanced past 1 through progress frames; comparing the
+          // two rejected every genuine candidate. Only candidates are compared
+          // with candidates, and the status sequence keeps increasing on its
+          // own.
+          const previous = job.candidate?.candidateRevision;
+          if (previous !== undefined && candidate.candidateRevision <= previous) {
             report(
               new ComposerTransformHostError(
                 "stale-revision",
-                "a candidate cannot replace an equal or older revision",
+                "a candidate cannot replace an equal or older candidate revision",
               ),
             );
             return;
           }
           job.candidate = candidate;
           job.state = "candidate";
-          job.revision = candidate.candidateRevision;
+          job.revision += 1;
           job.updatedAt = candidate.at;
           emit(COMPOSER_TRANSFORM_EVENTS.result, candidate, job);
           log(
-            `composer-transform ${job.request.requestId} ${job.operationId} candidate ${candidate.candidateRevision}`,
+            `composer-transform ${job.request.requestId} ${job.operationId} candidate ${candidate.candidateRevision} status=${job.revision}`,
           );
         },
         onFailure(failure: ComposerTransformFailure) {
@@ -994,13 +1076,12 @@ export function createComposerTransformHost(
     return { ok: true, value: parsed.value };
   };
 
-  const capabilities = () => ({
-    contractVersion: COMPOSER_TRANSFORM_VERSION,
-    kinds: [COMPOSER_CONTROL_KIND] as readonly string[],
-    slots: [COMPOSER_CONTROL_SLOT] as readonly string[],
-    maxFrameBytes: COMPOSER_TRANSFORM_LIMITS.maxAggregateFrameBytes,
-    icons: COMPOSER_CONTROL_ICONS as readonly string[],
-  });
+  const capabilities = (): ComposerTransformSessionBlock | ComposerTransformCapabilities => {
+    const binding = bindingOrUndefined();
+    return binding
+      ? buildComposerTransformSessionBlock(binding)
+      : buildComposerTransformCapabilities();
+  };
 
   const announce = (): void => {
     try {
@@ -1098,6 +1179,7 @@ export function createComposerTransformHost(
     cancel,
     applied,
     capabilities,
+    sessionBlock,
     announce,
     invalidate,
     reset,

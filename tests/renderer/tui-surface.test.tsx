@@ -483,12 +483,38 @@ describe("paste into an extension frame", () => {
 });
 
 describe("TuiSlotFrame", () => {
-  it("renders a read-only frame", () => {
+  it("renders a read-only frame with no geometry of its own", () => {
     render(
       <TuiSlotFrame frame={{ seq: 1, width: 10, height: 1, lines: ["footer"], cursor: null }} />,
     );
     expect(screen.getByText("footer")).toBeInTheDocument();
-    expect(document.querySelector("[data-tui-slot]")).toBeTruthy();
+    const slot = document.querySelector("[data-tui-slot]") as HTMLElement;
+    expect(slot).toBeTruthy();
+    expect(slot.getAttribute("class")).toBeNull();
+    for (const geometry of [
+      "h-10",
+      "max-h-10",
+      "max-h-24",
+      "overflow-y-auto",
+      "overflow-x-hidden",
+      "overflow-x-auto",
+    ]) {
+      expect(slot.className).not.toContain(geometry);
+    }
+  });
+
+  it("takes header geometry from its call site, not from the slot component", () => {
+    // `SessionView` keeps this class string on the header call site; the
+    // footer call site passes none because the new region owns its geometry.
+    render(
+      <TuiSlotFrame
+        frame={{ seq: 1, width: 10, height: 1, lines: ["header"], cursor: null }}
+        className="shrink-0 border-t border-line py-1"
+      />,
+    );
+    expect(screen.getByText("header")).toBeInTheDocument();
+    const slot = document.querySelector("[data-tui-slot]") as HTMLElement;
+    expect(slot.className).toBe("shrink-0 border-t border-line py-1");
   });
 });
 

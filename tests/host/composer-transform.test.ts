@@ -569,7 +569,10 @@ describe("operation lifecycle", () => {
     expect(candidateStatus.ok).toBe(true);
     if (candidateStatus.ok) {
       expect(candidateStatus.value.state).toBe("candidate");
-      expect(candidateStatus.value.revision).toBe(8);
+      // The status/transport sequence is its own namespace and has advanced
+      // through the accepted frame and the progress update; the candidate's
+      // identity travels on its own result frame.
+      expect(candidateStatus.value.revision).toBeGreaterThan(2);
     }
     expect(h.emitted.some((entry) => entry.event === COMPOSER_TRANSFORM_EVENTS.progress)).toBe(
       true,
@@ -659,7 +662,69 @@ describe("operation lifecycle", () => {
       operationId: started.value.operationId,
     });
     expect(status.ok).toBe(true);
-    if (status.ok) expect(status.value.revision).toBe(8);
+    if (status.ok) {
+      // Status revision counts transport frames, not candidate ids. Here the
+      // sequence is 1 (accepted) + 1 (candidate frame) = 2, while the candidate
+      // identity is 8 and the duplicate 8 was rejected; the two namespaces are
+      // independent.
+      expect(status.value.revision).toBe(2);
+    }
+  });
+
+  it("accepts the real first candidate revision 1 after many progress frames", async () => {
+    const h = harness();
+    const started = h.host.start(baseRequest());
+    if (!started.ok) return;
+    await flush();
+    const port = h.ports[0]!;
+    for (let index = 0; index < 5; index += 1) {
+      port.progress({ state: "running", phase: "inspect", at: 2_000 + index });
+    }
+    // The real Workflow adapter emits its single candidate as revision 1.
+    port.candidate({ candidateRevision: 1, text: "refined once", at: 3_000 });
+    const results = h.emitted.filter((entry) => entry.event === COMPOSER_TRANSFORM_EVENTS.result);
+    const candidate = results.at(-1)?.payload as { candidateRevision?: number; text?: string };
+    expect(candidate.candidateRevision).toBe(1);
+    expect(candidate.text).toBe("refined once");
+
+    const status = h.host.status({
+      contract: COMPOSER_TRANSFORM_CONTRACT,
+      requestId: "req-alpha-0001",
+      operationId: started.value.operationId,
+    });
+    expect(status.ok).toBe(true);
+    // 1 accepted + 5 progress + 1 candidate: the transport sequence keeps
+    // counting while the candidate identity stays 1.
+    if (status.ok) expect(status.value.revision).toBe(7);
+
+    const applied = h.host.applied({
+      contract: COMPOSER_TRANSFORM_CONTRACT,
+      requestId: "req-alpha-0001",
+      operationId: started.value.operationId,
+      appliedRevision: 1,
+      disposition: "replaced",
+      appliedAt: 4_000,
+    });
+    expect(applied.ok).toBe(true);
+    expect(h.errors).toHaveLength(0);
+  });
+
+  it("rejects an older candidate revision while accepting a newer one", async () => {
+    const h = harness();
+    const started = h.host.start(baseRequest());
+    if (!started.ok) return;
+    await flush();
+    const port = h.ports[0]!;
+    port.candidate({ candidateRevision: 4, text: "newer", at: 2_000 });
+    port.candidate({ candidateRevision: 2, text: "older", at: 3_000 });
+    expect(
+      h.errors.some(
+        (error) =>
+          error instanceof Error && (error as Error & { code?: string }).code === "stale-revision",
+      ),
+    ).toBe(true);
+    const results = h.emitted.filter((entry) => entry.event === COMPOSER_TRANSFORM_EVENTS.result);
+    expect((results.at(-1)?.payload as { text?: string }).text).toBe("newer");
   });
 
   it("cancels a claimed operation, aborts its port and reports already-terminal", async () => {

@@ -6,6 +6,8 @@
  * extension ecosystem uses, and a new SDK event needs no protocol change.
  */
 
+import type { ComposerTransformSessionBlock } from "../shared/composer-transform";
+
 export interface ModelSummary {
   id: string;
   provider: string;
@@ -56,6 +58,13 @@ export interface SessionSnapshot {
   steeringMode: string | null;
   followUpMode: string | null;
   autoRetry: boolean;
+  /**
+   * The live composer-transform capability+binding block (prompt-refinement
+   * follow-up). One host-owned identity feeds the extension hello, the generic
+   * contribution hello and this snapshot, so the renderer never synthesizes a
+   * binding. Absent on an unbound/unavailable host and on older hosts.
+   */
+  composerTransform?: ComposerTransformSessionBlock;
 }
 
 /** The narrow `AgentSession` surface `sessionSnapshot` reads. */

@@ -162,6 +162,14 @@ describe("the panel body", () => {
     expect(panel).not.toHaveTextContent("3");
   });
 
+  it("clips its own width so a child cannot paint over the strip", () => {
+    setRail({ open: true, activeMenu: "source-control" });
+    render(<RightRail menus={menus()} />);
+    // `overflow-hidden` is the hard guard behind the scope-text wrap fix: an
+    // unbreakable child is clipped by the panel, never painted over the strip.
+    expect(screen.getByTestId("rail-panel")).toHaveClass("min-w-0", "overflow-hidden");
+  });
+
   it("collapses from its title row", async () => {
     setRail({ open: true, activeMenu: "checkpoints" });
     render(<RightRail menus={menus()} />);

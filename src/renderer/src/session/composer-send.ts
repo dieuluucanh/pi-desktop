@@ -69,7 +69,9 @@ export type ComposerSendRefusalReason =
   | "input-locked"
   | "active-operation"
   | "empty-text"
-  | "images-only";
+  | "images-only"
+  /** The staged built-in command ran in a host that never negotiated the structured path. */
+  | "unsupported-host";
 
 export type ComposerSendRoute =
   | { kind: "normal" }
@@ -134,7 +136,7 @@ export function planComposerSend(input: ComposerSendRouteInput): ComposerSendRou
     };
   }
 
-  if (operation.isRunning || operation.isAwaitingInput || operation.hasCandidate) {
+  if (operation.isRunning || operation.isAwaitingInput) {
     return {
       kind: "refuse",
       reason: "active-operation",
@@ -287,7 +289,7 @@ export function buildComposerTransformStart(
       requestId,
       ownerId: control.ownerId,
       controlId: control.id,
-      actionId: control.actionRef,
+      ...(control.actionRef === undefined ? {} : { actionId: control.actionRef }),
       transformActionId: control.transformActionRef,
       contributionRevision: control.descriptorGeneration.revision,
       binding,

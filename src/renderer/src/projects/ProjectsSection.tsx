@@ -18,6 +18,7 @@ import { Switch } from "../ui/switch";
 import { InlineRename } from "../ui/inline-rename";
 import { TabMenu } from "../layout/TabMenu";
 import { useAppStore } from "../state/app-store";
+import { effectiveTabStatus, useEffectiveTabStatus } from "../state/tab-status";
 import { ProjectSettingsDialog } from "./ProjectSettingsDialog";
 import { writeTabDrag } from "../layout/tab-drag";
 import { beginTabDrag, endTabDrag } from "../state/tab-drag-session";
@@ -127,11 +128,18 @@ function ProjectGroup({
     if (expanded && !inspection && !inspectionError) void inspectProject(project.path);
   }, [expanded, inspection, inspectionError, inspectProject, project.path]);
 
-  const running = sessionTabs.some((tab) => tab.status === "running");
+  // One boolean selector: the project dot only needs to know whether any of its
+  // sessions is working, not the whole extension surface (see TabChip's
+  // per-slice convention).
+  const running = useAppStore((state) =>
+    sessionTabs.some(
+      (tab) => effectiveTabStatus(tab.status, state.extensionUi[tab.id]?.working) === "running",
+    ),
+  );
 
   return (
     <div
-      className={`rounded-sm border ${active ? "border-accent/50" : "border-line"} bg-raised/40`}
+      className={`min-w-0 rounded-sm border ${active ? "border-accent/50" : "border-line"} bg-raised/40`}
       data-testid={`project-${project.name}`}
     >
       <div className="flex items-center gap-1 px-1 py-1">
@@ -158,7 +166,7 @@ function ProjectGroup({
         </button>
         {running ? (
           <span
-            className="size-1.5 rounded-full bg-accent"
+            className="size-1.5 shrink-0 rounded-full bg-accent"
             aria-label="running session"
             data-testid="project-running"
           />
@@ -167,9 +175,9 @@ function ProjectGroup({
       </div>
 
       {expanded ? (
-        <div className="flex flex-col gap-2 border-t border-line px-2 py-2 text-[11px] text-ink-muted">
+        <div className="flex min-w-0 flex-col gap-2 border-t border-line px-2 py-2 text-[11px] text-ink-muted">
           <Row label="Path">
-            <span className="truncate font-mono" title={project.path}>
+            <span className="min-w-0 max-w-full truncate font-mono" title={project.path}>
               {project.path}
             </span>
             <IconButton
@@ -182,9 +190,12 @@ function ProjectGroup({
 
           <Row label="Branch">
             {inspection?.gitBranch ? (
-              <span className="flex items-center gap-1">
-                <GitBranch className="size-3" aria-hidden />
-                {inspection.gitBranch}
+              <span
+                className="flex min-w-0 max-w-full items-center gap-1"
+                title={inspection.gitBranch}
+              >
+                <GitBranch className="size-3 shrink-0" aria-hidden />
+                <span className="min-w-0 truncate">{inspection.gitBranch}</span>
               </span>
             ) : (
               <span className="text-ink-faint">not a git repository</span>
@@ -195,26 +206,26 @@ function ProjectGroup({
             {inspection ? <ResourceChips resources={inspection.resources} /> : null}
             {!inspection && !inspectionError ? <span>inspecting…</span> : null}
             {inspectionError ? (
-              <span className="flex items-center gap-1 text-danger">
+              <span className="flex min-w-0 max-w-full items-center gap-1 break-words text-danger">
                 {inspectionError}
                 <IconButton
                   label="Retry inspection"
                   onClick={() => void inspectProject(project.path)}
                 >
-                  <RefreshCw className="size-3" aria-hidden />
+                  <RefreshCw className="size-3 shrink-0" aria-hidden />
                 </IconButton>
               </span>
             ) : null}
           </Row>
 
           <Row label="Sessions">
-            <span className="truncate font-mono" title={inspection?.sessionDir}>
+            <span className="min-w-0 max-w-full truncate font-mono" title={inspection?.sessionDir}>
               {inspection?.sessionDir ?? "—"}
             </span>
           </Row>
 
           <Row label="Settings">
-            <span className="flex flex-wrap items-center gap-1">
+            <span className="flex min-w-0 max-w-full flex-wrap items-center gap-1">
               <Switch
                 checked={project.useProjectSettings === true}
                 disabled={settingsBusy || !trustReady}
@@ -316,14 +327,17 @@ function SessionRow({ session }: { session: SessionTab }) {
   const activeTabId = useAppStore((state) => state.activeTabId);
   const activateTab = useAppStore((state) => state.activateTab);
   const renameSession = useAppStore((state) => state.renameSession);
+  const status = useEffectiveTabStatus(session);
   const [renaming, setRenaming] = useState(false);
   return (
     <div
-      className={`group flex items-center gap-1.5 rounded-xs px-1 py-0.5 text-left text-xs ${
+      className={`group flex min-w-0 items-center gap-1.5 rounded-xs px-1 py-0.5 text-left text-xs ${
         session.id === activeTabId ? "bg-surface text-ink" : "text-ink-muted hover:text-ink"
       }`}
       data-testid={`sidebar-session-${session.id}`}
       data-tab-id={session.id}
+      data-status={status}
+      data-host-status={session.status}
       // A session row is a drag source for the grid panes, exactly like a chip in
       // the strip (2026-11-03 plan).
       draggable
@@ -333,8 +347,8 @@ function SessionRow({ session }: { session: SessionTab }) {
       }}
       onDragEnd={() => endTabDrag()}
     >
-      <Badge tone={STATUS_TONE[session.status]} className="shrink-0 px-1 py-0 leading-3">
-        {session.status === "running" ? "●" : "○"}
+      <Badge tone={STATUS_TONE[status]} className="shrink-0 px-1 py-0 leading-3">
+        {status === "running" ? "●" : "○"}
       </Badge>
       {renaming ? (
         <InlineRename
@@ -363,7 +377,7 @@ function SessionRow({ session }: { session: SessionTab }) {
         onRename={() => setRenaming(true)}
         align="end"
         triggerLabel={`Session actions for ${session.title}`}
-        triggerClassName="opacity-0 group-hover:opacity-100 focus:opacity-100"
+        triggerClassName="shrink-0 opacity-0 group-hover:opacity-100 focus:opacity-100"
       />
     </div>
   );
@@ -385,6 +399,7 @@ function TrustChip({
   return (
     <button
       type="button"
+      className="shrink-0"
       title={`Project trust: ${label}`}
       aria-label={`Project trust: ${label}`}
       data-testid="project-trust"
@@ -411,10 +426,15 @@ function ResourceChips({ resources }: { resources?: Partial<PiProjectResources> 
   if (value.packages) chips.push("packages");
   if (chips.length === 0) return <span className="text-ink-faint">none</span>;
   return (
-    <span className="flex flex-wrap gap-1">
+    <span className="flex min-w-0 max-w-full flex-wrap gap-1">
       {chips.map((chip) => (
-        <Badge key={chip} tone="neutral" className="px-1.5 py-0 font-mono">
-          {chip}
+        <Badge
+          key={chip}
+          tone="neutral"
+          className="min-w-0 max-w-full px-1.5 py-0 font-mono"
+          title={chip}
+        >
+          <span className="min-w-0 truncate">{chip}</span>
         </Badge>
       ))}
     </span>
@@ -424,9 +444,11 @@ function ResourceChips({ resources }: { resources?: Partial<PiProjectResources> 
 /** Sets a project default from the active session, or clears it. */
 function Row({ label, children }: { label: string; children: React.ReactNode }) {
   return (
-    <div className="flex items-start gap-2">
+    <div className="flex min-w-0 items-start gap-2">
       <span className="w-16 shrink-0 text-ink-faint">{label}</span>
-      <span className="flex min-w-0 flex-1 flex-wrap items-center gap-1">{children}</span>
+      <span className="flex min-w-0 max-w-full flex-1 flex-wrap items-center gap-1">
+        {children}
+      </span>
     </div>
   );
 }

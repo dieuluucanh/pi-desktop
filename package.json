@@ -1,7 +1,7 @@
 {
   "name": "pi-desktop",
   "desktopName": "pi-desktop.desktop",
-  "version": "0.12.0",
+  "version": "0.13.0",
   "private": true,
   "description": "Pi Desktop — a standalone desktop app for the Pi coding agent (with zero-touch Pi for Office)",
   "type": "module",
@@ -21,6 +21,7 @@
   },
   "scripts": {
     "dev": "npm run build:host && node scripts/dev.mjs",
+    "dev:shared-agent": "npm run dev -- --shared-agent",
     "dev:host": "vite build --watch --config vite.host.config.ts",
     "dev:electron": "electron-vite dev --watch",
     "build": "npm run build:host && electron-vite build",
@@ -32,6 +33,7 @@
     "workflow:verify": "node scripts/verify-workflow-bundle.mjs",
     "workflow:package:verify": "node scripts/verify-packaged-workflow.mjs",
     "workflow:lock": "node scripts/stage-workflow-bundle.mjs --update-lock",
+    "workflow:release:verify": "node scripts/verify-workflow-release-pin.mjs",
     "release:extension": "node scripts/release-extension.mjs",
     "release:extension:status": "node scripts/release-extension.mjs --status",
     "pi:status": "node scripts/pi-agent.mjs --status",

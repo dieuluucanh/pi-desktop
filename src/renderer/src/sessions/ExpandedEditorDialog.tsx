@@ -20,6 +20,7 @@ import { Button } from "../ui/button";
  */
 export function ExpandedEditorDialog() {
   const open = useAppStore((state) => state.expandedEditorOpen);
+  const originTabId = useAppStore((state) => state.expandedEditorTabId);
   const close = useAppStore((state) => state.closeExpandedEditor);
 
   return (
@@ -33,7 +34,9 @@ export function ExpandedEditorDialog() {
         <DialogDescription>
           Save (Ctrl+Enter) writes this back into the composer. Esc cancels and keeps the draft.
         </DialogDescription>
-        {open ? <ExpandedEditorBody /> : null}
+        {/* Keyed by origin: opening the dialog for another tab remounts the body
+            so its text is seeded from that tab, never the previous one. */}
+        {open ? <ExpandedEditorBody key={originTabId ?? ""} /> : null}
       </DialogContent>
     </Dialog>
   );
@@ -45,12 +48,14 @@ function ExpandedEditorBody() {
   const close = useAppStore((state) => state.closeExpandedEditor);
   const save = useAppStore((state) => state.saveExpandedEditor);
   const openExternal = useAppStore((state) => state.openExternalEditor);
-  const activeTabId = useAppStore((state) => state.activeTabId);
+  // The tab this dialog was opened for. Save, Ctrl+Enter and the OS editor all
+  // stay on it even after the tab strip selects another tab.
+  const tabId = useAppStore((state) => state.expandedEditorTabId);
   const [text, setText] = useState(() => {
-    if (!activeTabId) return "";
+    if (!tabId) return "";
     const state = useAppStore.getState();
-    const draft = state.prefs.drafts[activeTabId] ?? "";
-    return state.expandPastes(activeTabId, draft);
+    const draft = state.prefs.drafts[tabId] ?? "";
+    return state.expandPastes(tabId, draft);
   });
 
   const lines = text.length === 0 ? 0 : text.split("\n").length;
@@ -66,7 +71,7 @@ function ExpandedEditorBody() {
           onKeyDown={(event) => {
             if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
               event.preventDefault();
-              if (activeTabId) save(activeTabId, text);
+              if (tabId) save(tabId, text);
             } else if (event.key === "Escape") {
               event.preventDefault();
               close();
@@ -90,7 +95,7 @@ function ExpandedEditorBody() {
           size="sm"
           variant="ghost"
           disabled={busy}
-          onClick={() => activeTabId && void openExternal(activeTabId)}
+          onClick={() => tabId && void openExternal(tabId)}
           title="Open the configured OS editor (this dialog is the guaranteed fallback)"
         >
           Open OS editor
@@ -98,7 +103,7 @@ function ExpandedEditorBody() {
         <Button size="sm" variant="ghost" onClick={close}>
           Cancel
         </Button>
-        <Button size="sm" variant="primary" onClick={() => activeTabId && save(activeTabId, text)}>
+        <Button size="sm" variant="primary" onClick={() => tabId && save(tabId, text)}>
           Save
         </Button>
       </div>
