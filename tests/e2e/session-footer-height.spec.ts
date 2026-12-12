@@ -368,35 +368,42 @@ test("the built-in footer is a fixed scrolling region and owns no other chrome",
       .poll(
         () =>
           region.evaluate((node, owner) => {
+            const report = (
+              kind: string,
+              reachable: boolean,
+              extra: Record<string, unknown>,
+            ): string =>
+              reachable ? `reachable:${kind}` : `unreachable:${kind} ${JSON.stringify(extra)}`;
             const row = node.querySelector<HTMLElement>(
               `[data-testid="contribution-row-${owner}:last"]`,
             );
-            if (!row) return { reachable: false, kind: "missing-row" };
+            if (!row) return "unreachable:missing-row";
             node.scrollTop = node.scrollHeight;
             const regionRect = node.getBoundingClientRect();
             let rowRect = row.getBoundingClientRect();
             const intersects =
               rowRect.bottom > regionRect.top + 1 && rowRect.top < regionRect.bottom - 1;
             if (!intersects) {
-              return {
-                reachable: false,
-                kind: "not-intersecting",
+              return report("not-intersecting", false, {
                 rowTop: rowRect.top,
                 rowBottom: rowRect.bottom,
                 regionTop: regionRect.top,
                 regionBottom: regionRect.bottom,
-              };
+              });
             }
             row.scrollIntoView({ block: "nearest" });
             rowRect = row.getBoundingClientRect();
             if (rowRect.height <= regionRect.height) {
-              return {
-                reachable:
-                  rowRect.top >= regionRect.top - 1 && rowRect.bottom <= regionRect.bottom + 1,
-                kind: "fits",
+              const reachable =
+                rowRect.top >= regionRect.top - 1 && rowRect.bottom <= regionRect.bottom + 1;
+              return report("fits", reachable, {
+                rowTop: rowRect.top,
+                rowBottom: rowRect.bottom,
+                regionTop: regionRect.top,
+                regionBottom: regionRect.bottom,
                 rowHeight: rowRect.height,
                 regionHeight: regionRect.height,
-              };
+              });
             }
             row.scrollIntoView({ block: "start" });
             const topRect = row.getBoundingClientRect();
@@ -406,18 +413,16 @@ test("the built-in footer is a fixed scrolling region and owns no other chrome",
             const bottomRect = row.getBoundingClientRect();
             const bottomReachable =
               bottomRect.bottom <= regionRect.bottom + 1 && bottomRect.bottom > regionRect.top;
-            return {
-              reachable: topReachable && bottomReachable,
-              kind: "tall",
+            return report("tall", topReachable && bottomReachable, {
               topReachable,
               bottomReachable,
               rowHeight: rowRect.height,
               regionHeight: regionRect.height,
-            };
+            });
           }, OWNER),
         { message: "the last contribution row must be reachable by scrolling" },
       )
-      .toMatchObject({ reachable: true });
+      .toMatch(/^reachable:(fits|tall)$/);
   }
   // Display zoom changes pixel dimensions but not the transcript/working-bar
   // relationship: the gap is the same at 100% and 200%.

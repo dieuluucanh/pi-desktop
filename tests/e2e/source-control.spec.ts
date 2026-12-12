@@ -88,6 +88,17 @@ async function readGraph(history: Locator): Promise<GraphReading | null> {
     // The graph is painted over the list; make sure the row we probe is actually
     // in the scroller's viewport before measuring anything.
     rows[0]?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    // The block header is sticky (28 px) and a row is only 24 px: a row aligned
+    // to the scroller top can sit entirely behind it. Move the scroller just
+    // enough that the probed row starts below the header, then re-measure.
+    const header = block.querySelector<HTMLElement>('[data-testid="history-header"]');
+    const headerBottom =
+      header?.getBoundingClientRect().bottom ?? block.getBoundingClientRect().top;
+    let firstRowBox = rows[0]?.getBoundingClientRect();
+    if (firstRowBox !== undefined && firstRowBox.bottom <= headerBottom) {
+      block.scrollTop += firstRowBox.top - headerBottom;
+      firstRowBox = rows[0]?.getBoundingClientRect();
+    }
     const svgBox = svg.getBoundingClientRect();
     const markers = [...svg.querySelectorAll<SVGGElement>('[data-testid^="commit-graph-"]')];
     const paths = [...svg.querySelectorAll<SVGPathElement>("path[data-graph-kind]")].map((path) => {
@@ -120,7 +131,6 @@ async function readGraph(history: Locator): Promise<GraphReading | null> {
       };
     });
 
-    const firstRow = rows[0]?.getBoundingClientRect();
     const scroller = block.getBoundingClientRect();
     const describeHit = (element: Element | null): string | null => {
       if (element === null) return null;
@@ -128,11 +138,11 @@ async function readGraph(history: Locator): Promise<GraphReading | null> {
       return `${element.tagName.toLowerCase()}${testId ? `[data-testid="${testId}"]` : ""}`;
     };
     let gutterPoint: Element | null = null;
-    if (firstRow !== undefined) {
-      const left = Math.max(svgBox.left, firstRow.left, scroller.left);
-      const right = Math.min(svgBox.right, firstRow.right, scroller.right);
-      const top = Math.max(firstRow.top, scroller.top);
-      const bottom = Math.min(firstRow.bottom, scroller.bottom);
+    if (firstRowBox !== undefined) {
+      const left = Math.max(svgBox.left, firstRowBox.left, scroller.left);
+      const right = Math.min(svgBox.right, firstRowBox.right, scroller.right);
+      const top = Math.max(firstRowBox.top, scroller.top, headerBottom);
+      const bottom = Math.min(firstRowBox.bottom, scroller.bottom);
       if (right > left && bottom > top) {
         gutterPoint = document.elementFromPoint((left + right) / 2, (top + bottom) / 2);
       }
@@ -142,7 +152,7 @@ async function readGraph(history: Locator): Promise<GraphReading | null> {
       width: Number(svg.getAttribute("width")),
       height: Number(svg.getAttribute("height")),
       rowCount: rows.length,
-      rowHeight: rows[0]?.getBoundingClientRect().height ?? 0,
+      rowHeight: firstRowBox?.height ?? 0,
       pointerEvents: getComputedStyle(svg).pointerEvents,
       paths,
       dots,
