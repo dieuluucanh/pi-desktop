@@ -48,6 +48,15 @@ test.afterEach(async () => {
  * than by parsing `d`: the assertions are about where the drawn endpoints and
  * dots actually are, and about the data contract the renderer advertises.
  */
+interface RectReading {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+  width: number;
+  height: number;
+}
+
 interface GraphReading {
   width: number;
   height: number;
@@ -78,6 +87,19 @@ interface GraphReading {
   hitInsideRow: boolean;
   /** What `elementFromPoint` actually found at the gutter probe, for diagnostics. */
   hitElement: string | null;
+  /** Probe point in CSS pixels, when a non-empty intersection produced one. */
+  probe: { x: number; y: number } | null;
+  /** Why no valid probe point was produced, if any. */
+  probeError: string | null;
+  /** The probed commit button and its `<li>` wrapper. */
+  buttonRect: RectReading | null;
+  rowRect: RectReading | null;
+  /** Sticky block header, history scroller and graph SVG. */
+  headerRect: RectReading | null;
+  scrollerRect: RectReading;
+  svgRect: RectReading;
+  /** `tag[data-testid]` from the hit element up to the history block. */
+  hitChain: string[];
 }
 
 async function readGraph(history: Locator): Promise<GraphReading | null> {
@@ -85,19 +107,43 @@ async function readGraph(history: Locator): Promise<GraphReading | null> {
     const svg = block.querySelector<SVGSVGElement>('[data-testid="commit-graph"]');
     if (svg === null) return null;
     const rows = [...block.querySelectorAll<HTMLButtonElement>('button[data-testid^="commit-"]')];
-    // The graph is painted over the list; make sure the row we probe is actually
-    // in the scroller's viewport before measuring anything.
-    rows[0]?.scrollIntoView({ block: "nearest", inline: "nearest" });
-    // The block header is sticky (28 px) and a row is only 24 px: a row aligned
-    // to the scroller top can sit entirely behind it. Move the scroller just
-    // enough that the probed row starts below the header, then re-measure.
+    const readingOf = (rect: DOMRect): RectReading => ({
+      left: rect.left,
+      top: rect.top,
+      right: rect.right,
+      bottom: rect.bottom,
+      width: rect.width,
+      height: rect.height,
+    });
+    const rectOf = (element: Element): RectReading => readingOf(element.getBoundingClientRect());
+    const maybeRectOf = (element: Element | null): RectReading | null =>
+      element === null ? null : rectOf(element);
     const header = block.querySelector<HTMLElement>('[data-testid="history-header"]');
-    const headerBottom =
-      header?.getBoundingClientRect().bottom ?? block.getBoundingClientRect().top;
-    let firstRowBox = rows[0]?.getBoundingClientRect();
-    if (firstRowBox !== undefined && firstRowBox.bottom <= headerBottom) {
-      block.scrollTop += firstRowBox.top - headerBottom;
-      firstRowBox = rows[0]?.getBoundingClientRect();
+    const scrollerRect = rectOf(block);
+    const headerBottom = Math.max(
+      scrollerRect.top,
+      header?.getBoundingClientRect().bottom ?? scrollerRect.top,
+    );
+
+    // Pick one button/li pair and make the button fully visible below the
+    // sticky header. If a row cannot be made fully visible, move to the next
+    // pair; every rect below comes from the chosen pair only.
+    let probeButton: HTMLButtonElement | null = null;
+    let probeRow: HTMLElement | null = null;
+    let buttonRect: RectReading | null = null;
+    for (const candidate of rows) {
+      candidate.scrollIntoView({ block: "nearest", inline: "nearest" });
+      let rect = candidate.getBoundingClientRect();
+      if (rect.top < headerBottom) {
+        block.scrollTop += rect.top - headerBottom;
+        rect = candidate.getBoundingClientRect();
+      }
+      if (rect.top >= headerBottom && rect.bottom <= scrollerRect.bottom) {
+        probeButton = candidate;
+        probeRow = candidate.parentElement;
+        buttonRect = readingOf(rect);
+        break;
+      }
     }
     const svgBox = svg.getBoundingClientRect();
     const markers = [...svg.querySelectorAll<SVGGElement>('[data-testid^="commit-graph-"]')];
@@ -131,20 +177,47 @@ async function readGraph(history: Locator): Promise<GraphReading | null> {
       };
     });
 
-    const scroller = block.getBoundingClientRect();
     const describeHit = (element: Element | null): string | null => {
       if (element === null) return null;
       const testId = element.getAttribute("data-testid");
       return `${element.tagName.toLowerCase()}${testId ? `[data-testid="${testId}"]` : ""}`;
     };
+    const hitChainOf = (element: Element | null): string[] => {
+      const chain: string[] = [];
+      let current: Element | null = element;
+      while (current !== null) {
+        const testId = current.getAttribute("data-testid");
+        chain.push(`${current.tagName.toLowerCase()}${testId ? `[data-testid="${testId}"]` : ""}`);
+        if (current === block) break;
+        current = current.parentElement;
+      }
+      return chain;
+    };
     let gutterPoint: Element | null = null;
-    if (firstRowBox !== undefined) {
-      const left = Math.max(svgBox.left, firstRowBox.left, scroller.left);
-      const right = Math.min(svgBox.right, firstRowBox.right, scroller.right);
-      const top = Math.max(firstRowBox.top, scroller.top, headerBottom);
-      const bottom = Math.min(firstRowBox.bottom, scroller.bottom);
-      if (right > left && bottom > top) {
-        gutterPoint = document.elementFromPoint((left + right) / 2, (top + bottom) / 2);
+    let probe: { x: number; y: number } | null = null;
+    let probeError: string | null = null;
+    if (buttonRect === null) {
+      probeError = "no fully visible probe button";
+    } else {
+      const left = Math.max(svgBox.left, buttonRect.left, scrollerRect.left);
+      const right = Math.min(svgBox.right, buttonRect.right, scrollerRect.right);
+      const top = Math.max(buttonRect.top, scrollerRect.top, headerBottom);
+      const bottom = Math.min(buttonRect.bottom, scrollerRect.bottom);
+      if (!(right > left) || !(bottom > top)) {
+        probeError = `empty gutter/button/scroller intersection ${JSON.stringify({ left, right, top, bottom })}`;
+      } else {
+        const point = { x: (left + right) / 2, y: (top + bottom) / 2 };
+        const insideButton =
+          point.x >= buttonRect.left &&
+          point.x <= buttonRect.right &&
+          point.y >= buttonRect.top &&
+          point.y <= buttonRect.bottom;
+        if (!insideButton) {
+          probeError = `probe ${JSON.stringify(point)} outside button ${JSON.stringify(buttonRect)}`;
+        } else {
+          probe = point;
+          gutterPoint = document.elementFromPoint(point.x, point.y);
+        }
       }
     }
 
@@ -152,15 +225,26 @@ async function readGraph(history: Locator): Promise<GraphReading | null> {
       width: Number(svg.getAttribute("width")),
       height: Number(svg.getAttribute("height")),
       rowCount: rows.length,
-      rowHeight: firstRowBox?.height ?? 0,
+      rowHeight: buttonRect?.height ?? 0,
       pointerEvents: getComputedStyle(svg).pointerEvents,
       paths,
       dots,
+      // Strict: only the commit button or a descendant owns the gutter. An
+      // <li> hit means the probe left the button; keep it a failure and let the
+      // geometry dump explain it. Accepting it would require click-through proof.
       hitInsideRow:
-        gutterPoint !== null && rows[0] !== undefined
-          ? gutterPoint === rows[0] || rows[0].contains(gutterPoint)
+        gutterPoint !== null && probeButton !== null
+          ? gutterPoint === probeButton || probeButton.contains(gutterPoint)
           : false,
       hitElement: describeHit(gutterPoint),
+      probe,
+      probeError,
+      buttonRect,
+      rowRect: maybeRectOf(probeRow),
+      headerRect: maybeRectOf(header),
+      scrollerRect,
+      svgRect: rectOf(svg),
+      hitChain: hitChainOf(gutterPoint),
     };
   });
 }
@@ -501,6 +585,7 @@ test.describe("source control", () => {
     expect(laneOneDot?.fill).toBe(strokeByColor.get("1"));
 
     // The gutter is a hit-test hole: the row button still owns every pointer.
+    expect(pageOne.probeError, `probe ${JSON.stringify(pageOne)}`).toBeNull();
     expect(pageOne.hitInsideRow, `hit ${pageOne.hitElement}`).toBe(true);
 
     // Completed geometry and colours must survive appending the next page.
@@ -627,6 +712,7 @@ test.describe("source control", () => {
       if (color === "neutral") continue;
       expect(stroke).toBe(tokens.lanes[Number(color)]);
     }
+    expect(reading!.probeError, `probe ${JSON.stringify(reading)}`).toBeNull();
     expect(reading!.hitInsideRow, `hit ${reading!.hitElement}`).toBe(true);
   });
 

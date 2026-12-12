@@ -36,6 +36,13 @@ export interface LaunchOptions {
   appState?: Record<string, unknown>;
   /** Extra environment variables for the app process (and the hosts it spawns). */
   env?: Record<string, string>;
+  /**
+   * Resize the Electron content area after the first window exists. The
+   * documented `PI_E2E_WINDOW_SIZE=1024x768` environment variable does the same
+   * for a whole run, so CI-like geometry can be reproduced without editing a
+   * spec.
+   */
+  windowSize?: { width: number; height: number };
   /** Reuse an existing app-state directory (restart tests). */
   userDataDir?: string;
   /** Reuse an existing Pi profile (restart tests). */
@@ -131,6 +138,17 @@ export async function launchApp(options: LaunchOptions = {}): Promise<LaunchedAp
     // than sprinkling explicit timeouts through the specs. Assertions keep their
     // own budgets, so a genuinely missing element still fails.
     window.setDefaultTimeout(60_000);
+    const requestedWindow =
+      options.windowSize ??
+      (() => {
+        const match = /^(\d+)x(\d+)$/.exec(process.env.PI_E2E_WINDOW_SIZE ?? "");
+        return match ? { width: Number(match[1]), height: Number(match[2]) } : null;
+      })();
+    if (requestedWindow) {
+      await app.evaluate(({ BrowserWindow }, size) => {
+        BrowserWindow.getAllWindows()[0]?.setContentSize(size.width, size.height);
+      }, requestedWindow);
+    }
 
     // Retained traces show the first click after a launch sometimes waiting
     // forever on Playwright's two-frame "stable" check while the page was fully
