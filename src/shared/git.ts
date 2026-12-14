@@ -1326,17 +1326,26 @@ export function gitStatusTone(status: GitFileStatus): "ok" | "warn" | "danger" |
   }
 }
 
+/**
+ * The branch line for a repository, without divergence: unborn, detached and
+ * named states, in priority order. One derivation so Source Control and the
+ * status bar can never call the same HEAD different things.
+ */
+export function gitHeadLabel(repo: GitRepoInfo): string {
+  if (repo.empty) return repo.branch ? `${repo.branch} (no commits yet)` : "no commits yet";
+  if (repo.detached) return repo.head ? `detached at ${repo.head.slice(0, 7)}` : "detached";
+  return repo.branch ?? "unknown branch";
+}
+
 /** One-line description of the repository state for the rail header. */
 export function describeGitHead(repo: GitRepoInfo | undefined): string {
   if (!repo) return "no repository";
-  if (repo.empty) return repo.branch ? `${repo.branch} (no commits yet)` : "no commits yet";
-  if (repo.detached) return repo.head ? `detached at ${repo.head.slice(0, 7)}` : "detached";
-  const branch = repo.branch ?? "unknown branch";
-  if (!repo.upstream) return branch;
+  const label = gitHeadLabel(repo);
+  if (repo.empty || repo.detached || !repo.upstream) return label;
   const parts: string[] = [];
   if (repo.ahead > 0) parts.push(`↑${repo.ahead}`);
   if (repo.behind > 0) parts.push(`↓${repo.behind}`);
-  return parts.length > 0 ? `${branch} ${parts.join(" ")}` : branch;
+  return parts.length > 0 ? `${label} ${parts.join(" ")}` : label;
 }
 
 /** True when the snapshot has something worth committing. */

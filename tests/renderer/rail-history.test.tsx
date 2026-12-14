@@ -435,6 +435,56 @@ describe("the log list", () => {
     expect(screen.getByTestId("history-tracking")).toHaveTextContent("main → origin/main");
   });
 
+  it("keeps a long configured upstream on one line and readable in full", async () => {
+    const user = userEvent.setup();
+    const sha = "e".repeat(40);
+    const upstreamLeaf = `feature/${"very-long-upstream-".repeat(5)}tip`;
+    const upstreamRefname = `refs/remotes/origin/${upstreamLeaf}`;
+    seed({
+      entries: [
+        commit({
+          sha,
+          shortSha: "eeeeeee",
+          head: true,
+          refs: [ref("local", "main"), ref("remote", `origin/${upstreamLeaf}`), ref("tag", "v1.0")],
+        }),
+        commit({ sha: "f".repeat(40), shortSha: "fffffff" }),
+      ],
+      tracking: tracking({
+        headSha: sha,
+        upstream: { state: "resolved", refname: upstreamRefname, sha },
+      }),
+    });
+    render(<HistorySection projectPath={PROJECT} />);
+
+    // The row badge is bounded and its text truncates, so the arrow and the
+    // whole upstream name cannot wrap into a second line inside the 24 px row.
+    const row = screen.getByTestId("commit-eeeeeee");
+    const badge = screen.getByTestId("commit-upstream-label");
+    const text = screen.getByTestId("commit-upstream-text");
+    expect(text).toHaveTextContent(`↑ origin/${upstreamLeaf}`);
+    expect(badge).toHaveClass("min-w-0", "max-w-[50%]", "overflow-hidden");
+    expect(badge.querySelector("svg")).toHaveClass("shrink-0");
+    expect(text).toHaveClass("min-w-0", "truncate");
+    expect(screen.getByTestId("commit-head-label")).toHaveTextContent("HEAD");
+    expect(screen.getByTestId("commit-head-label")).toHaveClass("whitespace-nowrap");
+    expect(within(row).getAllByTestId(/^commit-ref-/).length).toBeGreaterThan(0);
+
+    // The tracking summary is one bounded line; the full pair is its title.
+    const summary = screen.getByTestId("history-tracking");
+    expect(summary).toHaveClass("min-w-0", "truncate");
+    expect(summary).toHaveTextContent(`main → origin/${upstreamLeaf}`);
+    expect(summary).toHaveAttribute("title", `main → origin/${upstreamLeaf}`);
+
+    // The card keeps the whole upstream even though the row ellipsised it.
+    await user.hover(row);
+    const card = await screen.findByTestId("commit-hover-eeeeeee");
+    expect(card).toBeInTheDocument();
+    expect(screen.getByTestId("commit-hover-upstream-eeeeeee")).toHaveTextContent(
+      `Upstream: origin/${upstreamLeaf}`,
+    );
+  });
+
   it("states a gone upstream without inventing a target", () => {
     seed({
       tracking: tracking({ upstream: { state: "gone", refname: "refs/remotes/origin/main" } }),

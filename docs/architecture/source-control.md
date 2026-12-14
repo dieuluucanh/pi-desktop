@@ -512,6 +512,13 @@ remote-only ref reads as a cloud plus the leaf (`☁ main`). Every raw ref name
 appears on a commit only when the typed remote ref is decorated there, which is
 what stops an unpushed tip from being labelled as pushed.
 
+Every name in the row stays on one line. The `HEAD` badge and the upstream tip
+badge never wrap, and their text ellipsises inside a bounded badge exactly like
+a ref chip, so a row can never paint over its neighbours in the fixed 24 px
+pitch. The hover card carries the complete upstream name even when the
+decoration cap left the ref out of the row, and the tracking summary truncates
+to one line with the full pair in its `title`.
+
 ## Scope: folder, session, app
 
 The three rail menus act on two scopes, and the panel header shows the folder it

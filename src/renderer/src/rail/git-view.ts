@@ -7,7 +7,12 @@
  * stays layout and the wording is testable.
  */
 
-import type { GitRepoInfo, GitSnapshot, GitStashEntry } from "../../../shared/git";
+import {
+  gitHeadLabel,
+  type GitRepoInfo,
+  type GitSnapshot,
+  type GitStashEntry,
+} from "../../../shared/git";
 
 /** What the branch line says, and the numbers beside it. */
 export interface BranchView {
@@ -23,13 +28,7 @@ export interface BranchView {
 
 /** The branch line's text, in priority order: empty, detached, named. */
 function branchLabel(repo: GitRepoInfo): string {
-  if (repo.empty) {
-    return repo.branch ? `${repo.branch} (no commits yet)` : "no commits yet";
-  }
-  if (repo.detached) {
-    return repo.head ? `detached at ${repo.head.slice(0, 7)}` : "detached";
-  }
-  return repo.branch ?? "unknown branch";
+  return gitHeadLabel(repo);
 }
 
 export function branchView(repo: GitRepoInfo | undefined): BranchView | null {

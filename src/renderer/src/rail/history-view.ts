@@ -59,6 +59,21 @@ export function commitChipTone(
 }
 
 /**
+ * The configured upstream's display name: `refs/remotes/origin/main` →
+ * `origin/main`, `refs/heads/main` → `main`. Null when no upstream is resolved.
+ *
+ * The row badge, the hover card and the tracking summary all show this one
+ * derivation, so they can never disagree about which ref the upstream is.
+ */
+export function upstreamLabel(tracking: GitLogTracking | null | undefined): string | null {
+  if (tracking?.upstream.state !== "resolved") return null;
+  const refname = tracking.upstream.refname;
+  if (refname.startsWith("refs/remotes/")) return refname.slice("refs/remotes/".length);
+  if (refname.startsWith("refs/heads/")) return refname.slice("refs/heads/".length);
+  return refname;
+}
+
+/**
  * True only when the configured upstream resolves to exactly this commit.
  *
  * The rule is stated once because two places need it: the row badge/accessible

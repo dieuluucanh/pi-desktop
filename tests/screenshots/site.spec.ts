@@ -20,7 +20,7 @@ test("capture the six public screenshots", async () => {
     // The status bar carries the isolated profile's temp path, which is not
     // useful in a product screenshot. Everything else is the real UI.
     await window.addStyleTag({
-      content: 'footer:has(> [data-testid="status-project"]) { display: none !important; }',
+      content: '[data-testid="status-bar"] { display: none !important; }',
     });
 
     const shot = async (name: string) => {

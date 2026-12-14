@@ -122,7 +122,7 @@ export function HistorySection({ projectPath }: HistorySectionProps) {
 
       {page?.tracking ? (
         <p
-          className="px-3 pt-1 text-[10px] text-ink-faint"
+          className="min-w-0 truncate px-3 pt-1 text-[10px] text-ink-faint"
           data-testid="history-tracking"
           title={trackingSummary(page.tracking)}
         >

@@ -661,6 +661,174 @@ test.describe("source control", () => {
     await expect(app.window.getByTestId("diff-dialog")).toHaveCount(0);
   });
 
+  test("truncates a long configured upstream", async () => {
+    app = await launchFakeApp();
+    initRepo(app.projectDir);
+    // A second commit gives the tip row a neighbour, and a local + remote
+    // refpair plus a tag saturate the row's decoration budget.
+    git(app.projectDir, ["commit", "--allow-empty", "-m", "feat: second"]);
+    const upstreamLeaf = `feature/${"very-long-upstream-".repeat(6)}tip`;
+    git(app.projectDir, ["remote", "add", "origin", "https://example.invalid/repo.git"]);
+    git(app.projectDir, ["update-ref", `refs/heads/${upstreamLeaf}`, "HEAD"]);
+    git(app.projectDir, ["update-ref", `refs/remotes/origin/${upstreamLeaf}`, "HEAD"]);
+    git(app.projectDir, ["tag", "v9"]);
+    git(app.projectDir, ["config", "branch.main.remote", "origin"]);
+    git(app.projectDir, ["config", "branch.main.merge", `refs/heads/${upstreamLeaf}`]);
+
+    await app.window
+      .getByRole("button", { name: /new session/i })
+      .first()
+      .click();
+    await expect(app.window.getByLabel("Prompt", { exact: true })).toBeVisible({ timeout: 30_000 });
+    await openRail(app, "source-control");
+
+    const history = app.window.getByTestId("history-block");
+    await expect(app.window.getByTestId("history-tracking")).toContainText(upstreamLeaf, {
+      timeout: 20_000,
+    });
+    const badge = app.window.getByTestId("commit-upstream-label");
+    await expect(badge).toBeVisible({ timeout: 20_000 });
+    await expect(app.window.getByTestId("commit-upstream-text")).toContainText(
+      `↑ origin/${upstreamLeaf}`,
+    );
+
+    // Real layout: the badge (and its text) must stay inside the fixed 24 px
+    // row and the row must stay inside the History scroller.
+    const measure = () =>
+      history.evaluate((block) => {
+        const badgeElement = block.querySelector<HTMLElement>(
+          '[data-testid="commit-upstream-label"]',
+        );
+        const textElement = block.querySelector<HTMLElement>(
+          '[data-testid="commit-upstream-text"]',
+        );
+        const rowElement = badgeElement?.closest("button") ?? null;
+        if (!badgeElement || !textElement || !rowElement) return null;
+        const row = rowElement.getBoundingClientRect();
+        const badgeBox = badgeElement.getBoundingClientRect();
+        const style = getComputedStyle(textElement);
+        return {
+          row: { left: row.left, right: row.right, top: row.top, bottom: row.bottom },
+          badge: {
+            left: badgeBox.left,
+            right: badgeBox.right,
+            top: badgeBox.top,
+            bottom: badgeBox.bottom,
+          },
+          textClientWidth: textElement.clientWidth,
+          textScrollWidth: textElement.scrollWidth,
+          whiteSpace: style.whiteSpace,
+          textOverflow: style.textOverflow,
+          overflowX: block.scrollWidth - block.clientWidth,
+        };
+      });
+
+    const expectContained = (reading: NonNullable<Awaited<ReturnType<typeof measure>>>) => {
+      expect(reading.badge.top).toBeGreaterThanOrEqual(reading.row.top - 0.5);
+      expect(reading.badge.bottom).toBeLessThanOrEqual(reading.row.bottom + 0.5);
+      expect(reading.badge.left).toBeGreaterThanOrEqual(reading.row.left - 0.5);
+      expect(reading.badge.right).toBeLessThanOrEqual(reading.row.right + 0.5);
+      expect(reading.overflowX).toBeLessThanOrEqual(1);
+    };
+
+    const atDefault = await measure();
+    expect(atDefault).not.toBeNull();
+    expectContained(atDefault!);
+
+    // The 200 px floor is where the badge used to wrap over its neighbours.
+    const resize = app.window.getByTestId("right-rail-resize");
+    await resize.focus();
+    for (let step = 0; step < 6; step += 1) await resize.press("ArrowRight");
+    await expect(resize).toHaveAttribute("aria-valuenow", "200");
+    const atFloor = await measure();
+    expect(atFloor).not.toBeNull();
+    expectContained(atFloor!);
+    expect(atFloor!.textClientWidth).toBeGreaterThan(0);
+    expect(atFloor!.textScrollWidth).toBeGreaterThan(atFloor!.textClientWidth);
+    expect(atFloor!.whiteSpace).toBe("nowrap");
+    expect(atFloor!.textOverflow).toBe("ellipsis");
+
+    // The graph still assumes one 24 px pitch per row, with dots on row centres.
+    const graph = await readGraph(history);
+    expect(graph).not.toBeNull();
+    expect(graph!.rowHeight).toBe(24);
+    expect(graph!.height).toBe(graph!.rowCount * 24);
+    for (const dot of graph!.dots) expect(Math.abs(dot.cy - dot.rowCenter)).toBeLessThan(1);
+
+    for (let step = 0; step < 18; step += 1) await resize.press("ArrowLeft");
+    await expect(resize).toHaveAttribute("aria-valuenow", "560");
+    const atCeiling = await measure();
+    expect(atCeiling).not.toBeNull();
+    expectContained(atCeiling!);
+  });
+
+  test("shows the live project branch with the rail collapsed", async () => {
+    app = await launchFakeApp({ launch: { windowSize: { width: 960, height: 600 } } });
+    initRepo(app.projectDir);
+    const longBranch = `feature/${"very-long-project-branch-".repeat(5)}tip`;
+
+    await expect(app.window.getByTestId("status-project")).toHaveAttribute(
+      "title",
+      app.projectDir,
+      { timeout: 30_000 },
+    );
+    // The default rail preference is closed: no panel body, only the strip.
+    await expect(app.window.getByTestId("rail-panel")).toHaveCount(0);
+    await expect(app.window.getByTestId("rail-strip")).toBeVisible();
+
+    const branch = app.window.getByTestId("status-branch");
+    await expect(branch).toBeVisible({ timeout: 30_000 });
+    await expect(branch).toHaveAttribute("title", "main");
+
+    // A checkout outside the app reaches the bar through the shared watch and
+    // poll alone: nothing is refreshed or opened by the test.
+    git(app.projectDir, ["checkout", "-b", longBranch]);
+    await expect(branch).toHaveAttribute("title", longBranch, { timeout: 30_000 });
+    await expect(branch).toContainText(longBranch);
+
+    const reading = await app.window.evaluate(() => {
+      const footer = document.querySelector<HTMLElement>('[data-testid="status-bar"]');
+      const path = document.querySelector<HTMLElement>('[data-testid="status-project"]');
+      const group = document.querySelector<HTMLElement>('[data-testid="status-branch"]');
+      const text = document.querySelector<HTMLElement>('[data-testid="status-branch-text"]');
+      const zoom = document.querySelector<HTMLElement>('[data-testid="status-zoom"]');
+      const bell = document.querySelector<HTMLElement>(
+        'footer button[aria-label^="Notifications"]',
+      );
+      if (!footer || !path || !group || !text || !zoom || !bell) return null;
+      const rect = (element: Element) => element.getBoundingClientRect();
+      const hit = (element: HTMLElement) => {
+        const box = rect(element);
+        const found = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+        return found !== null && element.contains(found);
+      };
+      const style = getComputedStyle(text);
+      return {
+        pathRight: rect(path).right,
+        groupLeft: rect(group).left,
+        groupRight: rect(group).right,
+        zoomLeft: rect(zoom).left,
+        footerOverflow: footer.scrollWidth - footer.clientWidth,
+        textClientWidth: text.clientWidth,
+        textScrollWidth: text.scrollWidth,
+        textOverflow: style.textOverflow,
+        whiteSpace: style.whiteSpace,
+        zoomHit: hit(zoom),
+        bellHit: hit(bell),
+      };
+    });
+    expect(reading).not.toBeNull();
+    expect(reading!.pathRight).toBeLessThanOrEqual(reading!.groupLeft + 0.5);
+    expect(reading!.groupRight).toBeLessThanOrEqual(reading!.zoomLeft + 0.5);
+    expect(reading!.footerOverflow).toBeLessThanOrEqual(1);
+    expect(reading!.textClientWidth).toBeGreaterThan(0);
+    expect(reading!.textScrollWidth).toBeGreaterThan(reading!.textClientWidth);
+    expect(reading!.textOverflow).toBe("ellipsis");
+    expect(reading!.whiteSpace).toBe("nowrap");
+    expect(reading!.zoomHit).toBe(true);
+    expect(reading!.bellHit).toBe(true);
+  });
+
   test("resolves graph lane colours from the active light theme", async () => {
     app = await launchFakeApp({ settings: { theme: "light" } });
     initRepo(app.projectDir);

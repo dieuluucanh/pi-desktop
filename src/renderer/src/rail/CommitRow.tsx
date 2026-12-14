@@ -16,7 +16,7 @@ import { HoverCard, HoverCardContent, HoverCardTrigger } from "../ui/hover-card"
 import { CommitHoverCard } from "./CommitHoverCard";
 import { GRAPH_GUTTER_WIDTH, GRAPH_ROW_HEIGHT, GRAPH_ROW_INSET } from "./history-graph";
 import type { GraphRow } from "./history-graph";
-import { absoluteTime, commitRowChips, isUpstreamTip } from "./history-view";
+import { absoluteTime, commitRowChips, isUpstreamTip, upstreamLabel } from "./history-view";
 
 /** Long enough not to flash while the pointer crosses the list, short enough to feel live. */
 const HOVER_OPEN_MS = 400;
@@ -30,14 +30,6 @@ export interface CommitRowProps {
   /** The clock the section captured at mount, so the card's age matches. */
   now: number;
   onOpen: (sha: string) => void;
-}
-
-function upstreamLabel(tracking: GitLogTracking | null): string | null {
-  if (tracking?.upstream.state !== "resolved") return null;
-  const refname = tracking.upstream.refname;
-  if (refname.startsWith("refs/remotes/")) return refname.slice("refs/remotes/".length);
-  if (refname.startsWith("refs/heads/")) return refname.slice("refs/heads/".length);
-  return refname;
 }
 
 export function CommitRow({ entry, tracking, remotes, graph, now, onOpen }: CommitRowProps) {
@@ -90,16 +82,29 @@ export function CommitRow({ entry, tracking, remotes, graph, now, onOpen }: Comm
             </span>
             {/* The refs must fit at the 200 px rail floor: `v1.0` + `main` needs
                 ~100 px, so 55 % of the row left them ellipsised to `v…`/`ma…`.
-                The two tip labels are rendered first so they survive truncation. */}
-            <span className="flex min-w-0 max-w-[65%] shrink-0 items-center gap-1 overflow-hidden">
+                The two tip labels are rendered first so they survive truncation.
+                Every shrinkable name is a `truncate` span inside a bounded badge;
+                a bare text node would wrap at its spaces and grow the row. */}
+            <span className="flex h-full min-w-0 max-w-[65%] shrink-0 items-center gap-1 overflow-hidden">
               {entry.head ? (
-                <Badge tone="accent" data-testid="commit-head-label">
+                <Badge
+                  tone="accent"
+                  className="shrink-0 whitespace-nowrap"
+                  data-testid="commit-head-label"
+                >
                   HEAD
                 </Badge>
               ) : null}
               {upstreamTip && upstream ? (
-                <Badge tone="info" data-testid="commit-upstream-label">
-                  <CloudUpload className="size-3 shrink-0" aria-hidden />↑ {upstream}
+                <Badge
+                  tone="info"
+                  className="min-w-0 max-w-[50%] shrink-0 overflow-hidden"
+                  data-testid="commit-upstream-label"
+                >
+                  <CloudUpload className="size-3 shrink-0" aria-hidden />
+                  <span className="min-w-0 truncate" data-testid="commit-upstream-text">
+                    {`↑ ${upstream}`}
+                  </span>
                 </Badge>
               ) : null}
               {chips.map((chip) => (
@@ -109,7 +114,7 @@ export function CommitRow({ entry, tracking, remotes, graph, now, onOpen }: Comm
                   // `relative` keeps the sr-only remote/current text inside this
                   // chip's own clip, so a narrow rail does not grow the list's
                   // horizontal scroll area.
-                  className="relative min-w-0 max-w-24 overflow-hidden"
+                  className="relative min-w-0 max-w-24 shrink overflow-hidden"
                   data-testid={`commit-ref-${chip.label}`}
                   data-current={chip.current ? "true" : undefined}
                   data-upstream={chip.upstream ? "true" : undefined}
