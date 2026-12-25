@@ -210,3 +210,103 @@ test("@smoke restores the layout and its panes after a relaunch", async () => {
   await expect(app.window.getByTestId("pane-grid")).toHaveAttribute("data-layout", "four");
   await expect(app.window.getByTestId("pane-3")).toBeVisible();
 });
+
+/**
+ * Two independently scrolled panes (plan 2026-12-24 step 6). Each session has
+ * its own reading range and its own follow state; a grid ↔ solo change must not
+ * swap them or send either back to the tail.
+ */
+test("keeps two panes' reading ranges independent across a layout change", async () => {
+  app = await launchFakeApp();
+  const window = app.window;
+  const strip = window.getByTestId("session-tab-strip");
+  await expect(strip).toBeVisible({ timeout: 30_000 });
+
+  async function openSession(
+    prompt: string,
+    marker: string,
+    reply: string,
+    previousMarker?: string,
+  ): Promise<void> {
+    const before = await strip.getByRole("tab").count();
+    await strip.getByRole("button", { name: "New session" }).click();
+    await expect(strip.getByRole("tab")).toHaveCount(before + 1, { timeout: 30_000 });
+    // The new tab can appear before the solo surface switches to it. Wait for
+    // the previous session's transcript to leave before typing.
+    if (previousMarker) {
+      await expect(window.getByText(previousMarker)).toHaveCount(0, { timeout: 30_000 });
+    }
+    const composer = window.getByLabel("Prompt", { exact: true });
+    await expect(composer).toBeVisible({ timeout: 30_000 });
+    app!.provider.enqueue({ kind: "text", text: reply });
+    await composer.fill(prompt);
+    await composer.press("Enter");
+    await expect(window.getByText(marker).first()).toBeVisible({ timeout: 30_000 });
+  }
+
+  const long = (word: string): string =>
+    Array.from({ length: 1200 }, (_, index) => `${word}${index}`).join(" ");
+  await openSession("A", "alpha0", long("alpha"));
+  await openSession("B", "bravo0", long("bravo"), "alpha0");
+
+  // Two columns; the active session (B) seeds pane 1, so put A in pane 2.
+  await app.menuCommand("grid-two");
+  await expect(window.getByTestId("pane-grid")).toHaveAttribute("data-layout", "two");
+  await window.getByTestId("pane-picker-1").click();
+  await window.getByRole("menu").getByRole("menuitem").first().click();
+  await expect(window.getByTestId("pane-1").getByLabel("Prompt", { exact: true })).toBeVisible();
+
+  const left = window.getByTestId("pane-0").getByTestId("transcript");
+  const right = window.getByTestId("pane-1").getByTestId("transcript");
+  await expect
+    .poll(() => left.evaluate((el) => el.scrollHeight - el.clientHeight), { timeout: 30_000 })
+    .toBeGreaterThan(200);
+  await expect
+    .poll(() => right.evaluate((el) => el.scrollHeight - el.clientHeight), { timeout: 30_000 })
+    .toBeGreaterThan(200);
+
+  // Scroll each pane up to a different reading position.
+  await left.evaluate((el) => {
+    el.scrollTop = 120;
+  });
+  await right.evaluate((el) => {
+    el.scrollTop = 240;
+  });
+  const topLeft = await left.evaluate((el) => el.scrollTop);
+  const topRight = await right.evaluate((el) => el.scrollTop);
+  await expect(window.getByTestId("pane-0").getByTestId("jump-to-latest")).toBeVisible();
+  await expect(window.getByTestId("pane-1").getByTestId("jump-to-latest")).toBeVisible();
+
+  // Solo keeps the pane assignments; returning to two remounts both surfaces.
+  await app.menuCommand("grid-single");
+  await expect(window.getByTestId("pane-grid")).toHaveCount(0);
+  await app.menuCommand("grid-two");
+  await expect(window.getByTestId("pane-grid")).toHaveAttribute("data-layout", "two");
+
+  await expect
+    .poll(() =>
+      window
+        .getByTestId("pane-0")
+        .getByTestId("transcript")
+        .evaluate((el) => el.scrollTop),
+    )
+    .toBeGreaterThan(0);
+  await expect
+    .poll(() =>
+      window
+        .getByTestId("pane-1")
+        .getByTestId("transcript")
+        .evaluate((el) => el.scrollTop),
+    )
+    .toBeGreaterThan(0);
+  const restoredLeft = await window
+    .getByTestId("pane-0")
+    .getByTestId("transcript")
+    .evaluate((el) => el.scrollTop);
+  const restoredRight = await window
+    .getByTestId("pane-1")
+    .getByTestId("transcript")
+    .evaluate((el) => el.scrollTop);
+  expect(Math.abs(restoredLeft - topLeft)).toBeLessThan(160);
+  expect(Math.abs(restoredRight - topRight)).toBeLessThan(160);
+});

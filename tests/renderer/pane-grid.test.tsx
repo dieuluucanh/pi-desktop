@@ -1,7 +1,15 @@
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it } from "vitest";
 
+import {
+  createTranscriptState,
+  type TranscriptItem,
+} from "../../src/renderer/src/session/session-events";
+import {
+  recallTranscriptView,
+  resetTranscriptViewMemory,
+} from "../../src/renderer/src/session/transcript-view-memory";
 import { useAppStore, type AppStateShape } from "../../src/renderer/src/state/app-store";
 import { PaneGrid } from "../../src/renderer/src/layout/PaneGrid";
 import { panePickerModel } from "../../src/renderer/src/layout/PanePicker";
@@ -11,6 +19,10 @@ import type { GridLayout } from "../../src/shared/session-grid";
 import { TAB_DRAG_MIME, TAB_DRAG_VERSION } from "../../src/shared/tab-drag";
 import type { TabRecord } from "../../src/shared/session-ipc";
 import { installBridge } from "./fixtures";
+import {
+  primeTranscriptMemoryGeometry,
+  settleMemoryFrames,
+} from "./fixtures/transcript-memory-geometry";
 
 /**
  * The session view grid (2026-11-03 plan step 10).
@@ -334,6 +346,109 @@ describe("pane picker", () => {
 
     expect(useAppStore.getState().panePickerTarget).toBe(1);
     expect(useAppStore.getState().sessionBrowserOpen).toBe(true);
+  });
+});
+
+describe("view range across panes", () => {
+  function noticeItems(prefix: string, count: number): TranscriptItem[] {
+    return Array.from({ length: count }, (_, index) => ({
+      kind: "notice",
+      id: `${prefix}-${index}`,
+      notice: {
+        id: `${prefix}-n-${index}`,
+        severity: "info",
+        event: "notice",
+        text: `notice ${index}`,
+      },
+    }));
+  }
+
+  function seedTranscripts(entries: Record<string, TranscriptItem[]>): void {
+    useAppStore.setState({
+      transcripts: Object.fromEntries(
+        Object.entries(entries).map(([tabId, items]) => [
+          tabId,
+          { ...createTranscriptState(), items, hydrated: true },
+        ]),
+      ),
+    });
+  }
+
+  function paneTranscript(index: number): HTMLElement {
+    return within(screen.getByTestId(`pane-${index}`)).getByTestId("transcript");
+  }
+
+  beforeEach(() => {
+    resetTranscriptViewMemory();
+  });
+
+  it("keeps two independently scrolled session panes separate across a remount", async () => {
+    setGrid("two", ["tab-1", "tab-2"]);
+    seedTranscripts({
+      "tab-1": noticeItems("left", 3),
+      "tab-2": noticeItems("right", 3),
+    });
+
+    const { unmount } = render(<PaneGrid />);
+    const left = primeTranscriptMemoryGeometry(paneTranscript(0));
+    const right = primeTranscriptMemoryGeometry(paneTranscript(1));
+
+    // Establish each pane's tail baseline, then scroll each up to a different
+    // reading position. Neither pane should see the other's gesture.
+    left.write(200);
+    fireEvent.scroll(left.element);
+    right.write(200);
+    fireEvent.scroll(right.element);
+    left.write(150);
+    fireEvent.scroll(left.element);
+    right.write(120);
+    fireEvent.scroll(right.element);
+    await settleMemoryFrames();
+
+    expect(recallTranscriptView("tab-1")).toMatchObject({
+      anchorItemId: "left-1",
+      anchorOffsetPx: 50,
+      pinned: false,
+    });
+    expect(recallTranscriptView("tab-2")).toMatchObject({
+      anchorItemId: "right-1",
+      anchorOffsetPx: 20,
+      pinned: false,
+    });
+
+    unmount();
+
+    // Remounting the grid restores each pane to its own stored range.
+    render(<PaneGrid />);
+    const leftAgain = primeTranscriptMemoryGeometry(paneTranscript(0));
+    const rightAgain = primeTranscriptMemoryGeometry(paneTranscript(1));
+    await settleMemoryFrames();
+
+    expect(leftAgain.read()).toBe(150);
+    expect(rightAgain.read()).toBe(120);
+  });
+
+  it("lets only the focused pane own window scroll-up keys", async () => {
+    setGrid("two", ["tab-1", "tab-2"]);
+    seedTranscripts({
+      "tab-1": noticeItems("left", 4),
+      "tab-2": noticeItems("right", 4),
+    });
+    useAppStore.setState({ activeTabId: "tab-1" });
+    render(<PaneGrid />);
+
+    fireEvent.keyDown(window, { key: "PageUp" });
+    await waitFor(() =>
+      expect(within(screen.getByTestId("pane-0")).queryByTestId("jump-to-latest")).not.toBeNull(),
+    );
+    expect(within(screen.getByTestId("pane-1")).queryByTestId("jump-to-latest")).toBeNull();
+
+    fireEvent.pointerDown(within(screen.getByTestId("pane-1")).getByTestId("session-view"));
+    expect(useAppStore.getState().activeTabId).toBe("tab-2");
+    fireEvent.keyDown(window, { key: "ArrowUp" });
+    await waitFor(() =>
+      expect(within(screen.getByTestId("pane-1")).queryByTestId("jump-to-latest")).not.toBeNull(),
+    );
   });
 });
 

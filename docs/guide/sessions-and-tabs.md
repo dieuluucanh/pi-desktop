@@ -205,6 +205,38 @@ latest** pill (`Ctrl+End`), to resume. The pill reads **New messages · jump to
 latest** only when content arrived while you were reading above; if nothing new
 has come in since you scrolled up it stays plain **Jump to latest**.
 
+While a session is streaming, scrolling up, touching the transcript or dragging
+the scrollbar detaches follow immediately; new output keeps arriving but the
+viewport stays put and the pill appears. A slow drag cannot be beaten by the
+next streamed paint because the gesture itself cancels follow before its scroll
+event arrives. Only the focused grid pane reacts to `PageUp`/`Home`/`ArrowUp`,
+`Ctrl+End` and `Ctrl+F`; an input, textarea, CodeMirror editor or dialog keeps
+its own keys.
+
+## Remembered view ranges
+
+Switching between session tabs, between a session and an editor file, or between
+single and grid views restores each surface's last range. A transcript left at the
+tail returns to the tail and keeps following; one left while reading history
+returns to the same items and remains detached until you scroll to the bottom,
+click **Jump to latest** or press `Ctrl+End`. An editor restores its scroll
+position and caret, including a selection range. Terminal and web tabs are not
+part of this contract.
+
+The memory is bounded and in-memory only (the current app run, never prefs, IPC
+or session files). A fresh launch opens sessions at the tail and editors at the
+top. Transcripts anchor the first visible item plus its intra-row offset, falling
+back to nearby items if the transcript was pruned and finally to a clamped pixel
+offset. Editors save a CodeMirror document snapshot keyed by the buffer revision;
+if the file changed while the tab was away, the caret and scroll position are
+clamped safely to the new document instead of applying a stale snapshot. Closing,
+discarding or replacing a tab forgets its entry; ordinary tab switches, solo/grid
+changes and transcript rehydration keep it. A reader gesture during restoration
+always wins, and a cancelled restoration does not run again later.
+
+Only the active grid pane owns the transcript's global keys, so several panes can
+be open without one pane's scroll request moving another.
+
 ## Composer
 
 The composer is a plain text area with Pi’s autocomplete contract:

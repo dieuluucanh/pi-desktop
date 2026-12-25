@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { Transcript } from "../../src/renderer/src/session/Transcript";
@@ -11,6 +11,12 @@ import { fixtures } from "./fixtures/session-events";
 import { installBridge } from "./fixtures";
 import { withVirtualizedGeometry } from "./fixtures/virtualizer-geometry";
 import { TRANSCRIPT_VIRTUALIZE_THRESHOLD } from "../../src/shared/performance";
+import {
+  recallTranscriptView,
+  rememberTranscriptView,
+  resetTranscriptViewMemory,
+  type TranscriptViewEntry,
+} from "../../src/renderer/src/session/transcript-view-memory";
 
 /**
  * Auto-follow and jump-to-latest (2026-10-26 session-parity plan step 10,
@@ -33,6 +39,7 @@ const TAIL_PX = 1_600;
 
 beforeEach(() => {
   installBridge();
+  resetTranscriptViewMemory();
 });
 
 afterEach(() => {
@@ -401,5 +408,353 @@ describe("virtualized follow", () => {
       expect(scroll.read()).toBe(2_600 - VIEWPORT_PX);
       expect(screen.queryByTestId("jump-to-latest")).toBeNull();
     });
+  });
+});
+
+interface MemoryGeometry {
+  read(): number;
+  write(value: number): void;
+  setScrollHeight(value: number): void;
+}
+
+function memoryRect(top: number, height: number): DOMRect {
+  return {
+    top,
+    bottom: top + height,
+    left: 0,
+    right: 100,
+    width: 100,
+    height,
+    x: 0,
+    y: top,
+    toJSON: () => ({}),
+  } as DOMRect;
+}
+
+/** Prime plain-list geometry with real row rectangles for anchor capture/restore. */
+function primeMemoryGeometry(rowCount = 3, viewport = 100): MemoryGeometry {
+  const element = scroller();
+  let scrollTop = 0;
+  let scrollHeight = rowCount * 100;
+  const maximum = (): number => Math.max(0, scrollHeight - viewport);
+  const clamp = (value: number): number => Math.max(0, Math.min(value, maximum()));
+  Object.defineProperty(element, "scrollHeight", { configurable: true, get: () => scrollHeight });
+  Object.defineProperty(element, "clientHeight", { configurable: true, value: viewport });
+  Object.defineProperty(element, "scrollTop", {
+    configurable: true,
+    get: () => scrollTop,
+    set: (value: number) => {
+      scrollTop = clamp(value);
+    },
+  });
+  Object.defineProperty(element, "scrollTo", {
+    configurable: true,
+    value: (options: ScrollToOptions | number): void => {
+      scrollTop = clamp(typeof options === "number" ? options : (options.top ?? 0));
+    },
+  });
+  const content = screen.getByTestId("transcript-content");
+  content.getBoundingClientRect = () => memoryRect(0, scrollHeight);
+  const rows = element.querySelectorAll<HTMLElement>("[data-item-id]");
+  rows.forEach((row, index) => {
+    row.getBoundingClientRect = () => memoryRect(index * 100, 100);
+  });
+  return {
+    read: () => scrollTop,
+    write: (value) => {
+      scrollTop = clamp(value);
+    },
+    setScrollHeight: (value) => {
+      scrollHeight = value;
+    },
+  };
+}
+
+function primeVirtualMemoryGeometry(itemCount: number): MemoryGeometry {
+  const element = scroller();
+  const viewport = 400;
+  let scrollTop = 0;
+  const scrollHeight = itemCount * 96;
+  const maximum = Math.max(0, scrollHeight - viewport);
+  const clamp = (value: number): number => Math.max(0, Math.min(value, maximum));
+  Object.defineProperty(element, "scrollHeight", { configurable: true, value: scrollHeight });
+  Object.defineProperty(element, "clientHeight", { configurable: true, value: viewport });
+  Object.defineProperty(element, "scrollTop", {
+    configurable: true,
+    get: () => scrollTop,
+    set: (value: number) => {
+      scrollTop = clamp(value);
+    },
+  });
+  Object.defineProperty(element, "scrollTo", {
+    configurable: true,
+    value: (options: ScrollToOptions | number): void => {
+      scrollTop = clamp(typeof options === "number" ? options : (options.top ?? 0));
+      fireEvent.scroll(element);
+    },
+  });
+  return {
+    read: () => scrollTop,
+    write: (value) => {
+      scrollTop = clamp(value);
+    },
+    setScrollHeight: () => undefined,
+  };
+}
+
+async function settleMemoryFrames(frames = 3): Promise<void> {
+  for (let index = 0; index < frames; index += 1) {
+    await act(async () => {
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    });
+  }
+}
+
+function memoryEntry(overrides: Partial<TranscriptViewEntry> = {}): TranscriptViewEntry {
+  return {
+    anchorItemId: "virtual-notice-1",
+    anchorIndex: 1,
+    anchorOffsetPx: 50,
+    savedScrollTop: 150,
+    pinned: false,
+    neighbors: [
+      { itemId: "virtual-notice-0", index: 0 },
+      { itemId: "virtual-notice-2", index: 2 },
+    ],
+    ...overrides,
+  };
+}
+
+describe("transcript view memory", () => {
+  it("restores a detached reading anchor after unmount and remount", async () => {
+    const items = noticeItems(3);
+    const first = render(<Transcript tabId="tab-a" items={items} />);
+    const firstGeometry = primeMemoryGeometry();
+    firstGeometry.write(200);
+    fireEvent.scroll(scroller());
+    firstGeometry.write(150);
+    fireEvent.scroll(scroller());
+    await settleMemoryFrames();
+    expect(recallTranscriptView("tab-a")).toMatchObject({
+      anchorItemId: "virtual-notice-1",
+      anchorOffsetPx: 50,
+      pinned: false,
+    });
+    first.unmount();
+
+    const other = render(<Transcript tabId="tab-b" items={items} />);
+    const otherGeometry = primeMemoryGeometry();
+    expect(otherGeometry.read()).toBe(0);
+    other.unmount();
+
+    const second = render(<Transcript tabId="tab-a" items={items} />);
+    const secondGeometry = primeMemoryGeometry();
+    await settleMemoryFrames();
+    expect(secondGeometry.read()).toBe(150);
+    expect(recallTranscriptView("tab-a")?.pinned).toBe(false);
+    expect(screen.getByTestId("jump-to-latest")).toBeInTheDocument();
+    second.unmount();
+  });
+
+  it("resumes following a pinned tab on the next content change", () => {
+    rememberTranscriptView("tab-pinned", memoryEntry({ pinned: true }));
+    const view = render(<Transcript tabId="tab-pinned" items={noticeItems(3)} />);
+    const geometry = primeMemoryGeometry();
+    geometry.setScrollHeight(400);
+
+    view.rerender(<Transcript tabId="tab-pinned" items={noticeItems(4)} />);
+    expect(geometry.read()).toBe(300);
+    expect(screen.queryByTestId("jump-to-latest")).toBeNull();
+  });
+
+  it("restores a detached entry after empty-state hydration", async () => {
+    rememberTranscriptView("tab-late", memoryEntry());
+    const view = render(<Transcript tabId="tab-late" items={[]} empty={{ cwd: "C:/work" }} />);
+    view.rerender(<Transcript tabId="tab-late" items={noticeItems(3)} />);
+    const geometry = primeMemoryGeometry();
+    await settleMemoryFrames();
+    expect(geometry.read()).toBe(150);
+  });
+
+  it("restores a virtualized anchor using measured row offsets", async () => {
+    const count = TRANSCRIPT_VIRTUALIZE_THRESHOLD + 10;
+    rememberTranscriptView(
+      "tab-virtual",
+      memoryEntry({
+        anchorItemId: "virtual-notice-40",
+        anchorIndex: 40,
+        anchorOffsetPx: 10,
+        savedScrollTop: 3_850,
+      }),
+    );
+    await withVirtualizedGeometry(async () => {
+      const view = render(<Transcript tabId="tab-virtual" items={noticeItems(count)} />);
+      const geometry = primeVirtualMemoryGeometry(count);
+      await settleMemoryFrames();
+      expect(geometry.read()).toBe(40 * 96 + 10);
+      view.unmount();
+    });
+  });
+
+  it("lets reader input cancel a pending restore", async () => {
+    rememberTranscriptView("tab-cancel", memoryEntry());
+    render(<Transcript tabId="tab-cancel" items={noticeItems(3)} />);
+    const geometry = primeMemoryGeometry(1);
+    geometry.setScrollHeight(300);
+    geometry.write(40);
+    fireEvent.wheel(scroller(), { deltaY: -120 });
+    fireEvent.scroll(scroller());
+    await settleMemoryFrames();
+    expect(geometry.read()).toBe(40);
+  });
+
+  it("restores a missing anchor through a surviving neighbor", async () => {
+    rememberTranscriptView(
+      "tab-neighbor",
+      memoryEntry({
+        anchorItemId: "gone",
+        anchorIndex: 0,
+        anchorOffsetPx: 50,
+        savedScrollTop: 50,
+        neighbors: [{ itemId: "virtual-notice-2", index: 2 }],
+      }),
+    );
+    render(<Transcript tabId="tab-neighbor" items={noticeItems(4)} />);
+    const geometry = primeMemoryGeometry(4, 100);
+    await settleMemoryFrames();
+    expect(geometry.read()).toBe(200);
+  });
+
+  it("waits for hydrated readiness before restoring a saved range", async () => {
+    rememberTranscriptView("tab-hydration-wait", memoryEntry());
+    const view = render(
+      <Transcript tabId="tab-hydration-wait" items={noticeItems(3)} hydrated={false} />,
+    );
+    const geometry = primeMemoryGeometry();
+    await settleMemoryFrames();
+    expect(geometry.read()).toBe(0);
+
+    view.rerender(<Transcript tabId="tab-hydration-wait" items={noticeItems(3)} hydrated />);
+    await settleMemoryFrames();
+    expect(geometry.read()).toBe(150);
+  });
+
+  it("cancels a hydration-pending restore on a scroll-up key before the scroller mounts", async () => {
+    rememberTranscriptView("tab-hydrate-key", memoryEntry());
+    const view = render(
+      <Transcript tabId="tab-hydrate-key" items={[]} empty={{ cwd: "C:/work" }} hydrated={false} />,
+    );
+    fireEvent.keyDown(window, { key: "PageUp" });
+    view.rerender(<Transcript tabId="tab-hydrate-key" items={noticeItems(3)} hydrated />);
+    const geometry = primeMemoryGeometry();
+    await settleMemoryFrames();
+    expect(geometry.read()).toBe(0);
+  });
+
+  it("cancels a pending restore when the jump-to-latest pill is clicked", async () => {
+    rememberTranscriptView("tab-pill", memoryEntry({ savedScrollTop: 1_500, anchorOffsetPx: 50 }));
+    const view = render(<Transcript tabId="tab-pill" items={noticeItems(3)} hydrated={false} />);
+    const geometry = primeMemoryGeometry();
+    fireEvent.click(screen.getByTestId("jump-to-latest"));
+    expect(geometry.read()).toBe(200);
+
+    view.rerender(<Transcript tabId="tab-pill" items={noticeItems(3)} hydrated />);
+    await settleMemoryFrames();
+    expect(geometry.read()).toBe(200);
+    expect(screen.queryByTestId("jump-to-latest")).toBeNull();
+  });
+
+  it("cancels a pending restore on find navigation", async () => {
+    rememberTranscriptView("tab-find-cancel", memoryEntry());
+    const view = render(
+      <Transcript tabId="tab-find-cancel" items={noticeItems(3)} hydrated={false} />,
+    );
+    const geometry = primeMemoryGeometry();
+    fireEvent.keyDown(window, { key: "f", ctrlKey: true });
+    const input = screen.getByLabelText("Find in transcript");
+    fireEvent.change(input, { target: { value: "notice 1" } });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 180));
+    });
+    expect(screen.getByTestId("transcript-find-count")).not.toHaveTextContent("no results");
+
+    view.rerender(<Transcript tabId="tab-find-cancel" items={noticeItems(3)} hydrated />);
+    await settleMemoryFrames();
+    expect(geometry.read()).toBe(0);
+  });
+
+  it("forces a tail pin from Ctrl+End on the detached empty transcript", async () => {
+    rememberTranscriptView("tab-empty-pin", memoryEntry({ pinned: false }));
+    const view = render(
+      <Transcript tabId="tab-empty-pin" items={[]} empty={{ cwd: "C:/work" }} hydrated={false} />,
+    );
+    fireEvent.keyDown(window, { key: "End", ctrlKey: true });
+    view.rerender(<Transcript tabId="tab-empty-pin" items={noticeItems(3)} hydrated />);
+    const geometry = primeMemoryGeometry(4, 100);
+    view.rerender(<Transcript tabId="tab-empty-pin" items={noticeItems(4)} hydrated />);
+    await settleMemoryFrames();
+    expect(geometry.read()).toBe(300);
+    expect(screen.queryByTestId("jump-to-latest")).toBeNull();
+  });
+
+  it("keeps Ctrl+End for CodeMirror, select and dialog targets", () => {
+    render(<Transcript tabId="tab-ctrl-end-guard" items={noticeItems(3)} />);
+    const geometry = primeMemoryGeometry();
+    geometry.write(150);
+    fireEvent.scroll(scroller());
+
+    const editor = document.createElement("div");
+    editor.className = "cm-editor";
+    const editorChild = document.createElement("div");
+    editor.appendChild(editorChild);
+    const select = document.createElement("select");
+    const dialog = document.createElement("div");
+    dialog.setAttribute("role", "dialog");
+    const dialogButton = document.createElement("button");
+    dialog.appendChild(dialogButton);
+    document.body.append(editor, select, dialog);
+    try {
+      fireEvent.keyDown(editorChild, { key: "End", ctrlKey: true });
+      fireEvent.keyDown(select, { key: "End", ctrlKey: true });
+      fireEvent.keyDown(dialogButton, { key: "End", ctrlKey: true });
+      expect(geometry.read()).toBe(150);
+    } finally {
+      editor.remove();
+      select.remove();
+      dialog.remove();
+    }
+  });
+
+  it("flushes the last offset synchronously on unmount for an immediate remount", async () => {
+    const items = noticeItems(3);
+    const first = render(<Transcript tabId="tab-flush" items={items} />);
+    const firstGeometry = primeMemoryGeometry();
+    firstGeometry.write(150);
+    fireEvent.scroll(scroller());
+    first.unmount();
+    expect(recallTranscriptView("tab-flush")).toMatchObject({
+      savedScrollTop: 150,
+      pinned: false,
+    });
+
+    render(<Transcript tabId="tab-flush" items={items} />);
+    const secondGeometry = primeMemoryGeometry();
+    await settleMemoryFrames();
+    expect(secondGeometry.read()).toBe(150);
+  });
+
+  it("re-arms detached restoration when a mounted transcript rehydrates a new scroller", async () => {
+    rememberTranscriptView("tab-rehydrate", memoryEntry());
+    const view = render(<Transcript tabId="tab-rehydrate" items={noticeItems(3)} />);
+    const firstGeometry = primeMemoryGeometry();
+    await settleMemoryFrames();
+    expect(firstGeometry.read()).toBe(150);
+
+    view.rerender(<Transcript tabId="tab-rehydrate" items={[]} empty={{ cwd: "C:/work" }} />);
+    expect(screen.queryByTestId("transcript")).toBeNull();
+    view.rerender(<Transcript tabId="tab-rehydrate" items={noticeItems(3)} />);
+    const secondGeometry = primeMemoryGeometry();
+    await settleMemoryFrames();
+    expect(secondGeometry.read()).toBe(150);
   });
 });

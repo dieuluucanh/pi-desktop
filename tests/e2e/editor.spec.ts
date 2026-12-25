@@ -257,3 +257,62 @@ test("@smoke explorer search finds deep and ignored files; drag inserts a mentio
     /@src\/deep\/nested\/2026-11-01-release\.md/,
   );
 });
+
+/**
+ * Editor view-range memory (plan 2026-12-24 step 6). A long real CodeMirror
+ * document is scrolled and left with the caret on a visible line; switching to
+ * the session tab and back must restore both the native scroll position and
+ * the active line, which jsdom geometry cannot prove.
+ */
+test("restores editor scroll and caret after switching tabs", async () => {
+  projectDir = mkdtempSync(join(tmpdir(), "pi-desktop-editor-memory-e2e-"));
+  const lines = Array.from({ length: 420 }, (_, index) => `line ${index + 1}: ${"x".repeat(36)}`);
+  writeFileSync(join(projectDir, "long.txt"), `${lines.join("\n")}\n`, "utf8");
+
+  const current = (app = await launchFakeApp({ projectDir }));
+  const window = current.window;
+
+  // Start a session first so there is a session tab to switch away to.
+  await window
+    .getByRole("button", { name: /new session/i })
+    .first()
+    .click();
+  await expect(window.getByLabel("Prompt", { exact: true })).toBeVisible({ timeout: 30_000 });
+  await expect(window.getByTestId("session-tab-strip").getByRole("tab").first()).toBeVisible();
+
+  await current.menuCommand("open-file");
+  await expect(window.getByTestId("quick-open")).toBeVisible();
+  await window.getByPlaceholder("Search files by name…").fill("long.txt");
+  await window.getByText("long.txt").last().click();
+  await expect(window.getByTestId("editor-tab-view")).toBeVisible();
+  const scroller = window.locator(".cm-scroller");
+  await expect(scroller).toBeVisible();
+
+  // Scroll deep into the document with a real wheel gesture (CodeMirror owns
+  // its scroller and resets direct scrollTop writes), then place the caret on
+  // a rendered line.
+  await scroller.hover();
+  await window.mouse.wheel(0, 6000);
+  await expect.poll(() => scroller.evaluate((el) => el.scrollTop)).toBeGreaterThan(100);
+  await window.locator(".cm-line").filter({ hasText: "line " }).nth(4).click();
+  const caretLine = (await window.locator(".cm-activeLine").first().textContent())?.trim() ?? "";
+  const savedTop = await scroller.evaluate((el) => el.scrollTop);
+  expect(caretLine).toMatch(/^line \d+:/);
+  expect(savedTop).toBeGreaterThan(100);
+
+  // Session tab → editor tab remounts the editor; its range must come back.
+  await window.getByTestId("session-tab-strip").getByRole("tab").first().click();
+  await expect(window.getByTestId("editor-tab-view")).toHaveCount(0);
+  await window
+    .getByTestId("editor-tab-strip")
+    .getByRole("tab", { name: /long\.txt/ })
+    .click();
+  await expect(window.getByTestId("editor-tab-view")).toBeVisible();
+
+  await expect
+    .poll(() => window.locator(".cm-scroller").evaluate((el) => el.scrollTop))
+    .toBeGreaterThan(savedTop - 60);
+  const restoredTop = await window.locator(".cm-scroller").evaluate((el) => el.scrollTop);
+  expect(Math.abs(restoredTop - savedTop)).toBeLessThan(120);
+  expect((await window.locator(".cm-activeLine").first().textContent())?.trim()).toBe(caretLine);
+});

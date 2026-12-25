@@ -148,6 +148,27 @@ drift from the terminal.
     parity: `Alt+Up`, stop and `clear queue` hand back only the user's texts and
     say how many extension turns the SDK-wide clear discarded.
 
+18. **Tab view ranges live in bounded renderer memory, keyed by anchors.**
+    Each session transcript and editor tab remembers its last view range for the
+    current app run only (bounded 50-entry LRU in renderer memory — never prefs,
+    IPC, session JSONL or disk). A fresh launch keeps the first-open behavior:
+    sessions at the tail, editors at the top. A detached transcript saves the
+    first visible item id, its intra-row offset, a bounded `scrollTop` fallback
+    and nearby item ids; restore prefers the exact item id, then the nearest
+    surviving neighbor, then the clamped pixel fallback. A pinned entry follows
+    the normal tail path. An editor saves a CodeMirror document scroll snapshot
+    plus selection/caret keyed by the buffer revision; after a document change
+    it applies only a clamped selection/line-column fallback and a bounded
+    clamped pixel-scroll retry, never a stale snapshot. Restore is cancelled by
+    explicit intent — wheel, touch, pointer, scroll-up key, a competing scroll,
+    the Jump-to-latest pill, a find jump or Ctrl+End — and the reader's current
+    position wins; a cancelled restore never re-arms on the same scroller. Only
+    the focused grid pane owns the window-level scroll-up, Ctrl+End and find
+    chords; editable, CodeMirror and dialog targets keep their keys. Closing,
+    discarding or pruning a tab and replacing a session forget the entry, fenced
+    by a generation token so a late save cannot resurrect it; ordinary tab
+    switches, session eviction and solo/grid remounts preserve it.
+
 ## Gap matrix (terminal 1.7.0 → desktop)
 
 | Area                     | Terminal                                     | Desktop before this work                                                                                    | Owning step |
@@ -245,6 +266,23 @@ status` notices print with the default `info: false` prefs and keep every
   and the history key routing/caret.
 - `tests/renderer/prompt-history.test.ts` — the pure prompt-history walk: stash on
   entry, restore (including an empty draft), no wrap, stale-index clamping.
+- `tests/renderer/transcript-view-memory.test.ts` — transcript memory LRU,
+  anchor capture, neighbor resolution, pixel fallback and generation fencing.
+- `tests/renderer/editor-view-memory.test.ts` — editor snapshot LRU, buffer
+  revisions, clamped selection/position fallback, pruning and generations.
+- `tests/renderer/code-mirror-editor.test.tsx` — CodeMirror snapshot restore,
+  changed-document fallback, doc/buffer revision matching and remount flush.
+- `tests/renderer/transcript-scroll.test.tsx`,
+  `tests/renderer/use-stick-to-bottom.test.tsx` and
+  `tests/renderer/scroll-follow.test.ts` — pinned follow, scroll-up intent,
+  first-scroll baseline, restore cancellation, hydration and virtualized anchor
+  restore.
+- `tests/renderer/workspace-view.test.tsx` and
+  `tests/renderer/pane-grid.test.tsx` — solo/grid and session/editor remount
+  preservation, independent panes and focused-pane keyboard ownership.
+- `tests/e2e/session.spec.ts`, `tests/e2e/editor.spec.ts` and
+  `tests/e2e/session-grid.spec.ts` — real Electron streaming/scrollbar,
+  long-transcript, virtualization and CodeMirror layout restoration.
 - `tests/host/session-core.test.ts` — bash run/abort, clone, export/import,
   replacement.
 - `tests/host/packages.test.ts` — extension update check.

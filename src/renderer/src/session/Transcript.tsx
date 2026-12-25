@@ -24,10 +24,12 @@ import { OfficeToolCard } from "./OfficeToolCard";
 import { isOfficeTool, officeToolSummary } from "./office-tool-card";
 import { useMarkdownTransform } from "./useMarkdownTransform";
 import { useStickToBottom } from "./use-stick-to-bottom";
+import { useTranscriptViewMemory } from "./use-transcript-view-memory";
+import { recallTranscriptView } from "./transcript-view-memory";
 import { AttachmentTranscriptCardView } from "../attachments/AttachmentTranscriptCard";
 import { attachmentCardView } from "../attachments/card";
 import { useAppStore } from "../state/app-store";
-import { matchesBinding } from "../shortcuts/dom-keys";
+import { isEditableTarget, isEditorSurfaceTarget, matchesBinding } from "../shortcuts/dom-keys";
 import { resolveDesktopKeymap } from "../../../shared/desktop-keymap";
 import { isBlobRef } from "../../../shared/host-protocol";
 import { TRANSCRIPT_VIRTUALIZE_THRESHOLD } from "../../../shared/performance";
@@ -729,6 +731,7 @@ export function Transcript({
   onToggleToolsExpanded,
   followPaused = false,
   active = true,
+  hydrated = true,
 }: {
   items: readonly TranscriptItem[];
   /** The session tab, so tool/message renderers can run in its host (step 18). */
@@ -750,12 +753,19 @@ export function Transcript({
    * transcript claims them; a background pane's stays inert until it is clicked.
    */
   active?: boolean;
+  /** False while history is still being hydrated; view saves/restores wait. */
+  hydrated?: boolean;
   /**
    * Suspends auto-follow while an overlay owns the user's attention (a picker or
    * dialog). Streaming continues; the viewport just stops chasing it.
    */
   followPaused?: boolean;
 }) {
+  const [initialViewEntry] = useState(() => (tabId ? recallTranscriptView(tabId) : undefined));
+  const [restorePending, setRestorePending] = useState(() =>
+    Boolean(initialViewEntry && !initialViewEntry.pinned),
+  );
+
   const toolCardIds = useMemo(
     () => new Set(items.flatMap((item) => (item.kind === "tool" ? [item.tool.toolCallId] : []))),
     [items],
@@ -814,18 +824,44 @@ export function Transcript({
     getScrollElement: () => scrollElementRef.current,
     estimateSize: () => 96,
     overscan: 8,
+    getItemKey: (index) => items[index]?.id ?? index,
   });
 
-  const { scrollRef, contentRef, atBottom, hasNews, scrollToBottom, detachForJump, isPinned } =
-    useStickToBottom({
-      itemCount: items.length,
-      contentSignature: streamSize,
-      // An estimated row height settling changes the total size without changing
-      // any text: the browser then keeps growing the spacer, so this is a content
-      // change for the pin exactly like `streamSize` (plan step 3).
-      contentSize: virtualizer.getTotalSize(),
-      paused: followPaused,
-    });
+  const {
+    scrollRef,
+    contentRef,
+    atBottom,
+    hasNews,
+    scrollToBottom,
+    detachForJump,
+    isPinned,
+    restoreScrollTop,
+    cancelRestore,
+  } = useStickToBottom({
+    itemCount: items.length,
+    contentSignature: streamSize,
+    // An estimated row height settling changes the total size without changing
+    // any text: the browser then keeps growing the spacer, so this is a content
+    // change for the pin exactly like `streamSize` (plan step 3).
+    contentSize: virtualizer.getTotalSize(),
+    paused: followPaused || restorePending,
+    active,
+    initialPinned: initialViewEntry?.pinned ?? true,
+    restorePending,
+  });
+
+  const { cancelRestore: cancelViewRestore } = useTranscriptViewMemory({
+    tabId,
+    items,
+    hydrated,
+    active,
+    scrollRef,
+    contentRef,
+    virtualizer,
+    restorePending,
+    onRestorePendingChange: setRestorePending,
+    follow: { isPinned, restoreScrollTop, cancelRestore },
+  });
 
   // One DOM node, two refs: the hook's scroller and the virtualizer's measured
   // element are the same element.
@@ -854,14 +890,16 @@ export function Transcript({
     if (!active) return;
     const onKeyDown = (event: KeyboardEvent): void => {
       if (!event.ctrlKey || event.key !== "End") return;
-      const target = event.target as HTMLElement | null;
-      if (target?.closest?.("input, textarea, [contenteditable='true']")) return;
+      const target = event.target;
+      if (isEditableTarget(target) || isEditorSurfaceTarget(target)) return;
+      if (target instanceof Element && target.closest("[role='dialog']")) return;
       event.preventDefault();
+      cancelViewRestore();
       scrollToBottom("smooth", { force: true });
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [scrollToBottom, active]);
+  }, [scrollToBottom, active, cancelViewRestore]);
 
   // ---- Transcript find (plan step 11) ----
   const [findOpen, setFindOpen] = useState(false);
@@ -923,6 +961,7 @@ export function Transcript({
     // A search jump is not a user gesture, so tell the follow engine first:
     // otherwise the pin that was in flight would fight the jump (2026-11-25
     // transcript follow plan step 2).
+    cancelViewRestore();
     detachForJump();
     // Virtualized rows have no DOM node when off screen, so the virtualizer owns
     // the jump; the plain list scrolls the rendered row into view.
@@ -933,7 +972,7 @@ export function Transcript({
     const node = scrollRef.current?.querySelector(`[data-row-index="${index}"]`);
     node?.scrollIntoView?.({ block: "center" });
     // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed on the match only
-  }, [activeItemId]);
+  }, [activeItemId, cancelViewRestore]);
 
   const stepFind = (direction: 1 | -1): void => {
     const next = stepMatchIndex(activeMatch, find.matches.length, direction);
@@ -972,7 +1011,10 @@ export function Transcript({
         type="button"
         data-testid="jump-to-latest"
         className="absolute bottom-3 left-1/2 -translate-x-1/2 rounded-full border border-line bg-surface px-3 py-1 text-xs shadow-sm hover:bg-raised"
-        onClick={() => scrollToBottom("smooth", { force: true })}
+        onClick={() => {
+          cancelViewRestore();
+          scrollToBottom("smooth", { force: true });
+        }}
       >
         {hasNews ? "New messages · jump to latest" : "Jump to latest"}
       </button>

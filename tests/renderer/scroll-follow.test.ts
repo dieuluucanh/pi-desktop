@@ -8,6 +8,7 @@ import {
   isDetachKey,
   isScrollUpTouch,
   isScrollUpWheel,
+  isUpwardScrollIntent,
 } from "../../src/renderer/src/session/scroll-follow";
 
 /**
@@ -164,6 +165,36 @@ describe("decideScrollFollow — unpinned", () => {
     expect(decideScrollFollow({ ...unpinned, ...atTail(1_600, 2_400) })).toEqual({
       kind: "ignore",
     });
+  });
+});
+
+describe("upward scroll intent", () => {
+  it("detects upward movement while content grows", () => {
+    expect(
+      isUpwardScrollIntent(atTail(900, 2_400), {
+        scrollTop: 1_600,
+        scrollHeight: 2_000,
+      }),
+    ).toBe(true);
+  });
+
+  it("does not confuse a shrink clamp with user intent", () => {
+    expect(
+      isUpwardScrollIntent(atTail(600, 1_000), {
+        scrollTop: 1_600,
+        scrollHeight: 2_000,
+      }),
+    ).toBe(false);
+  });
+
+  it("ignores sub-epsilon movement and missing history", () => {
+    expect(
+      isUpwardScrollIntent(atTail(1_599), {
+        scrollTop: 1_600,
+        scrollHeight: 2_000,
+      }),
+    ).toBe(false);
+    expect(isUpwardScrollIntent(atTail(0), null)).toBe(false);
   });
 });
 

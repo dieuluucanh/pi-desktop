@@ -1,7 +1,14 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { EditorSelection } from "@codemirror/state";
 
 import { useEditorStore } from "../../src/renderer/src/editor/editor-store";
 import { getBuffer, setBufferText } from "../../src/renderer/src/editor/buffer-registry";
+import {
+  editorViewGeneration,
+  recallEditorView,
+  rememberEditorView,
+  resetEditorViewMemory,
+} from "../../src/renderer/src/editor/view-memory";
 import { useAppStore } from "../../src/renderer/src/state/app-store";
 import type { TabRecord } from "../../src/shared/session-ipc";
 import type { WorkspaceFileContent } from "../../src/shared/workspace";
@@ -212,6 +219,41 @@ describe("editor tab retargeting and pruning", () => {
       projectPath: WORK,
     });
     expect(useEditorStore.getState().meta["editor-2"]?.path).toBe("other.ts");
+  });
+
+  it("invalidates stale view memory and document revision on retarget", async () => {
+    installWorkspace();
+    await useEditorStore.getState().load(TAB);
+    resetEditorViewMemory();
+    const buffer = getBuffer(TAB)!;
+    const revision = buffer.revision;
+    const generation = editorViewGeneration(TAB);
+    const snapshot = {
+      docRevision: revision,
+      scrollSnapshot: {} as never,
+      selection: EditorSelection.single(1),
+      scrollTop: 10,
+      scrollLeft: 0,
+      line: 1,
+      column: 1,
+    };
+    rememberEditorView(TAB, snapshot, generation);
+    expect(recallEditorView(TAB)).toBeDefined();
+
+    const changed = useEditorStore.getState().retargetEditorPaths({
+      fromProjectPath: WORK,
+      fromPath: "a.ts",
+      toProjectPath: WORK,
+      toPath: "b.ts",
+      kind: "file",
+    });
+
+    expect(changed).toEqual([TAB]);
+    expect(getBuffer(TAB)?.revision).toBeGreaterThan(revision);
+    expect(recallEditorView(TAB)).toBeUndefined();
+    // A late cleanup from the old mounted view cannot resurrect the snapshot.
+    rememberEditorView(TAB, snapshot, generation);
+    expect(recallEditorView(TAB)).toBeUndefined();
   });
 
   it("prunes metadata and deletes its backup for a closed tab", async () => {

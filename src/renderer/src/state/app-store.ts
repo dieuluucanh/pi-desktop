@@ -255,6 +255,8 @@ import {
   transcriptTextOf,
   type TranscriptState,
 } from "../session/session-events";
+import { forgetTranscriptView } from "../session/transcript-view-memory";
+import { forgetEditorView } from "../editor/view-memory";
 import { rememberPromptOrigin } from "../../../shared/prompt-origin";
 import { appCommandNames, resolveCommandInput } from "../completion/dispatch";
 import { parseCommandInput } from "../completion/command-source";
@@ -707,6 +709,7 @@ function dropClosedTabComposerState(tabId: string): void {
 /** Every per-tab record that is keyed by a tab id and must die with the tab. */
 const TAB_SCOPED_RECORDS = [
   "transcripts",
+  "transcriptResetVersions",
   "sessionStates",
   "sessionEpochs",
   "extensionUi",
@@ -1327,6 +1330,8 @@ export interface AppStateShape {
   panePickerTarget: number | null;
   /** Per-tab event counter/last event: proof the host pipe is live (step 5 renders it). */
   transcripts: Record<string, TranscriptState>;
+  /** Renderer-only reset generation used to remount a replaced transcript. */
+  transcriptResetVersions: Record<string, number>;
   /** Latest `state.get` snapshot per tab (opaque to the renderer). */
   sessionStates: Record<string, unknown>;
   /** Monotonic host attachment epoch per tab, used to fence stale event batches. */
@@ -4814,6 +4819,7 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
   relatedArchive: [],
   panePickerTarget: null,
   transcripts: {},
+  transcriptResetVersions: {},
   sessionStates: {},
   sessionEpochs: {},
   sessionBrowserOpen: false,
@@ -5643,6 +5649,8 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
       tabLifetimeTokens.delete(tab.id);
       clearPendingAttachmentCards(tab.id);
       closedIds.push(tab.id);
+      forgetTranscriptView(tab.id);
+      forgetEditorView(tab.id);
       // A response for a closed tab must never land in its (soon pruned) slot.
       invalidateContributionReads(tab.id);
       dropTabShortcuts(tab.id);
@@ -10652,6 +10660,8 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
     const api = bridge();
     if (!api?.sessions) return;
     if (!get().tabs.some((tab) => tab.id === tabId)) {
+      forgetTranscriptView(tabId);
+      forgetEditorView(tabId);
       // A table push can retire the record before the close gesture's local
       // cleanup runs. Retire remaining owner-scoped composer state idempotently;
       // persisted draft text intentionally remains in prefs.
@@ -11834,16 +11844,21 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
   closeChangelog: () => set({ changelogOpen: false }),
 
   resetTranscript: (tabId) => {
+    forgetTranscriptView(tabId);
     transcriptHydrateNoted.delete(tabId);
     // An in-flight `messages.get` for the outgoing session must not resolve into
     // the fresh transcript; the next hydration owns the new session.
     transcriptHydrating.delete(tabId);
-    set({
-      transcripts: { ...get().transcripts, [tabId]: createTranscriptState() },
+    set((state) => ({
+      transcriptResetVersions: {
+        ...state.transcriptResetVersions,
+        [tabId]: (state.transcriptResetVersions[tabId] ?? 0) + 1,
+      },
+      transcripts: { ...state.transcripts, [tabId]: createTranscriptState() },
       // The outgoing branch's seed must not leak into the next hydrate; live
       // prompts (`draftHistory`) and the stashed draft survive, as in Pi.
-      historySeed: omitKey(get().historySeed, tabId),
-    });
+      historySeed: omitKey(state.historySeed, tabId),
+    }));
   },
 }));
 

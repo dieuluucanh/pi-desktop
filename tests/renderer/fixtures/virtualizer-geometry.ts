@@ -26,9 +26,19 @@ export function withVirtualizedGeometry<T>(run: () => T): T {
     if (this.dataset["index"] !== undefined) return VIRTUALIZED_ROW_PX;
     return 0;
   });
+  let result: T;
   try {
-    return run();
-  } finally {
+    result = run();
+  } catch (error) {
     spy.mockRestore();
+    throw error;
   }
+  // Async virtualizer tests need the measurement shim for their later frames,
+  // not just for the synchronous React render. Preserve the synchronous API
+  // for the existing follow tests while supporting that lifecycle here.
+  if (result instanceof Promise) {
+    return result.finally(() => spy.mockRestore()) as T;
+  }
+  spy.mockRestore();
+  return result;
 }
