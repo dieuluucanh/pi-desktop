@@ -416,3 +416,330 @@ describe("createCompletion", () => {
     expect(calls).toHaveLength(0);
   });
 });
+
+/**
+ * The catalogue port (2026-12-25 plan, step 3): extension provider replay,
+ * the targeted refresh policy, scope ordering and the provider annotations.
+ *
+ * The runtime is a fake injected through `createRuntime`, so the whole flight
+ * (create → replay → offline refresh → list) is observed without a real
+ * profile, and the loader is a fake too — the point is the wiring order and
+ * the single-flight guarantee, not Pi's internals (those are pinned by
+ * `tests/host/extension-providers.test.ts`).
+ */
+
+interface FakeRuntimeOptions {
+  available?: Array<{ provider: string; id: string; name: string }>;
+  staticModels?: Array<{ provider: string; id: string; name: string }>;
+  availableThrows?: boolean;
+  providers?: Array<{ id: string; name: string; auth?: { apiKey?: unknown; oauth?: unknown } }>;
+  auth?: Record<string, { configured: boolean; source?: string }>;
+  subscriptions?: string[];
+  refreshThrows?: boolean;
+}
+
+function fakeRuntime(options: FakeRuntimeOptions = {}) {
+  const refreshCalls: Array<Record<string, unknown> | undefined> = [];
+  const registered: Array<{ kind: string; args: unknown[] }> = [];
+  const runtime = {
+    refresh: async (opts?: Record<string, unknown>) => {
+      refreshCalls.push(opts);
+      if (options.refreshThrows) throw new Error("refresh offline");
+      return { aborted: false, errors: new Map() };
+    },
+    getAvailable: async () => {
+      if (options.availableThrows) throw new Error("availability pass offline");
+      return options.available ?? [];
+    },
+    getModels: () => options.staticModels ?? options.available ?? [],
+    getProviders: () => options.providers ?? [],
+    getProviderAuthStatus: (id: string) => options.auth?.[id] ?? { configured: false },
+    isUsingSubscription: (id: string) => (options.subscriptions ?? []).includes(id),
+    registerProvider: (name: string, config: unknown) => {
+      registered.push({ kind: "provider", args: [name, config] });
+    },
+    registerNativeProvider: (provider: unknown) => {
+      registered.push({ kind: "native", args: [provider] });
+    },
+    registerVirtualModel: (definition: unknown) => {
+      registered.push({ kind: "virtual", args: [definition] });
+    },
+  };
+  return {
+    runtime: runtime as never,
+    refreshCalls,
+    registered,
+  };
+}
+
+function pendingExtensions() {
+  return {
+    runtime: {
+      pendingProviderRegistrations: [
+        {
+          name: "ai-z8",
+          config: { baseUrl: "https://gw.example/v1" },
+          extensionPath: "/ext/ai-z8",
+        },
+      ],
+      pendingNativeProviderRegistrations: [
+        { provider: { id: "native-a" }, extensionPath: "/ext/n" },
+      ],
+      pendingVirtualModelRegistrations: [
+        { definition: { provider: "auto-router", id: "smart" }, extensionPath: "/ext/v" },
+      ],
+    },
+  };
+}
+
+const AI_Z8_ROWS = [
+  { provider: "ai-z8", id: "qwen4", name: "Qwen4" },
+  { provider: "openai", id: "gpt-5", name: "GPT-5" },
+];
+
+describe("catalogue port — extension replay", () => {
+  it("replays registrations and awaits one offline refresh before the first answer", async () => {
+    const { runtime, refreshCalls, registered } = fakeRuntime({
+      available: AI_Z8_ROWS,
+      providers: [
+        { id: "ai-z8", name: "ai-z8", auth: { apiKey: {} } },
+        { id: "openai", name: "OpenAI", auth: { apiKey: {}, oauth: {} } },
+      ],
+    });
+    let sourcesRuns = 0;
+    const loaderOptions: Array<Record<string, unknown>> = [];
+    const port = createSdkProviderPort({
+      agentDir: profile(),
+      createRuntime: async () => runtime,
+      resolveExtensionSources: () => {
+        sourcesRuns += 1;
+        return { cwd: "/control-host-cwd" };
+      },
+      loadExtensionResources: async (options) => {
+        loaderOptions.push(options as unknown as Record<string, unknown>);
+        return pendingExtensions();
+      },
+    });
+
+    const catalogue = await port.completion!.availableModels();
+
+    expect(registered).toEqual([
+      { kind: "provider", args: ["ai-z8", { baseUrl: "https://gw.example/v1" }] },
+      { kind: "native", args: [{ id: "native-a" }] },
+      { kind: "virtual", args: [{ provider: "auto-router", id: "smart" }] },
+    ]);
+    // The offline refresh that lands cached extension catalogs, exactly once.
+    expect(refreshCalls).toEqual([{ allowNetwork: false }]);
+    expect(catalogue.models).toEqual(AI_Z8_ROWS);
+    expect(sourcesRuns).toBe(1);
+    expect(loaderOptions[0]).toMatchObject({
+      agentDir: expect.any(String),
+      cwd: "/control-host-cwd",
+    });
+    // Connections sees the replayed gateway through the same `providers.*`
+    // surface: label, auth types and a model count (2026-12-25 plan, step 7).
+    const descriptors = await port.listProviders();
+    expect(descriptors.find((descriptor) => descriptor.id === "ai-z8")).toMatchObject({
+      id: "ai-z8",
+      label: "ai-z8",
+      authTypes: ["api_key"],
+    });
+    expect(port.modelCount("ai-z8")).toBeGreaterThan(0);
+  });
+
+  it("runs the whole flight exactly once — sequential and concurrent callers", async () => {
+    const { runtime } = fakeRuntime({ available: AI_Z8_ROWS });
+    let loaderRuns = 0;
+    const port = createSdkProviderPort({
+      agentDir: profile(),
+      createRuntime: async () => runtime,
+      resolveExtensionSources: () => ({ cwd: "/cwd" }),
+      loadExtensionResources: async () => {
+        loaderRuns += 1;
+        return pendingExtensions();
+      },
+    });
+
+    await port.completion!.availableModels();
+    await port.completion!.availableModels();
+    await Promise.all([port.completion!.availableModels(), port.completion!.availableModels()]);
+
+    expect(loaderRuns).toBe(1);
+  });
+
+  it("without the sources thunk there is no loader and no replay refresh", async () => {
+    const { runtime, refreshCalls, registered } = fakeRuntime({ available: AI_Z8_ROWS });
+    const port = createSdkProviderPort({
+      agentDir: profile(),
+      createRuntime: async () => runtime,
+    });
+
+    const catalogue = await port.completion!.availableModels();
+    expect(registered).toEqual([]);
+    expect(refreshCalls).toEqual([]);
+    expect(catalogue.models).toEqual(AI_Z8_ROWS);
+  });
+
+  it("a throwing loader still leaves a usable port", async () => {
+    const { runtime } = fakeRuntime({ available: AI_Z8_ROWS });
+    const port = createSdkProviderPort({
+      agentDir: profile(),
+      createRuntime: async () => runtime,
+      resolveExtensionSources: () => ({ cwd: "/cwd" }),
+      loadExtensionResources: async () => {
+        throw new Error("loader exploded");
+      },
+    });
+
+    await expect(port.completion!.availableModels()).resolves.toMatchObject({
+      models: AI_Z8_ROWS,
+    });
+  });
+});
+
+describe("catalogue port — refresh policy", () => {
+  function refreshPort(options: {
+    env?: Record<string, string | undefined>;
+    extensionSources?: boolean;
+    refreshThrows?: boolean;
+  }) {
+    const { runtime, refreshCalls } = fakeRuntime({
+      available: AI_Z8_ROWS,
+      refreshThrows: options.refreshThrows,
+    });
+    const port = createSdkProviderPort({
+      agentDir: profile(),
+      env: options.env ?? {},
+      createRuntime: async () => runtime,
+      ...(options.extensionSources
+        ? {
+            resolveExtensionSources: () => ({ cwd: "/cwd" }),
+            loadExtensionResources: async () => pendingExtensions(),
+          }
+        : {}),
+    });
+    return { port, refreshCalls };
+  }
+
+  it("an explicit refresh goes to the network, scoped to the extension providers", async () => {
+    const { port, refreshCalls } = refreshPort({ extensionSources: true });
+    await port.completion!.availableModels({ refresh: true });
+
+    expect(refreshCalls[1]).toMatchObject({
+      force: true,
+      allowNetwork: true,
+      providers: ["ai-z8", "native-a", "auto-router"],
+    });
+    expect((refreshCalls[1] as { signal?: unknown }).signal).toBeInstanceOf(AbortSignal);
+  });
+
+  it("PI_OFFLINE wins even though allowNetwork was requested", async () => {
+    const { port, refreshCalls } = refreshPort({
+      extensionSources: true,
+      env: { PI_OFFLINE: "1" },
+    });
+    await port.completion!.availableModels({ refresh: true });
+    expect(refreshCalls[1]).toMatchObject({ allowNetwork: false });
+  });
+
+  it("a failed refresh still answers from the cached catalog", async () => {
+    const { port } = refreshPort({ extensionSources: true, refreshThrows: true });
+    await expect(port.completion!.availableModels({ refresh: true })).resolves.toMatchObject({
+      models: AI_Z8_ROWS,
+    });
+  });
+
+  it("refresh without any extension provider registered does nothing", async () => {
+    const { port, refreshCalls } = refreshPort({ extensionSources: false });
+    await port.completion!.availableModels({ refresh: true });
+    expect(refreshCalls).toEqual([]);
+  });
+});
+
+describe("catalogue port — scope ordering and provider annotations", () => {
+  it("places scoped models first and reports the resolved refs", async () => {
+    const { runtime } = fakeRuntime({
+      available: [
+        { provider: "a", id: "m1", name: "A M1" },
+        { provider: "b", id: "m2", name: "B M2" },
+        { provider: "c", id: "m3", name: "C M3" },
+      ],
+    });
+    const seen: string[][] = [];
+    const port = createSdkProviderPort({
+      agentDir: profile(),
+      createRuntime: async () => runtime,
+      resolveScope: async (patterns) => {
+        seen.push([...patterns]);
+        return {
+          scopedModels: [
+            { model: { provider: "b", id: "m2" } },
+            { model: { provider: "a", id: "m1" } },
+          ] as never,
+          diagnostics: [] as never,
+        };
+      },
+    });
+
+    const catalogue = await port.completion!.availableModels({ patterns: ["b/m2", "a/m1"] });
+    expect(seen).toEqual([["b/m2", "a/m1"]]);
+    expect(catalogue.models.map((model) => `${model.provider}/${model.id}`)).toEqual([
+      "b/m2",
+      "a/m1",
+      "c/m3",
+    ]);
+    expect(catalogue.scoped).toEqual([
+      { provider: "b", id: "m2" },
+      { provider: "a", id: "m1" },
+    ]);
+  });
+
+  it("omits `scoped` when no patterns were supplied", async () => {
+    const { runtime } = fakeRuntime({ available: AI_Z8_ROWS });
+    const port = createSdkProviderPort({ agentDir: profile(), createRuntime: async () => runtime });
+    const catalogue = await port.completion!.availableModels();
+    expect("scoped" in catalogue).toBe(false);
+  });
+
+  it("annotates every provider with credential-free auth state", async () => {
+    const { runtime } = fakeRuntime({
+      available: AI_Z8_ROWS,
+      providers: [
+        { id: "ai-z8", name: "ai-z8" },
+        { id: "openai", name: "OpenAI" },
+        { id: "noname", name: "  " },
+      ],
+      auth: {
+        "ai-z8": { configured: true, source: "stored" },
+        openai: { configured: true, source: "environment" },
+      },
+      subscriptions: ["openai"],
+    });
+    const port = createSdkProviderPort({ agentDir: profile(), createRuntime: async () => runtime });
+
+    const { providers } = await port.completion!.availableModels();
+    expect(providers).toEqual({
+      "ai-z8": { label: "ai-z8", configured: true, source: "stored", subscription: false },
+      openai: { label: "OpenAI", configured: true, source: "environment", subscription: true },
+      // A blank name falls back to the id; an unknown provider is unconfigured.
+      noname: { label: "noname", configured: false, subscription: false },
+    });
+    expect(JSON.stringify(providers)).not.toContain(SECRET);
+  });
+
+  it("falls back to the static catalog when the availability pass throws", async () => {
+    const { runtime } = fakeRuntime({
+      availableThrows: true,
+      staticModels: [{ provider: "ai-z8", id: "qwen4", name: "Qwen4" }],
+      providers: [{ id: "ai-z8", name: "ai-z8" }],
+      auth: { "ai-z8": { configured: false } },
+    });
+    const port = createSdkProviderPort({ agentDir: profile(), createRuntime: async () => runtime });
+
+    const catalogue = await port.completion!.availableModels();
+    // The offline fallback keeps the picker usable and the annotation tells
+    // the truth: rows present, provider not configured.
+    expect(catalogue.models).toEqual([{ provider: "ai-z8", id: "qwen4", name: "Qwen4" }]);
+    expect(catalogue.providers["ai-z8"]).toMatchObject({ configured: false });
+  });
+});

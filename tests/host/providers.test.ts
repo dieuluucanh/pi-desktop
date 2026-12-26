@@ -116,6 +116,41 @@ describe("provider summaries", () => {
     expect((await collectProviders(port)).map((provider) => provider.id)).toEqual(["ok"]);
   });
 
+  it("summarizes a replayed extension gateway like any other provider", async () => {
+    // The 2026-12-25 plan's replay puts extension-registered providers into
+    // the same runtime `providers.*` reads: they must appear in Connections
+    // with their label, auth types and model count — and the credential-free
+    // walk below keeps applying to the enlarged list.
+    const { port } = fakePort({
+      listProviders: async () => [
+        { id: "openai", label: "OpenAI", authTypes: ["api_key"], envVars: ["OPENAI_API_KEY"] },
+        {
+          id: "ai-z8",
+          label: "ai-z8",
+          authTypes: ["api_key"],
+          envVars: ["AI_Z8_API_KEY"],
+        },
+      ],
+      authStatus: (providerId) =>
+        providerId === "ai-z8" ? { configured: true, source: "stored" } : { configured: false },
+      modelCount: (providerId) => (providerId === "ai-z8" ? 6 : 12),
+    });
+
+    const providers = await collectProviders(port);
+    const aiZ8 = providers.find((provider) => provider.id === "ai-z8");
+    expect(aiZ8).toMatchObject({
+      label: "ai-z8",
+      authTypes: ["api_key"],
+      subscription: false,
+      configured: true,
+      source: "stored",
+      modelCount: 6,
+    });
+    // Sorted by label among the rest.
+    expect(providers.map((provider) => provider.id)).toEqual(["ai-z8", "openai"]);
+    expect(findCredentialFields(providers)).toEqual([]);
+  });
+
   it("falls back to the id as a label and treats unknown status as unconfigured", () => {
     expect(summarizeProvider({ id: "x" }, { configured: false }, 0)).toMatchObject({
       label: "x",

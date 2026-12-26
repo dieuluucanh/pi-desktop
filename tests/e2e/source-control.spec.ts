@@ -921,6 +921,21 @@ test.describe("source control", () => {
     await expect(app.window.getByTestId("commit-model-list")).toBeVisible();
     await expect(model).toHaveAttribute("aria-expanded", "true");
 
+    // The menu's one network action is the Refresh row — present regardless
+    // of what the catalogue answered, and never clicked here (offline). A
+    // private profile has no configured provider, so the honest outcome shows:
+    // either the empty state with the Connections pointer (a successful read
+    // with no rows) or the load-failure line — and never an invented group
+    // header for a zero-row provider. Group rendering itself is pinned by
+    // `rail-commit-ai.test.tsx`.
+    await expect(app.window.getByTestId("commit-model-refresh")).toBeVisible();
+    await expect(
+      app.window
+        .getByTestId("commit-model-empty-hint")
+        .or(app.window.getByTestId("commit-model-error")),
+    ).toBeVisible({ timeout: 15_000 });
+    await expect(app.window.locator("[data-testid^='commit-model-group-']")).toHaveCount(0);
+
     // Escape closes it and hands focus back to the chevron.
     await app.window.keyboard.press("Escape");
     await expect(menu).toHaveCount(0);

@@ -724,6 +724,39 @@ one definition. `text.models` answers the catalogue, that default and
 the picker instead of silently replaced. `text.generate` echoes the model that
 actually answered and the success toast names it.
 
+**Discovery parity with the terminal (2026-12-25 plan).** A gateway whose models
+exist only through a user extension's `registerProvider`/`refreshModels` (a
+private OpenAI-compatible server with a discovered catalog) used to be invisible
+to the rail: terminal and session hosts replay the loader's
+`pendingProviderRegistrations` into their runtime
+(`createAgentSessionServices`), while the control host built its `ModelRuntime`
+bare. The completion port now performs the same replay in its own single-flight
+`ensure()` — a port-owned `DefaultResourceLoader` bound to the control host's cwd
+(the Extensions hub's per-project cache is deliberately not shared: consuming
+its pending lists would race that hub's reload), then one awaited
+`refresh({ allowNetwork: false })` so **cached** extension catalogs
+(`models-store.json`, through the extension's own `refreshModels`) land offline —
+exactly what an offline terminal shows. Safe mode yields no extension providers,
+keeping the "zero third-party code" promise. Freshness: opening the menu never
+reaches the network; the menu's **Refresh models** row performs one bounded
+(10 s) `force` refresh **scoped to the extension-registered providers** (built-in
+catalogs stay Pi's own concern), fail-soft — a failed refresh keeps serving the
+cached catalog. `PI_OFFLINE` is honored by the app's own `isOfflineEnv` check,
+because an explicit `allowNetwork: true` would otherwise bypass Pi's gate.
+When the catalogue is empty and the host is online, one automatic attempt runs,
+once per process. The reply also carries the `enabledModels` scope (patterns
+from `effectiveScopePatterns`, project over global) with scoped models **first**
+in server order, and credential-free per-provider annotations
+(`label`/`configured`/`source`/`subscription` — rebuilt field by field at the
+host boundary and walked for key-shaped values in `tests/host/text-generation.test.ts`).
+The picker renders a provider header only for providers that **have rows** — an
+unconfigured provider is filtered by the availability pass and contributes
+nothing, like the terminal — while rows of a `configured: false` provider (only
+possible via the offline fallback catalog) render muted with a sign-in hint, and
+a fully empty catalogue points at Connections. **Limitation:** the replay covers
+user/global extensions; a project-scoped provider extension stays visible only
+to sessions in that project.
+
 **One bounded request, never replayed.** The host aborts a generation after
 `GENERATION_TIMEOUT_MS` (90 s) and answers `timeout`; main's transport waits
 120 s (`REQUEST_TIMEOUT_OVERRIDES`) so the host's code wins over a refusal.

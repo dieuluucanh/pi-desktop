@@ -21,7 +21,7 @@ import type {
   ProviderDescriptor,
   ProviderSummary,
 } from "../shared/providers";
-import type { ModelChoice } from "../shared/text-generation";
+import type { ModelChoice, ModelRef, ProviderChoiceInfo } from "../shared/text-generation";
 import type { HostHandler } from "./service";
 
 // The wire shapes live in `src/shared/providers.ts` so the renderer can import
@@ -50,10 +50,39 @@ export interface ModelCompletionInput {
   signal: AbortSignal;
 }
 
+/** What a catalogue read may ask for (2026-12-25 plan, step 3). */
+export interface ModelCatalogInput {
+  /**
+   * The effective `enabledModels` patterns. The implementation resolves them
+   * against the runtime and returns the scoped models **first** in `models`
+   * (the terminal picker's order), plus the resolved refs in `scoped`.
+   */
+  patterns?: readonly string[];
+  /**
+   * One bounded, targeted refresh of the extension-registered providers
+   * before listing. Fail-soft: a failed refresh still answers from the
+   * cached catalog. Honors `PI_OFFLINE` (an explicit network refresh must
+   * never bypass it — the SDK would let `allowNetwork: true` do exactly that).
+   */
+  refresh?: boolean;
+}
+
+/** A catalogue read: picker rows plus credential-free provider annotations. */
+export interface ModelCatalogResult {
+  models: readonly ModelChoice[];
+  /** Keyed by provider id; only `label`/`configured`/`source`/`subscription`. */
+  providers: Record<string, ProviderChoiceInfo>;
+  /** The resolved scope in server order; absent when no scope is configured. */
+  scoped?: readonly ModelRef[];
+}
+
 /** The one-shot generation surface, implemented by `src/host/sdk/*`. */
 export interface ModelCompletionPort {
-  /** Models the picker may offer; awaits Pi's auth/availability pass. */
-  availableModels(): Promise<readonly ModelChoice[]>;
+  /**
+   * Models the picker may offer, with provider annotations. Awaits Pi's
+   * auth/availability pass; the rows are server-ordered (scoped first).
+   */
+  availableModels(input?: ModelCatalogInput): Promise<ModelCatalogResult>;
   /** One complete (non-streamed) reply, or a `ProviderError`. */
   complete(
     input: ModelCompletionInput,

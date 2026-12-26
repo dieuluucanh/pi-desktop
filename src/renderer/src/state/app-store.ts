@@ -392,6 +392,7 @@ import {
 } from "../../../shared/git";
 import {
   MAX_MODEL_ID_LENGTH,
+  normalizeTextGenerationCatalog,
   type ModelChoice,
   type TextGenerationModelCatalog,
 } from "../../../shared/text-generation";
@@ -1092,33 +1093,12 @@ export type CommitGenerationResult =
   | { ok: false; error: string; canceled?: false; blocked?: true };
 
 /**
- * Validates a `text.models` reply into a catalogue, or null when it is not one.
- * The wire is untrusted even though the control host produced it: a stale host
- * can answer without `models` at all, and the picker must then say so instead of
- * rendering `undefined.map`.
+ * A `loadCommitModels` outcome. `error` is a message the picker can toast
+ * verbatim; the previous cached catalogue (if any) stays in place on a
+ * refresh failure, so a failed Refresh never empties an open menu.
  */
-function parseCommitModelCatalog(input: unknown): TextGenerationModelCatalog | null {
-  const source =
-    input && typeof input === "object" && !Array.isArray(input)
-      ? (input as Record<string, unknown>)
-      : null;
-  if (!source) return null;
-  if (!Array.isArray(source.models)) return null;
-  const models: ModelChoice[] = [];
-  for (const entry of source.models) {
-    if (!entry || typeof entry !== "object") return null;
-    const row = entry as Record<string, unknown>;
-    const provider = boundedModelPart(row.provider);
-    const id = boundedModelPart(row.id);
-    const name = boundedModelPart(row.name);
-    if (!provider || !id || !name) return null;
-    models.push({ provider, id, name });
-  }
-  const defaultModel = source.defaultModel === null ? null : parseModelChoice(source.defaultModel);
-  if (source.defaultModel !== null && !defaultModel) return null;
-  if (typeof source.defaultAvailable !== "boolean") return null;
-  return { models, defaultModel, defaultAvailable: source.defaultAvailable };
-}
+export type CommitModelsLoadResult =
+  { ok: true; catalog: TextGenerationModelCatalog } | { ok: false; error: string };
 
 /** One `{ provider, id, name }` row, or null when it is not one. */
 function parseModelChoice(input: unknown): ModelChoice | null {
@@ -2210,10 +2190,16 @@ export interface AppStateShape {
   commitGeneration: Record<string, Record<string, CommitGenerationState>>;
   commitGenerationFallback: Record<string, CommitGenerationState>;
   /**
-   * Reads the model catalogue for one folder (`text.models`). Returns null and
-   * records the failure when the host refuses, so the picker can explain it.
+   * Reads the model catalogue for one folder (`text.models`). Cached per
+   * folder; `refresh: true` skips the cache and asks the host for one
+   * targeted network refresh, replacing the entry on success and keeping the
+   * previous one on failure. A refusal resolves `{ ok: false }` with a
+   * toastable message, so the picker can explain it.
    */
-  loadCommitModels: (projectPath: string) => Promise<TextGenerationModelCatalog | null>;
+  loadCommitModels: (
+    projectPath: string,
+    options?: { refresh?: boolean },
+  ) => Promise<CommitModelsLoadResult>;
   /**
    * Saves the commit-message model. `null` restores Default (the project's then
    * the global saved default).
@@ -9722,26 +9708,31 @@ export const useAppStore = create<AppStateShape>()((set, get) => ({
 
   // ---- AI commit message (2026-11-25 plan step 17) ----
 
-  loadCommitModels: async (projectPath) => {
+  loadCommitModels: async (projectPath, options) => {
     // A folder's catalogue is cached: opening the picker twice must not re-ask
-    // the host, and a failed read stores nothing so a retry still works.
+    // the host. An explicit refresh does re-ask, and on failure the cached
+    // entry survives — the open menu keeps what it had and only toasts.
+    const refresh = options?.refresh === true;
     const cached = get().commitModels[projectPath];
-    if (cached) return cached;
+    if (cached && !refresh) return { ok: true, catalog: cached };
     const api = bridge()?.sessions;
-    if (!api) return null;
+    if (!api) return { ok: false, error: "The desktop bridge is not available." };
     try {
       const result = await api.request({
         tabId: CONTROL_TAB_ID,
         method: "text.models",
-        params: { cwd: projectPath },
+        params: { cwd: projectPath, refresh },
       });
-      const catalogue = parseCommitModelCatalog(result);
+      // The shared validator (2026-12-25 plan, step 5): invalid rows drop
+      // individually instead of failing the whole reply, and the optional
+      // `providers`/`scoped` annotations carry through.
+      const catalogue = normalizeTextGenerationCatalog(result);
       if (!catalogue) throw new Error("The host returned an unexpected model catalogue.");
       set({ commitModels: boundByRecent({ ...get().commitModels, [projectPath]: catalogue }) });
-      return catalogue;
+      return { ok: true, catalog: catalogue };
     } catch (error) {
       get().noteFailure(error);
-      return null;
+      return { ok: false, error: "The model list could not be loaded." };
     }
   },
 

@@ -164,15 +164,17 @@ describe("loadCommitModels", () => {
     });
 
     const first = await useAppStore.getState().loadCommitModels(PROJECT);
-    expect(first).toEqual(catalogue());
+    expect(first).toEqual({ ok: true, catalog: catalogue() });
     expect(useAppStore.getState().commitModels[PROJECT]).toEqual(catalogue());
 
     const models = handles.hostRequests.filter((call) => call.method === "text.models");
-    expect(models).toEqual([{ tabId: "control", method: "text.models", params: { cwd: PROJECT } }]);
+    expect(models).toEqual([
+      { tabId: "control", method: "text.models", params: { cwd: PROJECT, refresh: false } },
+    ]);
 
     // A second open is free: the folder already has a catalogue.
     const again = await useAppStore.getState().loadCommitModels(PROJECT);
-    expect(again).toEqual(catalogue());
+    expect(again).toEqual({ ok: true, catalog: catalogue() });
     expect(handles.hostRequests.filter((call) => call.method === "text.models")).toHaveLength(1);
 
     // Another folder gets its own entry, leaving the first alone.
@@ -181,11 +183,78 @@ describe("loadCommitModels", () => {
     expect(useAppStore.getState().commitModels[PROJECT]).toEqual(catalogue());
   });
 
-  it("returns null and records the failure when the reply is not a catalogue", async () => {
+  it("refresh bypasses the cache and replaces the cached entry on success", async () => {
+    handles = installBridge({
+      hostRequest: (input) =>
+        input.method === "text.models"
+          ? { ...catalogue(), models: [{ provider: "openai", id: "gpt-5", name: "GPT-5" }] }
+          : {},
+    });
+
+    await useAppStore.getState().loadCommitModels(PROJECT);
+    const refreshed = await useAppStore.getState().loadCommitModels(PROJECT, { refresh: true });
+
+    expect(refreshed.ok).toBe(true);
+    const models = handles.hostRequests.filter((call) => call.method === "text.models");
+    expect(models).toHaveLength(2);
+    expect(models[1]).toEqual({
+      tabId: "control",
+      method: "text.models",
+      params: { cwd: PROJECT, refresh: true },
+    });
+  });
+
+  it("a refresh failure keeps the cached catalogue and reports a typed error", async () => {
+    let modelsCalls = 0;
+    handles = installBridge({
+      hostRequest: (input) => {
+        if (input.method !== "text.models") return {};
+        modelsCalls += 1;
+        if (modelsCalls === 2) throw new Error("offline");
+        return { ...catalogue(), models: [{ provider: "openai", id: "gpt-5", name: "GPT-5" }] };
+      },
+    });
+    await useAppStore.getState().loadCommitModels(PROJECT);
+
+    // The host now refuses the refresh: the cached entry survives untouched.
+    const result = await useAppStore.getState().loadCommitModels(PROJECT, { refresh: true });
+
+    expect(result).toEqual({ ok: false, error: "The model list could not be loaded." });
+    expect(useAppStore.getState().commitModels[PROJECT]).toEqual(catalogue());
+  });
+
+  it("carries the provider annotations and scope through, dropping bad rows only", async () => {
+    handles = installBridge({
+      hostRequest: (input) =>
+        input.method === "text.models"
+          ? {
+              models: [
+                { provider: "ai-z8", id: "qwen4", name: "Qwen4" },
+                { provider: "", id: "broken", name: "Broken row" },
+              ],
+              defaultModel: null,
+              defaultAvailable: false,
+              providers: { "ai-z8": { label: "ai-z8", configured: true, apiKey: "nope" } },
+              scoped: [{ provider: "ai-z8", id: "qwen4" }],
+            }
+          : {},
+    });
+
+    const result = await useAppStore.getState().loadCommitModels(PROJECT);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    // The bad row dropped alone; the healthy row survived and the whitelist
+    // copy in `normalizeTextGenerationCatalog` stripped the extra field.
+    expect(result.catalog.models).toEqual([{ provider: "ai-z8", id: "qwen4", name: "Qwen4" }]);
+    expect(result.catalog.providers).toEqual({ "ai-z8": { label: "ai-z8", configured: true } });
+    expect(result.catalog.scoped).toEqual([{ provider: "ai-z8", id: "qwen4" }]);
+  });
+
+  it("reports the failure when the reply is not a catalogue", async () => {
     handles = installBridge({ hostRequest: () => ({ models: "nope" }) });
 
     const result = await useAppStore.getState().loadCommitModels(PROJECT);
-    expect(result).toBeNull();
+    expect(result).toEqual({ ok: false, error: "The model list could not be loaded." });
     expect(useAppStore.getState().commitModels[PROJECT]).toBeUndefined();
     expect(useAppStore.getState().hint).toBeTruthy();
   });

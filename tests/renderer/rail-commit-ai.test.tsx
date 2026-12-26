@@ -835,4 +835,187 @@ describe("the model menu", () => {
     expect(defaultRow).toBeInTheDocument();
     expect(defaultRow).toBeDisabled();
   });
+
+  const Z8: ModelChoice = { provider: "ai-z8", id: "qwen4", name: "Qwen4" };
+  const Z8_SECOND: ModelChoice = { provider: "ai-z8", id: "hy4-flash", name: "Hy4 Flash" };
+
+  it("groups rows under provider headers with labels, and never invents a group for a zero-row provider", async () => {
+    seed(STAGED, {
+      hostRequest: (input) =>
+        input.method === "text.models"
+          ? {
+              models: [Z8, Z8_SECOND, MODEL],
+              defaultModel: MODEL,
+              defaultAvailable: true,
+              providers: {
+                "ai-z8": { label: "Z8 Gateway", configured: true },
+                openai: { label: "OpenAI", configured: true },
+                // Known to the runtime but no rows (unconfigured): no header.
+                ghost: { label: "Ghost Provider", configured: false },
+              },
+            }
+          : {},
+    });
+    render(<CommitBox projectPath={PROJECT} />);
+
+    await openMenu();
+    const z8Header = await screen.findByTestId("commit-model-group-ai-z8");
+    expect(z8Header).toHaveTextContent("Z8 Gateway");
+    expect(z8Header).toHaveTextContent("2");
+    expect(screen.getByTestId("commit-model-group-openai")).toHaveTextContent("OpenAI");
+    // The unconfigured zero-row provider contributes nothing — like terminal Pi.
+    expect(screen.queryByTestId("commit-model-group-ghost")).not.toBeInTheDocument();
+    expect(screen.queryByText("Ghost Provider")).not.toBeInTheDocument();
+    // The rows themselves keep their stable test ids.
+    expect(screen.getByTestId("commit-model-ai-z8/qwen4")).toBeInTheDocument();
+  });
+
+  it("keeps the server's order: a scoped foreign model renders above its provider's run", async () => {
+    // Server order is scope-first: openai (scoped) before ai-z8 (bulk).
+    seed(STAGED, {
+      hostRequest: (input) =>
+        input.method === "text.models"
+          ? {
+              models: [MODEL, Z8, OTHER_MODEL],
+              defaultModel: null,
+              defaultAvailable: false,
+              scoped: [{ provider: "openai", id: "gpt-5" }],
+              providers: {
+                openai: { label: "OpenAI", configured: true },
+                "ai-z8": { label: "Z8 Gateway", configured: true },
+                anthropic: { label: "Anthropic", configured: true },
+              },
+            }
+          : {},
+    });
+    render(<CommitBox projectPath={PROJECT} />);
+
+    await openMenu();
+    await screen.findByTestId("commit-model-openai/gpt-5");
+    const list = screen.getByTestId("commit-model-list");
+    const order = [...list.querySelectorAll("[data-testid^='commit-model-group-']")].map((node) =>
+      node.getAttribute("data-testid"),
+    );
+    expect(order).toEqual([
+      "commit-model-group-openai",
+      "commit-model-group-ai-z8",
+      "commit-model-group-anthropic",
+    ]);
+  });
+
+  it("mutes unconfigured fallback rows and shows the sign-in hint once per group", async () => {
+    seed(STAGED, {
+      hostRequest: (input) =>
+        input.method === "text.models"
+          ? {
+              models: [Z8, Z8_SECOND],
+              defaultModel: null,
+              defaultAvailable: false,
+              providers: { "ai-z8": { label: "Z8 Gateway", configured: false } },
+            }
+          : {},
+    });
+    render(<CommitBox projectPath={PROJECT} />);
+
+    await openMenu();
+    const hint = await screen.findByTestId("commit-model-hint-ai-z8");
+    expect(hint).toHaveTextContent("Connections");
+    // Rows are present (offline fallback catalogue) but muted.
+    const row = screen.getByTestId("commit-model-ai-z8/qwen4");
+    expect(row.className).toContain("opacity-60");
+    // One hint per group, not one per row.
+    expect(screen.getAllByTestId("commit-model-hint-ai-z8")).toHaveLength(1);
+  });
+
+  it("filters by the provider label the header shows, not only the id", async () => {
+    seed(STAGED, {
+      hostRequest: (input) =>
+        input.method === "text.models"
+          ? {
+              models: [MODEL, OTHER_MODEL],
+              defaultModel: MODEL,
+              defaultAvailable: true,
+              providers: {
+                openai: { label: "OpenAI", configured: true },
+                anthropic: { label: "Claude World", configured: true },
+              },
+            }
+          : {},
+    });
+    render(<CommitBox projectPath={PROJECT} />);
+
+    await openMenu();
+    await userEvent.type(screen.getByLabelText("Filter models"), "claude world");
+
+    expect(screen.getByTestId("commit-model-anthropic/claude-sonnet-4")).toBeInTheDocument();
+    expect(screen.queryByTestId("commit-model-openai/gpt-5")).not.toBeInTheDocument();
+  });
+
+  it("points at Connections when the catalogue is fully empty", async () => {
+    seed(STAGED, {
+      hostRequest: (input) =>
+        input.method === "text.models"
+          ? { models: [], defaultModel: null, defaultAvailable: false }
+          : {},
+    });
+    render(<CommitBox projectPath={PROJECT} />);
+
+    await openMenu();
+    expect(await screen.findByTestId("commit-model-empty")).toHaveTextContent(
+      "No models are available.",
+    );
+    expect(screen.getByTestId("commit-model-empty-hint")).toHaveTextContent("Connections");
+  });
+
+  it("refreshes on request: the store is asked with refresh and the result toasts", async () => {
+    let modelsCalls = 0;
+    const handles = seed(STAGED, {
+      hostRequest: (input) => {
+        if (input.method !== "text.models") return {};
+        modelsCalls += 1;
+        return modelsCalls === 1 ? CATALOGUE : { ...CATALOGUE, models: [MODEL, Z8] };
+      },
+    });
+    render(<CommitBox projectPath={PROJECT} />);
+
+    await openMenu();
+    await screen.findByTestId("commit-model-openai/gpt-5");
+
+    await userEvent.click(screen.getByTestId("commit-model-refresh"));
+
+    await waitFor(() =>
+      expect(handles.hostRequests.filter((call) => call.method === "text.models")).toHaveLength(2),
+    );
+    const refreshCall = handles.hostRequests.filter((call) => call.method === "text.models")[1];
+    expect(refreshCall).toEqual({
+      tabId: "control",
+      method: "text.models",
+      params: { cwd: PROJECT, refresh: true },
+    });
+    await waitFor(() => expect(successes).toContain("Model list refreshed"));
+    expect(screen.getByTestId("commit-model-ai-z8/qwen4")).toBeInTheDocument();
+  });
+
+  it("a failed refresh keeps the open menu's rows and toasts the reason", async () => {
+    let modelsCalls = 0;
+    seed(STAGED, {
+      hostRequest: (input) => {
+        if (input.method !== "text.models") return {};
+        modelsCalls += 1;
+        if (modelsCalls === 2) throw new Error("offline");
+        return CATALOGUE;
+      },
+    });
+    render(<CommitBox projectPath={PROJECT} />);
+
+    await openMenu();
+    await screen.findByTestId("commit-model-openai/gpt-5");
+
+    await userEvent.click(screen.getByTestId("commit-model-refresh"));
+
+    await waitFor(() => expect(notices).toContain("The model list could not be loaded."));
+    // The menu stays open with the cached rows: a failed refresh never empties it.
+    expect(screen.getByTestId("commit-model-menu")).toBeInTheDocument();
+    expect(screen.getByTestId("commit-model-openai/gpt-5")).toBeInTheDocument();
+  });
 });

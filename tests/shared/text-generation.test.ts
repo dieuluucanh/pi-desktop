@@ -8,6 +8,7 @@ import {
   MAX_REQUEST_ID_LENGTH,
   MAX_SYSTEM_CHARS,
   formatModelRef,
+  normalizeTextGenerationCatalog,
   resolveCatalogueDefault,
   sameModelRef,
   sanitizeTextGenerationRequest,
@@ -189,6 +190,177 @@ describe("formatModelRef", () => {
   it("joins provider and id with a slash", () => {
     expect(formatModelRef({ provider: "synthetic", id: "hf:x" })).toBe("synthetic/hf:x");
     expect(formatModelRef({ provider: "a", id: "b" })).toBe("a/b");
+  });
+});
+
+describe("normalizeTextGenerationCatalog", () => {
+  /** A minimal sound envelope the old control host answered with. */
+  function envelope(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+    return {
+      models: [
+        { provider: "synthetic", id: "hf:x", name: "Synthetic X" },
+        { provider: "ai-z8", id: "qwen4", name: "Qwen4" },
+      ],
+      defaultModel: null,
+      defaultAvailable: false,
+      ...overrides,
+    };
+  }
+
+  it("accepts a legacy reply and carries no providers/scoped keys", () => {
+    const catalog = normalizeTextGenerationCatalog(envelope());
+    expect(catalog).not.toBeNull();
+    expect(catalog?.models).toEqual([
+      { provider: "synthetic", id: "hf:x", name: "Synthetic X" },
+      { provider: "ai-z8", id: "qwen4", name: "Qwen4" },
+    ]);
+    expect("providers" in (catalog ?? {})).toBe(false);
+    expect("scoped" in (catalog ?? {})).toBe(false);
+  });
+
+  it("drops invalid rows individually and preserves order", () => {
+    const catalog = normalizeTextGenerationCatalog(
+      envelope({
+        models: [
+          { provider: "synthetic", id: "hf:x", name: "Synthetic X" },
+          { provider: "", id: "gone", name: "Blank provider" },
+          { provider: "ai-z8", id: "  ", name: "Blank id" },
+          "not-a-row",
+          { provider: "ai-z8", id: "qwen4", name: "Qwen4" },
+          { provider: "ai-z8", id: "long", name: "n".repeat(MAX_MODEL_ID_LENGTH + 1) },
+        ],
+      }),
+    );
+    expect(catalog?.models).toEqual([
+      { provider: "synthetic", id: "hf:x", name: "Synthetic X" },
+      { provider: "ai-z8", id: "qwen4", name: "Qwen4" },
+    ]);
+  });
+
+  it("trims row fields without reordering", () => {
+    const catalog = normalizeTextGenerationCatalog(
+      envelope({
+        models: [{ provider: " ai-z8 ", id: " qwen4 ", name: " Qwen4 " }],
+      }),
+    );
+    expect(catalog?.models).toEqual([{ provider: "ai-z8", id: "qwen4", name: "Qwen4" }]);
+  });
+
+  it("refuses a broken envelope instead of half-parsing it", () => {
+    // A stale/incompatible host: these are envelope failures, not row failures.
+    expect(normalizeTextGenerationCatalog(null)).toBeNull();
+    expect(normalizeTextGenerationCatalog("reply")).toBeNull();
+    expect(normalizeTextGenerationCatalog([])).toBeNull();
+    expect(normalizeTextGenerationCatalog({ ...envelope(), models: undefined })).toBeNull();
+    expect(normalizeTextGenerationCatalog({ ...envelope(), models: {} })).toBeNull();
+    expect(normalizeTextGenerationCatalog({ ...envelope(), defaultAvailable: "yes" })).toBeNull();
+    expect(
+      normalizeTextGenerationCatalog({ ...envelope(), defaultAvailable: undefined }),
+    ).toBeNull();
+    expect(
+      normalizeTextGenerationCatalog({ ...envelope(), defaultModel: { provider: "a", id: "b" } }),
+    ).toBeNull();
+  });
+
+  it("keeps a resolved defaultModel row and a null default", () => {
+    const catalog = normalizeTextGenerationCatalog(
+      envelope({
+        defaultModel: { provider: "ai-z8", id: "qwen4", name: "Qwen4" },
+        defaultAvailable: true,
+      }),
+    );
+    expect(catalog?.defaultModel).toEqual({ provider: "ai-z8", id: "qwen4", name: "Qwen4" });
+    expect(catalog?.defaultAvailable).toBe(true);
+    expect(normalizeTextGenerationCatalog(envelope())?.defaultModel).toBeNull();
+    expect(
+      normalizeTextGenerationCatalog({ ...envelope(), defaultModel: undefined })?.defaultModel,
+    ).toBeNull();
+  });
+
+  it("copies provider entries field-by-field from the whitelist only", () => {
+    const catalog = normalizeTextGenerationCatalog(
+      envelope({
+        providers: {
+          "ai-z8": {
+            label: "ai-z8",
+            configured: true,
+            source: "stored",
+            subscription: false,
+            // Hostile/extra state must never ride to the renderer.
+            apiKey: "sk-should-never-travel",
+            token: { secret: "nope" },
+            headers: { authorization: "Bearer nope" },
+          },
+        },
+      }),
+    );
+    expect(catalog?.providers).toEqual({
+      "ai-z8": { label: "ai-z8", configured: true, source: "stored", subscription: false },
+    });
+    expect(JSON.stringify(catalog?.providers ?? {})).not.toMatch(/sk-|Bearer|secret/);
+  });
+
+  it("drops invalid provider entries without hiding their provider's rows", () => {
+    const catalog = normalizeTextGenerationCatalog(
+      envelope({
+        providers: {
+          "ai-z8": { label: "ai-z8", configured: false },
+          broken: { configured: true }, // no label
+          alsobroken: { label: "  ", configured: true }, // blank label
+          alsobroken2: { label: "x", configured: "yes" }, // non-boolean configured
+          "not-an-object": "nope",
+        },
+      }),
+    );
+    expect(Object.keys(catalog?.providers ?? {})).toEqual(["ai-z8"]);
+    expect(catalog?.models.map((model) => model.provider)).toEqual(["synthetic", "ai-z8"]);
+  });
+
+  it("treats a non-object providers map as absent info", () => {
+    const catalog = normalizeTextGenerationCatalog(envelope({ providers: "ai-z8" }));
+    expect(catalog).not.toBeNull();
+    expect("providers" in (catalog ?? {})).toBe(false);
+  });
+
+  it("parses scoped rows, drops invalid ones, and ignores a non-array", () => {
+    const catalog = normalizeTextGenerationCatalog(
+      envelope({
+        scoped: [
+          { provider: "ai-z8", id: "hy4-flash" },
+          { provider: " ", id: "gone" },
+          { provider: "ai-z8" },
+          "nope",
+          { provider: "synthetic", id: "hf:x" },
+        ],
+      }),
+    );
+    expect(catalog?.scoped).toEqual([
+      { provider: "ai-z8", id: "hy4-flash" },
+      { provider: "synthetic", id: "hf:x" },
+    ]);
+    expect("scoped" in (normalizeTextGenerationCatalog(envelope({ scoped: "x" })) ?? {})).toBe(
+      false,
+    );
+  });
+
+  it("never throws on hostile input", () => {
+    const hostile: unknown[] = [
+      {
+        models: [
+          {
+            get provider() {
+              throw new Error("hostile getter");
+            },
+          },
+        ],
+      },
+      envelope({ providers: Object.create(null) }),
+      envelope({ providers: { "a-b": { label: "ok", configured: true } }, scoped: [[], null] }),
+      new Date(),
+    ];
+    for (const input of hostile) {
+      expect(() => normalizeTextGenerationCatalog(input)).not.toThrow();
+    }
   });
 });
 
