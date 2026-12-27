@@ -128,7 +128,7 @@ export function createTextGenerationHandlers(deps: TextGenerationDeps): TextGene
   // One automatic network attempt per host process, and only when the
   // catalogue would otherwise be empty (2026-12-25 plan, step 4): a fresh
   // extension install has no cached catalog yet, and hammering the network on
-  // every menu open is what the explicit Refresh row is for instead.
+  // every menu open is what the explicit search-box refresh icon is for instead.
   let emptyCatalogueRefreshAttempted = false;
 
   const port = (): ModelCompletionPort => {
@@ -231,7 +231,7 @@ export function createTextGenerationHandlers(deps: TextGenerationDeps): TextGene
         }
         const current = port();
         // No explicit refresh here: generation validates against the same
-        // (cached) catalogue the picker just showed; the Refresh row is the
+        // (cached) catalogue the picker just showed; the search-box refresh icon is the
         // only place a network refresh is ever started.
         const models = (await current.availableModels()).models.map(copyChoice);
         const scopes = await deps.settings.read(request.cwd ?? null);

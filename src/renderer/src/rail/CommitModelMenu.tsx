@@ -11,7 +11,7 @@
  * (`null` = Default) through the store and closes. Nothing here calls a model —
  * the catalogue is read once on open and the store caches it per folder, so
  * reopening the menu is free. The one network action the menu owns is the
- * **Refresh models** row: a single targeted refresh the user asked for.
+ * **Refresh models** icon in the filter search box: a single targeted refresh the user asked for.
  *
  * The rows arrive in the server's order (the `enabledModels` scope first, like
  * terminal Pi) and are never re-sorted here. Providers get a header at their
@@ -174,14 +174,30 @@ export function CommitModelMenu({ projectPath, onClose, returnFocusTo }: CommitM
       aria-label="Commit message model"
       className="flex flex-col gap-1 rounded-sm border border-line bg-raised/40 p-1"
     >
-      <input
-        aria-label="Filter models"
-        placeholder="Filter models"
-        autoFocus
-        value={query}
-        onChange={(event) => setQuery(event.target.value)}
-        className="rounded-sm border border-line bg-sunken px-2 py-1 text-[11px] text-ink outline-none focus:border-accent"
-      />
+      <div className="relative" data-testid="commit-model-search">
+        <input
+          aria-label="Filter models"
+          placeholder="Filter models"
+          autoFocus
+          value={query}
+          onChange={(event) => setQuery(event.target.value)}
+          className="w-full rounded-sm border border-line bg-sunken py-1 pl-2 pr-8 text-[11px] text-ink outline-none focus:border-accent"
+        />
+        {/* The only network action, and only on request: the store replaces the
+            cached catalogue on success and keeps it on failure. */}
+        <button
+          type="button"
+          data-testid="commit-model-refresh"
+          disabled={refreshing}
+          onClick={refresh}
+          aria-label="Refresh models"
+          title="Refresh models"
+          aria-busy={refreshing}
+          className="absolute right-1 top-1/2 flex size-6 -translate-y-1/2 items-center justify-center rounded-xs text-ink-faint hover:bg-raised hover:text-ink disabled:opacity-50 disabled:hover:bg-transparent"
+        >
+          <RefreshCw className={cn("size-3", refreshing && "animate-spin")} aria-hidden />
+        </button>
+      </div>
 
       <div
         className="flex max-h-56 flex-col gap-0.5 overflow-y-auto"
@@ -287,19 +303,6 @@ export function CommitModelMenu({ projectPath, onClose, returnFocusTo }: CommitM
           ))
         )}
       </div>
-
-      {/* One network action, and only on request: the store replaces the
-          cached catalogue on success and keeps it on failure. */}
-      <button
-        type="button"
-        data-testid="commit-model-refresh"
-        disabled={refreshing}
-        onClick={refresh}
-        className="flex w-full items-center gap-1.5 rounded-xs px-1 py-0.5 text-left text-[11px] text-ink-faint hover:bg-raised hover:text-ink disabled:opacity-50 disabled:hover:bg-transparent"
-      >
-        <RefreshCw className={cn("size-3", refreshing && "animate-spin")} aria-hidden />
-        {refreshing ? "Refreshing…" : "Refresh models"}
-      </button>
 
       {/* The fully-empty catalogue gets the same pointer as a muted group:
           there is nothing to pick until a provider is configured. */}

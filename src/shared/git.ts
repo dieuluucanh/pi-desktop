@@ -425,8 +425,9 @@ export type GitAction =
   /** Unstage a single hunk of the index. */
   | { kind: "unstage-hunk"; path: string; patch: string }
   /**
-   * Discard work-tree changes. `untracked` moves the file to the OS trash
-   * instead of deleting it (the plan's D11), so this is always recoverable.
+   * Discard work-tree changes after confirmation. `untracked` selects permanent
+   * removal with a narrowly scoped Git clean; tracked paths use checkout. The
+   * pre-op checkpoint is taken before either operation.
    */
   | { kind: "discard"; paths: string[]; untracked: boolean }
   /** Commit the index. `amend` replaces HEAD instead of adding a commit. */

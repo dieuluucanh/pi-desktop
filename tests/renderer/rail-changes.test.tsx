@@ -13,8 +13,8 @@ import { installBridge } from "./fixtures";
  *
  * The two lists, the letters, the group actions and — most importantly — the
  * confirmations: a discard must never run before the user has seen the exact
- * file, and an untracked discard must say it moves the file to the trash rather
- * than deleting it.
+ * file, and an untracked discard must explicitly say it permanently deletes the
+ * file rather than moving it to the OS trash.
  */
 
 const PROJECT = "/work/app";
@@ -529,14 +529,17 @@ describe("discard", () => {
     expect(screen.queryByTestId("confirm-dialog")).not.toBeInTheDocument();
   });
 
-  it("says 'Move to trash' for an untracked file", async () => {
+  it("asks for permanent deletion of an untracked file", async () => {
     seed(snapshot({ changed: [file("scratch.ts", { status: "untracked" })] }));
     render(<ChangesSection projectPath={PROJECT} />);
 
     await userEvent.click(screen.getByRole("button", { name: "Discard changes in scratch.ts" }));
 
-    expect(screen.getByTestId("confirm-dialog")).toHaveTextContent(/system trash/i);
-    await userEvent.click(screen.getByRole("button", { name: "Move to trash" }));
+    expect(screen.getByTestId("confirm-dialog")).toHaveTextContent(
+      "Permanently delete scratch.ts?",
+    );
+    expect(screen.getByTestId("confirm-dialog")).toHaveTextContent(/not be moved to the OS trash/i);
+    await userEvent.click(screen.getByRole("button", { name: "Delete permanently" }));
 
     expect(lastAction()?.payload).toEqual({
       kind: "discard",

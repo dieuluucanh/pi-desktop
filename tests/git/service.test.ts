@@ -138,6 +138,8 @@ function repoSpecs(overrides: Partial<Record<string, FakeGitSpec>> = {}): FakeGi
     "stash list": { args: ["stash", "list"], stdout: "" },
     // A clean index answers the reusable unmerged probe with no records.
     "ls-files --unmerged": { args: ["ls-files", "--unmerged", "-z"], stdout: "" },
+    // Untracked discard uses a narrowly scoped, successful clean by default.
+    clean: { args: ["clean"], stdout: "" },
     // The conflict-shape probe lists tracked + untracked entries under the
     // literal target. A test that expects a successful stage overrides this.
     "ls-files shape": {
@@ -824,33 +826,45 @@ describe("action argv", () => {
     ]);
   });
 
-  it("moves an untracked file to the trash instead of deleting it", async () => {
-    const trashed: string[] = [];
-    const { runner, service } = serviceWith(
-      repoSpecs({ status: { args: ["status"], stdout: TWO_CHANGED } }),
-      {
-        trash: {
-          trash: async (target: string) => {
-            trashed.push(target);
-            return true;
-          },
-        },
-      },
-    );
+  it("permanently discards an untracked file with a literal git clean", async () => {
+    const { runner, service } = serviceWith(repoSpecs());
     const result = await stage(service, {
       kind: "discard",
       paths: ["src/new-file.ts"],
       untracked: true,
     });
     expect(result.ok).toBe(true);
-    expect(trashed).toEqual(["/repo/src/new-file.ts"]);
-    // Nothing was removed through git.
-    expect(runner.calls.some((call) => call.args[0] === "clean")).toBe(false);
+    expect(result.message).toMatch(/permanently deleted/i);
+    expect(runner.calls.find((call) => call.args[0] === "clean")?.args).toEqual([
+      "clean",
+      "-f",
+      "--",
+      ":(literal)src/new-file.ts",
+    ]);
   });
 
-  it("refuses an untracked discard when there is no trash port", async () => {
+  it("uses a literal pathspec for untracked names with Git metacharacters", async () => {
+    const path = "src/new*[file]?.ts";
+    const { runner, service } = serviceWith(repoSpecs());
+    const result = await stage(service, { kind: "discard", paths: [path], untracked: true });
+    expect(result.ok).toBe(true);
+    expect(runner.calls.find((call) => call.args[0] === "clean")?.args).toEqual([
+      "clean",
+      "-f",
+      "--",
+      `:(literal)${path}`,
+    ]);
+  });
+
+  it("returns Git's own clean failure instead of a trash permission message", async () => {
     const { service } = serviceWith(
-      repoSpecs({ status: { args: ["status"], stdout: TWO_CHANGED } }),
+      repoSpecs({
+        clean: {
+          args: ["clean"],
+          code: 1,
+          stderr: "fatal: cannot remove 'src/new-file.ts': Device or resource busy",
+        },
+      }),
     );
     const result = await stage(service, {
       kind: "discard",
@@ -858,21 +872,36 @@ describe("action argv", () => {
       untracked: true,
     });
     expect(result.ok).toBe(false);
-    expect(result.error?.message).toMatch(/trash/);
+    expect(result.error?.message).toContain("cannot remove");
+    expect(result.error?.message).not.toMatch(/trash|folder's permissions/i);
   });
 
-  it("reports a refused trash move without pretending it worked", async () => {
-    const { service } = serviceWith(
-      repoSpecs({ status: { args: ["status"], stdout: TWO_CHANGED } }),
-      { trash: { trash: async () => false } },
-    );
+  it("reports partial completion when a later clean fails", async () => {
+    const { runner, service } = serviceWith(repoSpecs());
+    const originalRun = runner.run.bind(runner);
+    let cleanCalls = 0;
+    runner.run = async (root, args, options) => {
+      const result = await originalRun(root, args, options);
+      if (args[0] === "clean") {
+        cleanCalls += 1;
+        if (cleanCalls === 2) {
+          return { ...result, code: 1, stderr: "fatal: cannot remove src/new-b.ts" };
+        }
+      }
+      return result;
+    };
+
     const result = await stage(service, {
       kind: "discard",
-      paths: ["src/new-file.ts"],
+      paths: ["src/new-a.ts", "src/new-b.ts"],
       untracked: true,
     });
+
     expect(result.ok).toBe(false);
-    expect(result.error?.code).toBe("permission");
+    expect(result.error?.message).toContain("cannot remove src/new-b.ts");
+    expect(result.error?.message).toContain("src/new-b.ts could not be discarded");
+    expect(result.error?.message).toContain("1 earlier file(s) were already permanently removed");
+    expect(runner.calls.filter((call) => call.args[0] === "clean")).toHaveLength(2);
   });
 
   it("stashes, pops and drops", async () => {
@@ -1363,6 +1392,7 @@ function isWriteCall(call: { args: readonly string[] }): boolean {
     case "reset":
     case "apply":
     case "checkout":
+    case "clean":
     case "commit":
     case "switch":
     case "fetch":
@@ -1411,7 +1441,6 @@ describe("operation guard", () => {
   for (const kind of GIT_ACTION_KINDS) {
     it(`refuses ${kind} while a merge is confirmed, with no side effects`, async () => {
       const snapshots: string[] = [];
-      const trashed: string[] = [];
       const { runner, service } = serviceWith(
         repoSpecs({
           status: { args: ["status"], stdout: TWO_CHANGED },
@@ -1421,12 +1450,6 @@ describe("operation guard", () => {
           metadataProbe: operationMarked("merge"),
           preOpSnapshot: async (_path, note) => {
             snapshots.push(note);
-          },
-          trash: {
-            trash: async (target) => {
-              trashed.push(target);
-              return true;
-            },
           },
         },
       );
@@ -1440,7 +1463,6 @@ describe("operation guard", () => {
       expect(result.error?.recoverable).toBe(true);
       expect(runner.calls.filter(isWriteCall)).toEqual([]);
       expect(snapshots).toEqual([]);
-      expect(trashed).toEqual([]);
     });
   }
 
@@ -1670,24 +1692,20 @@ describe("operation guard", () => {
     ).toBe(false);
   });
 
-  it("rechecks before each additional trash move in a discard", async () => {
+  it("rechecks before each additional clean in a discard", async () => {
     let operation: GitRepoOperation | null = null;
     const probe: GitMetadataProbe = async (target) => {
       if (target === `${ROOT}/.git`) return "directory";
       if (operation === "merge" && target === `${ROOT}/.git/MERGE_HEAD`) return "file";
       return null;
     };
-    const trashed: string[] = [];
-    const { service } = serviceWith(repoSpecs(), {
-      metadataProbe: probe,
-      trash: {
-        trash: async (target) => {
-          trashed.push(target);
-          operation = "merge";
-          return true;
-        },
-      },
-    });
+    const { runner, service } = serviceWith(repoSpecs(), { metadataProbe: probe });
+    const originalRun = runner.run.bind(runner);
+    runner.run = async (root, args, options) => {
+      const result = await originalRun(root, args, options);
+      if (args[0] === "clean") operation = "merge";
+      return result;
+    };
 
     const result = await service.action(ROOT, {
       kind: "discard",
@@ -1697,7 +1715,9 @@ describe("operation guard", () => {
 
     expect(result.ok).toBe(false);
     expect(result.error?.code).toBe("operation_in_progress");
-    expect(trashed).toEqual([`${ROOT}/src/new-a.ts`]);
+    expect(
+      runner.calls.filter((call) => call.args[0] === "clean").map((call) => call.args),
+    ).toEqual([["clean", "-f", "--", ":(literal)src/new-a.ts"]]);
   });
 });
 
@@ -1835,18 +1855,9 @@ describe("write-boundary unmerged rechecks", () => {
     expect(runner.calls.some((call) => call.args[0] === "checkout")).toBe(false);
   });
 
-  it("rechecks each untracked target before its own trash move", async () => {
-    const trashed: string[] = [];
+  it("rechecks each untracked target before its own clean", async () => {
     const { runner, service } = serviceWith(
       repoSpecs({ status: { args: ["status"], stdout: TWO_CHANGED } }),
-      {
-        trash: {
-          trash: async (target) => {
-            trashed.push(target);
-            return true;
-          },
-        },
-      },
     );
     // precheck, post-snapshot check, first path, then the second path's conflict.
     probeSequence(runner, ["", "", "", unmergedText(["src/new-file.ts"])]);
@@ -1859,7 +1870,9 @@ describe("write-boundary unmerged rechecks", () => {
 
     expect(result.ok).toBe(false);
     expect(result.error?.code).toBe("conflict");
-    expect(trashed).toEqual(["/repo/src/app.ts"]);
+    expect(
+      runner.calls.filter((call) => call.args[0] === "clean").map((call) => call.args),
+    ).toEqual([["clean", "-f", "--", ":(literal)src/app.ts"]]);
   });
 
   it("checks the operation after the whole-index preflight, before a commit", async () => {
@@ -1948,21 +1961,12 @@ describe("write-boundary unmerged rechecks", () => {
     expect(runner.calls.some((call) => call.args[0] === "checkout")).toBe(false);
   });
 
-  it("checks the operation after each path's conflict preflight, before its trash move", async () => {
+  it("checks the operation after each path's conflict preflight, before its clean", async () => {
     const state: { current: GitRepoOperation | null } = { current: null };
-    const trashed: string[] = [];
     let narrowCalls = 0;
     const { runner, service } = serviceWith(
       repoSpecs({ status: { args: ["status"], stdout: TWO_CHANGED } }),
-      {
-        metadataProbe: mergeProbe(state),
-        trash: {
-          trash: async (target) => {
-            trashed.push(target);
-            return true;
-          },
-        },
-      },
+      { metadataProbe: mergeProbe(state) },
     );
     startMergeDuring(runner, state, (args) => {
       if (!isNarrowUnmerged(args)) return false;
@@ -1978,7 +1982,9 @@ describe("write-boundary unmerged rechecks", () => {
 
     expect(result.ok).toBe(false);
     expect(result.error?.code).toBe("operation_in_progress");
-    expect(trashed).toEqual(["/repo/src/app.ts"]);
+    expect(
+      runner.calls.filter((call) => call.args[0] === "clean").map((call) => call.args),
+    ).toEqual([["clean", "-f", "--", ":(literal)src/app.ts"]]);
   });
 
   it("checks the operation after the exact conflict preflight, before git add", async () => {
@@ -2136,6 +2142,40 @@ describe("against a real repository", () => {
 
   afterAll(async () => {
     await fixture?.cleanup();
+  });
+
+  it("permanently deletes only the confirmed untracked file", async () => {
+    const local = await gitFixture();
+    if (local.skipReason) {
+      await local.cleanup();
+      return;
+    }
+    try {
+      const service = createGitService({
+        runner: createNodeGitRunner(),
+        now: Date.now,
+        metadataProbe: metadataKind,
+      });
+      const target = "feature/new/deep.ts";
+      await local.write(target, "export const deep = 1;\n");
+      await local.write("ignored.txt", "keep\n");
+      await local.write(".gitignore", "ignored.txt\n");
+      await local.git(["init", "nested"]);
+      await local.write("nested/keep.txt", "keep\n");
+
+      const result = await service.action(local.root, {
+        kind: "discard",
+        paths: [target],
+        untracked: true,
+      });
+
+      expect(result.ok, JSON.stringify(result.error)).toBe(true);
+      expect(await local.exists(target)).toBe(false);
+      expect(await local.exists("ignored.txt")).toBe(true);
+      expect(await local.exists("nested/keep.txt")).toBe(true);
+    } finally {
+      await local.cleanup();
+    }
   });
 
   it("runs stage → commit → unstage → discard end to end", async () => {

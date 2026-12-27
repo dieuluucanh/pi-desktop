@@ -12,8 +12,9 @@
  *    the work tree to the index, which is exactly what that row shows; a staged
  *    row has no work-tree edit to revert, so the row says *Unstage* instead of
  *    offering an action whose meaning would be ambiguous.
- *  - **An untracked discard says "Move to trash".** It calls the OS trash, not
- *    `rm`, and the confirmation names the file (plan D11).
+ *  - **An untracked discard permanently deletes after confirmation.** It uses
+ *    a narrowly scoped Git clean, names the file, and takes a pre-op checkpoint
+ *    first (plan D11).
  *  - **A new file is staged whole, never by hunk.** Its diff shows every line
  *    as added, like VS Code, but an untracked file has no index side to apply a
  *    single hunk to; only the row's Stage action is offered.
@@ -195,7 +196,7 @@ function FileRow({
                 type="button"
                 className="text-ink-faint hover:text-danger disabled:opacity-40 disabled:hover:text-ink-faint"
                 aria-label={`Discard changes in ${file.path}`}
-                title={blocked ? blockReason : untracked ? "Move to trash" : "Discard changes"}
+                title={blocked ? blockReason : untracked ? "Delete permanently" : "Discard changes"}
                 disabled={blocked}
                 onClick={() => onDiscard(file)}
               >

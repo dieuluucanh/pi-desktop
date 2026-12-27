@@ -125,8 +125,9 @@ Nothing fails silently.
   _Staged Changes_, the work tree under _Changes_. Rows are
   sorted by path rather than git's order, so a newly created file cannot sink
   below a long list of modifications. A discard of a tracked file is a `git
-checkout --`; a discard of an **untracked** file moves it to the OS trash, not
-  to oblivion.
+checkout --`; after an explicit confirmation, a discard of an **untracked** file
+  permanently deletes it with a narrowly scoped `git clean -f`, after taking the
+  required pre-op checkpoint.
 - **A conflict is its own group.** An unmerged path appears exactly once, in
   _Conflicts_, never duplicated into _Staged Changes_ or _Changes_. Clicking its
   path opens a typed notice instead of a unified diff, because git has no
@@ -202,8 +203,9 @@ checkout --`; a discard of an **untracked** file moves it to the OS trash, not
 **Writes run directly.** Like VS Code, the button you press is the intent:
 staging, unstaging, committing, stashing, creating or switching branches and
 staging a hunk all act immediately. Destructive actions keep their own
-confirmation instead — _Discard_ names the file (and moves an untracked file to
-the system trash), _Drop_ asks before deleting a stash entry, and switching
+confirmation instead — _Discard_ names the file (and explicitly asks before
+permanently deleting an untracked file), _Drop_ asks before deleting a stash
+entry, and switching
 branches with a dirty tree confirms first. Writing your git identity to
 `.git/config` still requires the form's own checkbox. Network operations remain
 explicit named buttons and never run on a timer. **The one exception is an

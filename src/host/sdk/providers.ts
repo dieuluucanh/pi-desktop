@@ -313,7 +313,7 @@ export function createSdkProviderPort(options: SdkProviderPortOptions): Provider
   let loading: Promise<ModelRuntime> | null = null;
   // Providers that came from an extension registration, remembered so the
   // explicit refresh targets exactly them (built-in catalogs are Pi's own
-  // concern and a targeted refresh keeps the rail's Refresh row bounded).
+  // concern and a targeted refresh keeps the rail's search-box refresh icon bounded).
   const extensionProviderIds = new Set<string>();
 
   /**

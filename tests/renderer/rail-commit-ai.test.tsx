@@ -755,6 +755,29 @@ describe("the model menu", () => {
     expect(screen.queryByTestId("commit-model-openai/gpt-5")).not.toBeInTheDocument();
   });
 
+  it("places one accessible refresh icon inside the model search box", async () => {
+    seed(STAGED, { hostRequest: (input) => (input.method === "text.models" ? CATALOGUE : {}) });
+    render(<CommitBox projectPath={PROJECT} />);
+
+    await openMenu();
+    await screen.findByTestId("commit-model-openai/gpt-5");
+
+    const search = screen.getByTestId("commit-model-search");
+    const input = screen.getByLabelText("Filter models");
+    const refresh = screen.getByRole("button", { name: "Refresh models" });
+    const list = screen.getByTestId("commit-model-list");
+
+    expect(search.contains(input)).toBe(true);
+    expect(search.contains(refresh)).toBe(true);
+    expect(list.contains(refresh)).toBe(false);
+    expect(refresh).toHaveAttribute("data-testid", "commit-model-refresh");
+    expect(refresh).toHaveAttribute("title", "Refresh models");
+    expect(refresh).toHaveClass("absolute", "right-1");
+    expect(input).toHaveClass("pr-8");
+    expect(refresh.textContent).toBe("");
+    expect(screen.getAllByTestId("commit-model-refresh")).toHaveLength(1);
+  });
+
   it("closes on Escape and returns focus to the chevron", async () => {
     seed(STAGED, { hostRequest: (input) => (input.method === "text.models" ? CATALOGUE : {}) });
     render(<CommitBox projectPath={PROJECT} />);

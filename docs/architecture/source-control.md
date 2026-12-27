@@ -6,10 +6,10 @@ both. The user-facing guide is [`../guide/git-and-checkpoints.md`](../guide/git-
 
 ## The two engines
 
-| Module               | Job                                                                                                       | Depends on                                                                                          |
-| -------------------- | --------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
-| `src/git/**`         | Read a repository (`repo`, `status`, `diff`) and run one validated action from a closed union (`service`) | an injected `GitRunner`, a per-work-tree `GitMetadataProbe`, a trash port, an untracked-file reader |
-| `src/checkpoints/**` | Snapshot an arbitrary folder into a **shadow** repository, list/restore/prune it                          | an injected `GitRunner`, a `CheckpointFs`, a `CheckpointTrash`                                      |
+| Module               | Job                                                                                                       | Depends on                                                                                |
+| -------------------- | --------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| `src/git/**`         | Read a repository (`repo`, `status`, `diff`) and run one validated action from a closed union (`service`) | an injected `GitRunner`, a per-work-tree `GitMetadataProbe`, and an untracked-file reader |
+| `src/checkpoints/**` | Snapshot an arbitrary folder into a **shadow** repository, list/restore/prune it                          | an injected `GitRunner`, a `CheckpointFs`, a `CheckpointTrash`                            |
 
 Neither imports `electron` (`tests/architecture/no-electron-in-core.test.ts` adds
 both to `CORE_DIRS`), neither reads `node:fs` directly (the Node adapters live in
@@ -110,12 +110,12 @@ is discoverable but whose `git status` fails for another reason gets
 
 **Writes are refused by one engine guard.** `service.action()` probes operation
 state freshly _inside_ the canonical repo-root write queue, before dispatch and
-before any checkpoint/trash hook, and refuses the whole action union with
+before any checkpoint hook, and refuses the whole action union with
 `operation_in_progress` (a confirmed marker) or `operation_check_failed`
 (`unknown`). Both are recoverable: finish or abort in a terminal, or check
 repository access and refresh. Destructive actions that separate the guard from
-the write (safety snapshot, membership preflight, the push retry, each trash
-move) recheck before proceeding. The renderer disables the same entry points,
+the write (safety snapshot, membership preflight, the push retry, each
+checkout/clean) recheck before proceeding. The renderer disables the same entry points,
 but the engine guard is authoritative for a stale view or a direct IPC request.
 This orders Pi Desktop's own writes only: Git's required locks still apply, and
 the app does not claim to eliminate a race with a terminal process.
@@ -379,9 +379,13 @@ _Changes_, and the synthesised full-file addition for an untracked file. The
 hover actions are _Open file_, _Stage_/_Unstage_, and _Discard_. _Open file_ is
 hidden for a `deleted` path, because there is no work-tree file to open;
 _Discard_ is hidden on a staged-only row, because the service's revert has no
-work-tree edit to undo. The rows are
-rendered in path order (`orderFiles`), not git's order, so a newly created file
-cannot sink below a long list of modifications.
+work-tree edit to undo. Tracked discard uses `git checkout --`. Untracked discard
+requires an explicit permanent-deletion confirmation and uses one narrowly
+scoped `git clean -f -- :(literal)<path>` per file, never a broad clean. A pre-op
+checkpoint is taken first, and the existing conflict/operation guards are
+rechecked before each write. The rows are rendered in path order (`orderFiles`),
+not git's order, so a newly created file cannot sink below a long list of
+modifications.
 
 ## Network actions: one status, one toast
 
@@ -413,7 +417,8 @@ and session-only anyway — the IPC handler never checked it — so it added a
 prompt without adding a boundary.
 
 Destructive actions own their confirmation instead. `Discard` uses the shared
-`ConfirmDialog` and names the file; `Drop` in the stash list asks before
+`ConfirmDialog` and names the file; an untracked discard explicitly asks for
+permanent deletion, while `Drop` in the stash list asks before
 deleting the entry; a branch switch with a dirty tree asks first; and the
 identity form keeps its explicit `.git/config` checkbox. Network verbs were
 already outside the old gate and remain explicit, target-named buttons.
@@ -738,7 +743,7 @@ its pending lists would race that hub's reload), then one awaited
 (`models-store.json`, through the extension's own `refreshModels`) land offline —
 exactly what an offline terminal shows. Safe mode yields no extension providers,
 keeping the "zero third-party code" promise. Freshness: opening the menu never
-reaches the network; the menu's **Refresh models** row performs one bounded
+reaches the network; the menu's **search-box refresh icon** performs one bounded
 (10 s) `force` refresh **scoped to the extension-registered providers** (built-in
 catalogs stay Pi's own concern), fail-soft — a failed refresh keeps serving the
 cached catalog. `PI_OFFLINE` is honored by the app's own `isOfflineEnv` check,

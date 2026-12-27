@@ -921,20 +921,21 @@ test.describe("source control", () => {
     await expect(app.window.getByTestId("commit-model-list")).toBeVisible();
     await expect(model).toHaveAttribute("aria-expanded", "true");
 
-    // The menu's one network action is the Refresh row — present regardless
-    // of what the catalogue answered, and never clicked here (offline). A
-    // private profile has no configured provider, so the honest outcome shows:
-    // either the empty state with the Connections pointer (a successful read
-    // with no rows) or the load-failure line — and never an invented group
-    // header for a zero-row provider. Group rendering itself is pinned by
+    // The menu's one network action is the search-box refresh icon — present
+    // regardless of what the catalogue answered, and never clicked here (offline). A
+    // The Default row is invariant whether the fake catalogue is empty or
+    // populated; provider grouping and empty/error states are pinned by
     // `rail-commit-ai.test.tsx`.
-    await expect(app.window.getByTestId("commit-model-refresh")).toBeVisible();
+    const refresh = app.window.getByRole("button", { name: "Refresh models" });
+    await expect(refresh).toBeVisible();
+    await expect(refresh).toHaveText("");
     await expect(
-      app.window
-        .getByTestId("commit-model-empty-hint")
-        .or(app.window.getByTestId("commit-model-error")),
-    ).toBeVisible({ timeout: 15_000 });
-    await expect(app.window.locator("[data-testid^='commit-model-group-']")).toHaveCount(0);
+      app.window.getByTestId("commit-model-search").getByTestId("commit-model-refresh"),
+    ).toBeVisible();
+    await expect(
+      app.window.getByTestId("commit-model-list").getByTestId("commit-model-refresh"),
+    ).toHaveCount(0);
+    await expect(app.window.getByTestId("commit-model-default")).toBeVisible();
 
     // Escape closes it and hands focus back to the chevron.
     await app.window.keyboard.press("Escape");
@@ -1020,11 +1021,21 @@ test.describe("source control", () => {
     expect(after!.height).toBeGreaterThan(before!.height);
   });
 
-  test("refuses to enable a discarded untracked file's return (trash, not delete)", async () => {
+  test("permanently deletes a confirmed nested untracked file and restores tracked edits", async () => {
     app = await launchFakeApp();
     initRepo(app.projectDir);
-    const target = join(app.projectDir, "scratch.txt");
+    const tracked = join(app.projectDir, "README.md");
+    const trackedOriginal = readFileSync(tracked, "utf8");
+    writeFileSync(tracked, "# E2E project\n\ntracked edit\n", "utf8");
+    const target = join(app.projectDir, "tooling", "check-artifact.mjs");
+    mkdirSync(dirname(target), { recursive: true });
     writeFileSync(target, "temporary\n", "utf8");
+    const ignored = join(app.projectDir, "ignored.txt");
+    const gitignore = join(app.projectDir, ".gitignore");
+    writeFileSync(ignored, "keep\n", "utf8");
+    writeFileSync(gitignore, "ignored.txt\n", "utf8");
+    const unrelated = join(app.projectDir, "unrelated.txt");
+    writeFileSync(unrelated, "keep\n", "utf8");
 
     await app.window
       .getByRole("button", { name: /new session/i })
@@ -1033,47 +1044,35 @@ test.describe("source control", () => {
     await expect(app.window.getByLabel("Prompt", { exact: true })).toBeVisible({ timeout: 30_000 });
     await openRail(app, "source-control");
 
-    const row = app.window.getByTestId("change-row-scratch.txt");
-    await expect(row).toBeVisible({ timeout: 20_000 });
-    await row.getByRole("button", { name: /discard|move to trash/i }).click();
+    const trackedRow = app.window.getByTestId("change-row-README.md");
+    await expect(trackedRow).toBeVisible({ timeout: 20_000 });
+    await trackedRow.getByRole("button", { name: "Discard changes in README.md" }).click();
+    const trackedDialog = app.window.getByTestId("confirm-dialog");
+    await trackedDialog.getByRole("button", { name: "Discard changes", exact: true }).click();
+    await expect.poll(() => readFileSync(tracked, "utf8")).toBe(trackedOriginal);
+    // Wait for the tracked action's snapshot refresh before opening another
+    // confirmation; a newer snapshot intentionally invalidates older dialogs.
+    await expect(trackedRow).toHaveCount(0, { timeout: 20_000 });
 
-    // The confirmation names the file and the trash, then the file is gone from
-    // the working tree (it is in the OS trash, which a test cannot inspect).
+    const row = app.window.getByTestId("change-row-tooling/check-artifact.mjs");
+    await expect(row).toBeVisible({ timeout: 20_000 });
+    await row
+      .getByRole("button", { name: "Discard changes in tooling/check-artifact.mjs" })
+      .click();
+
     const dialog = app.window.getByTestId("confirm-dialog");
     await expect(dialog).toBeVisible();
-    await expect(dialog).toContainText("scratch.txt");
-    // The untracked case is worded as the trash, never as a delete.
-    await expect(dialog).toContainText(/trash/i);
-    await dialog.getByRole("button", { name: /move to trash/i }).click();
-    // The discard dialog was its own confirmation; no second (session) gate follows.
+    await expect(dialog).toContainText("Permanently delete tooling/check-artifact.mjs?");
+    await expect(dialog).toContainText(/not be moved to the OS trash/i);
+    await dialog.getByRole("button", { name: "Delete permanently" }).click();
+    await expect.poll(() => existsSync(target), { timeout: 15_000 }).toBe(false);
+
+    // A narrow clean must not remove unrelated untracked or ignored files.
+    expect(existsSync(ignored)).toBe(true);
+    expect(existsSync(gitignore)).toBe(true);
+    expect(existsSync(unrelated)).toBe(true);
+    expect(readFileSync(tracked, "utf8")).toBe(trackedOriginal);
     await expect(app.window.getByRole("button", { name: /allow and continue/i })).toHaveCount(0);
-
-    // Two honest outcomes, and neither one is a silent delete:
-    //  - the OS trash accepted the file, so it is gone from the work tree;
-    //  - the trash is unavailable on this volume (a sandboxed temp dir can refuse
-    //    it), so the file is still there *and* the panel says exactly that.
-    await expect
-      .poll(
-        async () => {
-          if (!existsSync(target)) return "moved";
-          const error = app!.window.getByTestId("git-error");
-          return (await error.isVisible().catch(() => false)) &&
-            (await error.innerText()).match(/trash/i)
-            ? "refused"
-            : "pending";
-        },
-        { timeout: 15_000 },
-      )
-      .not.toBe("pending");
-
-    if (existsSync(target)) {
-      // Refused: the app must say so and must not have deleted the file itself.
-      await expect(app.window.getByTestId("git-error")).toContainText(/trash/i);
-    } else {
-      // Moved: `git checkout`-style revert never applies to an untracked file, so
-      // the only way it disappears is the trash.
-      expect(existsSync(target)).toBe(false);
-    }
   });
 
   test("lists, diffs and stages a file inside a brand-new folder", async () => {
