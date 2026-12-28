@@ -40,13 +40,9 @@ so resuming restores the same model.
 
 ## `/profile use` live switching
 
-**Activation:** this contract is the W 0.17.2 live-switch work, which is
-unreleased and unpublished. Step 11 did not re-pin the desktop, so
-`resources/workflow.lock.json` and the desktop bundle are still 0.15.0 and the
-behaviour below is **not active in the desktop yet**. It becomes active only
-after 0.17.2 is released and the desktop re-pins it; before then the pinned
-0.15.0 bundle still applies a profile/role choice to new sessions and to the
-already-shipped reviewer model status, not to every live owner.
+**Activation:** the current desktop bundle is `@dieulc/workflow` 0.21.0, which
+includes the live-switch contract below. The exact artifact is recorded in
+`resources/workflow.lock.json`; live provider acceptance remains **NOT RUN**.
 
 Once activated, `/profile use <name>` (including Save & activate in the picker,
 and `/role set` where it applies a profile) switches the models that currently

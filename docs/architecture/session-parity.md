@@ -1,6 +1,6 @@
 # Session parity contract
 
-**Last updated:** 2026-11-28 · **Terminal reference:** `@earendil-works/pi-coding-agent` 1.7.0 · **Plan:** `.pi/plans/2026-10-26-pi-desktop-session-parity.md` · `.pi/plans/2026-11-14-transcript-line-parity.md` · `.pi/plans/2026-11-15-transcript-full-width.md` · `.pi/plans/2026-11-15-extension-command-output-parity.md`
+**Last updated:** 2026-12-28 · **Current bundled SDK:** `@earendil-works/pi-coding-agent` 1.12.0 · **Historical parity baseline:** `@earendil-works/pi-coding-agent` 1.7.0 · **Plan:** `.pi/plans/2026-10-26-pi-desktop-session-parity.md` · `.pi/plans/2026-11-14-transcript-line-parity.md` · `.pi/plans/2026-11-15-transcript-full-width.md` · `.pi/plans/2026-11-15-extension-command-output-parity.md`
 
 **Status:** Phase A–F (steps 1–24) shipped. **Phase G (steps 25–28, updates) is deferred whole**, as the plan permits; `/bug` writes a local zip and does not upload to Radius.
 
@@ -169,7 +169,7 @@ drift from the terminal.
     by a generation token so a late save cannot resurrect it; ordinary tab
     switches, session eviction and solo/grid remounts preserve it.
 
-## Gap matrix (terminal 1.7.0 → desktop)
+## Gap matrix (historical terminal 1.7.0 → desktop baseline)
 
 | Area                     | Terminal                                     | Desktop before this work                                                                                    | Owning step |
 | ------------------------ | -------------------------------------------- | ----------------------------------------------------------------------------------------------------------- | ----------- |

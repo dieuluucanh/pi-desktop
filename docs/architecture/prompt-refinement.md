@@ -1,5 +1,7 @@
 # Prompt refinement: operation, upgrade and compatibility
 
+> **Current release pin (v0.14.0):** Desktop bundles `@dieulc/workflow` 0.21.0 with Pi SDK 1.12.0. The version-specific acceptance material below is a historical 0.17.10-dev.0/1.7.0 snapshot, not a claim of current-bundle or live v0.14.0 acceptance.
+
 The user-facing guide is [`guide/prompt-refinement.md`](../guide/prompt-refinement.md).
 This page is the architecture/operations contract for the feature: how a live
 desktop build runs it, how a bundled Workflow artifact is sourced and can be
@@ -141,11 +143,12 @@ command — that path was the source of the false conflict report.
 
 ## 5. Tested versions
 
-`@dieulc/workflow` **0.17.10-dev.0** against the Pi SDK **1.7.0** (Desktop's exact pin;
-`tests/packaging/pi-pins.test.ts` enforces the family equality). The automated
-contract suite covers the structured grant-only bootstrap and the shared fixture
-is byte-identical between W and D (both suites assert the same SHA-256); a live
-provider/turn walkthrough was not re-run for this release.
+The current Desktop pin is `@dieulc/workflow` **0.21.0** against Pi SDK **1.12.0**
+(`tests/packaging/pi-pins.test.ts` enforces the family equality). The earlier
+0.17.10-dev.0/1.7.0 acceptance record is historical. Its automated contract suite
+covered the structured grant-only bootstrap and the shared fixture was byte-identical
+between W and D (both suites asserted the same SHA-256); a live provider/turn
+walkthrough was not re-run for v0.14.0.
 
 Automated evidence is enumerated in
 [`refinement-acceptance-2026-11-24.md`](refinement-acceptance-2026-11-24.md) and
@@ -178,7 +181,7 @@ renderer suites cover the contract; the live/manual rows below are separate.
   being queued behind it. Shell and unrelated slash commands are unaffected.
   Terminal's SDK may queue a second submission; that is TUI behaviour, not part
   of the Workflow contract.
-- **No host Build-composition port.** The bundled `0.17.10-dev.0` build requires a
+- **Historical host-contract limitation (0.17.10-dev.0 snapshot).** The bundled `0.17.10-dev.0` build requires a
   host to register `createWorkflowHostExtension({ buildComposition })` before an
   in-process Orchestrator child may start. Desktop does not register one yet, so
   `orchestrator_start` fails closed with `build_composition_missing` and

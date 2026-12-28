@@ -291,8 +291,7 @@ visible while main still rejects the call.
   `/review`; `/review status` names the model and the last provider error. In the
   live-switch contract the live review line also names the reviewer model, and a
   refused switch warns with both the current and target model names while the
-  round keeps running; that contract is active only after the new bundle is
-  released and pinned, not with the currently pinned 0.15.0 bundle. See
+  round keeps running; that contract is included in the currently pinned 0.21.0 bundle; live provider acceptance remains NOT RUN. See
   [Review Mode provider baseline](../architecture/review-mode-baseline.md).
 
 - **Manual `/review` shows no “Reviewing” status** — fixed: an extension-owned
@@ -422,10 +421,10 @@ Diagnostics → Save         redacted support bundle (no credentials)
 The bundle runs `redactSecrets` over the whole document, so it is safe to attach
 to an issue.
 
-## Known limitations in v0.13.0
+## Known limitations in v0.14.0
 
 Every known limitation is recorded with the release notes:
-[`docs/releases/v0.13.0.md`](../releases/v0.13.0.md). The short version:
+[`docs/releases/v0.14.0.md`](../releases/v0.14.0.md). The short version:
 
 - **Unsigned builds** — SmartScreen/Gatekeeper warn on first launch; signing is
   deferred ([backlog](../product/backlog.md)).
@@ -435,7 +434,7 @@ Every known limitation is recorded with the release notes:
 - **The live Review line needs the matching extension** — Review/progress/mode
   now arrive through the generic contribution contract, so the desktop draws a
   publisher's own row instead of parsing a Review sub-state. `@dieulc/workflow`
-  0.13.0 publishes it; with an older extension the row falls back to a plain
+  0.21.0 publishes it; with an older extension the row falls back to a plain
   generic status when one is supplied and the review-specific controls are
   absent. Commands, composer (including the Refine prompt control) and controls
   keep working.
@@ -509,7 +508,7 @@ useful issue.
 ## Related
 
 - [FAQ](faq.md) · [Getting started](getting-started.md)
-- [Release notes v0.13.0](../releases/v0.13.0.md) · [Backlog](../product/backlog.md)
+- [Release notes v0.14.0](../releases/v0.14.0.md) · [Backlog](../product/backlog.md)
 - [architecture/app-shell.md](../architecture/app-shell.md)
 
 ## Attachments

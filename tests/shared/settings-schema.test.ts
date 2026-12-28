@@ -68,6 +68,14 @@ describe("settings schema", () => {
     }
   });
 
+  it("covers the SDK Markdown link URL setting", () => {
+    expect(findSettingsField("markdown.showLinkUrls")).toMatchObject({
+      type: "boolean",
+      default: false,
+      scope: "both",
+    });
+  });
+
   it("keeps global-only keys global", () => {
     for (const key of ["httpProxy", "defaultProjectTrust", "cacheWarming"]) {
       expect(findSettingsField(key)?.scope, key).toBe("global");

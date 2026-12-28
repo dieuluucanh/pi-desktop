@@ -5,21 +5,20 @@
 [Website](https://dieuluucanh.github.io/pi-desktop/) ·
 [Installation](https://dieuluucanh.github.io/pi-desktop/#installation) ·
 [Documentation](https://dieuluucanh.github.io/pi-desktop/docs/) ·
-[Release notes](https://dieuluucanh.github.io/pi-desktop/releases/v0.13.0/)
+[Release notes](https://dieuluucanh.github.io/pi-desktop/releases/v0.14.0/)
 
 A desktop app for the [Pi coding agent](https://pi.dev) — no terminal, no global
 installs. Projects, sessions, chat, providers, models, extensions, packages,
 skills, themes and settings are managed through a UI, using the **same
 `~/.pi/agent` profile as terminal Pi**, so the two are interchangeable.
 
-> **Status:** v0.13.0 (prepared, not yet published) — the twelfth public release, a
-> workflow, source-control and reliability release. Composer and commit drafts, fenced
-> prompt refinement, the expanded Git rail with a paginated commit graph, zoom-aware
-> web-tab bounds, a fixed-height session footer and extension-aware status dots. The
-> bundled Pi SDK is 1.7.0 and the bundled Workflow is 0.21.0. Windows, Linux and macOS
-> installers are built and published from CI on a version tag; Windows is the primary
-> artefact, macOS and Linux are beta, and builds are unsigned. Known limitations and the deferred backlog are
-> recorded in [docs/releases/v0.13.0.md](docs/releases/v0.13.0.md) and
+> **Status:** v0.14.0 — a view-restoration, source-control and reliability release.
+> Remembered transcript/editor view ranges, project branch display, extension-provided
+> commit models, attachment fixes and safer untracked-file discard. The bundled Pi SDK
+> is 1.12.0 and the bundled Workflow is 0.21.0. Windows, Linux and macOS installers are
+> built and published from CI on a version tag; Windows is the primary artefact, macOS
+> and Linux are beta, and builds are unsigned. Known limitations and the deferred backlog are
+> recorded in [docs/releases/v0.14.0.md](docs/releases/v0.14.0.md) and
 > [docs/product/backlog.md](docs/product/backlog.md).
 >
 > **Pi for Office is an optional integration.** It installs from Extensions →
@@ -148,7 +147,7 @@ the Markdown in `docs/` remains the source.
   host protocol + RPC mapping, extension UI host + TUI surface, Office
   integration, runtime, pinned versions).
 - **Parity** — [docs/product/parity.md](docs/product/parity.md).
-- **Release notes** — [docs/releases/v0.12.0.md](docs/releases/v0.12.0.md)
+- **Release notes** — [docs/releases/v0.14.0.md](docs/releases/v0.14.0.md)
   (install table, known limitations, verification status).
 - **Backlog** — [docs/product/backlog.md](docs/product/backlog.md).
 - **Contributing** — [CONTRIBUTING.md](CONTRIBUTING.md) and

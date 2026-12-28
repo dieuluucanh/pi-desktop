@@ -21,7 +21,7 @@ terminal Pi sees the change immediately.
 | Tools             | Which built-in tools are enabled at startup                           |
 | Sessions          | Where session files are stored                                        |
 | Model scope       | Models for Ctrl+Alt cycling, the dialog's stars and extension pickers |
-| Markdown          | Code-block indentation and Mermaid rendering                          |
+| Markdown          | Code-block indentation, Mermaid rendering and link-URL display        |
 | Resources         | Packages, extensions, skills, prompts and themes                      |
 
 Each field shows a **provenance badge** — where its effective value came from
