@@ -49,7 +49,7 @@ export function CommitRow({ entry, tracking, remotes, graph, now, onOpen }: Comm
     .join(". ");
 
   return (
-    <li>
+    <li className="pointer-events-none">
       <HoverCard
         open={open}
         onOpenChange={setOpen}
@@ -59,7 +59,7 @@ export function CommitRow({ entry, tracking, remotes, graph, now, onOpen }: Comm
         <HoverCardTrigger asChild>
           <button
             type="button"
-            className="flex w-full min-w-0 items-center gap-1 text-left text-[11px] hover:bg-raised/50"
+            className="pointer-events-auto flex w-full min-w-0 items-center gap-1 text-left text-[11px] hover:bg-raised/50"
             style={{
               height: GRAPH_ROW_HEIGHT,
               paddingLeft: GRAPH_ROW_INSET,
