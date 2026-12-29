@@ -541,6 +541,7 @@ test.describe("source control", () => {
 
     // The graph is one pointer-transparent SVG for the whole list, sized by the
     // shared row pitch, with a stable data contract on every path and marker.
+    await app.window.mouse.move(0, 0);
     const graphBox = await readGraph(history);
     expect(graphBox).not.toBeNull();
     const pageOne = graphBox!;
@@ -846,6 +847,7 @@ test.describe("source control", () => {
 
     const history = app.window.getByTestId("history-block");
     await expect(history.getByTestId("commit-graph")).toBeVisible({ timeout: 20_000 });
+    await app.window.mouse.move(0, 0);
     const reading = await readGraph(history);
     expect(reading).not.toBeNull();
 
