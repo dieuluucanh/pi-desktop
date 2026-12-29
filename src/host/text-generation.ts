@@ -23,12 +23,17 @@
  */
 
 import type { HostMethod } from "../shared/host-protocol";
+import { isOfflineEnv } from "../shared/diagnostics";
+import { effectiveScopePatterns } from "../shared/model-scope";
 import {
   DEFAULT_OUTPUT_TOKENS,
   resolveCatalogueDefault,
   sameModelRef,
   sanitizeTextGenerationRequest,
   type ModelChoice,
+  type ModelRef,
+  type ProviderChoiceInfo,
+  type TextGenerationModelCatalog,
   type TextGenerationResult,
 } from "../shared/text-generation";
 import { ProviderError, type ModelCompletionPort } from "./providers";
@@ -67,6 +72,8 @@ export interface TextGenerationDeps {
   settings: SettingsPort;
   /** Overrides `GENERATION_TIMEOUT_MS` (tests use a few milliseconds). */
   timeoutMs?: number;
+  /** Environment lookup for the `PI_OFFLINE` gate on auto-refresh. */
+  env?: Record<string, string | undefined>;
 }
 
 export interface TextGenerationHandlers {
@@ -118,6 +125,11 @@ function generationError(
 export function createTextGenerationHandlers(deps: TextGenerationDeps): TextGenerationHandlers {
   const controllers = new Map<string, AbortController>();
   const timeoutMs = deps.timeoutMs ?? GENERATION_TIMEOUT_MS;
+  // One automatic network attempt per host process, and only when the
+  // catalogue would otherwise be empty (2026-12-25 plan, step 4): a fresh
+  // extension install has no cached catalog yet, and hammering the network on
+  // every menu open is what the explicit search-box refresh icon is for instead.
+  let emptyCatalogueRefreshAttempted = false;
 
   const port = (): ModelCompletionPort => {
     const current = deps.resolvePort();
@@ -144,11 +156,69 @@ export function createTextGenerationHandlers(deps: TextGenerationDeps): TextGene
         const input = record(params);
         const cwd =
           typeof input.cwd === "string" && input.cwd.trim().length > 0 ? input.cwd.trim() : null;
-        const models = (await current.availableModels()).map(copyChoice);
         const scopes = await deps.settings.read(cwd);
-        // `defaultAvailable: false` is reported rather than hidden: the picker
-        // has to explain a saved default the catalogue cannot resolve.
-        return { models, ...resolveCatalogueDefault(scopes, models) };
+        // The one definition of the effective scope (project overrides global);
+        // `readDefaultModelRef` below governs only the saved default.
+        const patterns = effectiveScopePatterns({
+          global: scopes.global,
+          project: scopes.project,
+        });
+        const request = {
+          patterns,
+          refresh: input.refresh === true,
+        };
+        let catalogue = await current.availableModels(request);
+        if (
+          catalogue.models.length === 0 &&
+          !emptyCatalogueRefreshAttempted &&
+          !isOfflineEnv((deps.env ?? process.env).PI_OFFLINE)
+        ) {
+          emptyCatalogueRefreshAttempted = true;
+          // Fail-soft in the port: an empty answer after a failed refresh is
+          // still the honest answer, and the picker explains it.
+          catalogue = await current.availableModels({ ...request, refresh: true });
+        }
+        const models = catalogue.models.map(copyChoice);
+        const reply: TextGenerationModelCatalog = {
+          models,
+          // `defaultAvailable: false` is reported rather than hidden: the
+          // picker has to explain a saved default the catalogue cannot resolve.
+          ...resolveCatalogueDefault(scopes, models),
+        };
+        if (catalogue.providers) {
+          // Trust-but-verify the port: the wire entry is rebuilt field by
+          // field, so even a misbehaving adapter cannot push key-shaped state
+          // to the renderer through the catalogue. The host test walks every
+          // reply for credential fields, exactly like `providers.*`.
+          const providers: Record<string, ProviderChoiceInfo> = {};
+          for (const [id, info] of Object.entries(catalogue.providers)) {
+            const entry: ProviderChoiceInfo = {
+              label:
+                typeof info?.label === "string" && info.label.trim().length > 0 ? info.label : id,
+              configured: info?.configured === true,
+            };
+            if (typeof info?.source === "string") entry.source = info.source;
+            if (typeof info?.subscription === "boolean") entry.subscription = info.subscription;
+            providers[id] = entry;
+          }
+          reply.providers = providers;
+        }
+        if (catalogue.scoped) {
+          const scoped: ModelRef[] = [];
+          for (const ref of catalogue.scoped) {
+            // Same rule as the rows: only a bounded `{ provider, id }` pair rides.
+            if (
+              typeof ref?.provider === "string" &&
+              ref.provider.trim().length > 0 &&
+              typeof ref.id === "string" &&
+              ref.id.trim().length > 0
+            ) {
+              scoped.push({ provider: ref.provider, id: ref.id });
+            }
+          }
+          reply.scoped = scoped;
+        }
+        return reply;
       },
 
       "text.generate": async (params) => {
@@ -160,7 +230,10 @@ export function createTextGenerationHandlers(deps: TextGenerationDeps): TextGene
           );
         }
         const current = port();
-        const models = (await current.availableModels()).map(copyChoice);
+        // No explicit refresh here: generation validates against the same
+        // (cached) catalogue the picker just showed; the search-box refresh icon is the
+        // only place a network refresh is ever started.
+        const models = (await current.availableModels()).models.map(copyChoice);
         const scopes = await deps.settings.read(request.cwd ?? null);
         const resolved = resolveCatalogueDefault(scopes, models);
 

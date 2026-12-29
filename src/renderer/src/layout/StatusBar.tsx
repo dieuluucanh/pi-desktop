@@ -1,9 +1,10 @@
-import { Minus, Plus, X } from "lucide-react";
+import { GitBranch, Minus, Plus, X } from "lucide-react";
 import { Badge } from "../ui/badge";
 import { useAppStore } from "../state/app-store";
 import { NotificationCenter } from "../notifications/NotificationCenter";
 import { formatZoomPercent } from "../../../shared/zoom";
 import { compactPath, tildePath } from "../../../shared/paths";
+import { gitHeadLabel, type GitRepoInfo } from "../../../shared/git";
 
 /**
  * The app-level status bar (2026-10-19 UI rework).
@@ -39,9 +40,30 @@ export function lastPathSegment(path: string): string {
   return last && last.length > 0 ? last : path;
 }
 
+/**
+ * The branch the status bar may show for one folder's live snapshot, or null.
+ *
+ * Only a real HEAD fact is shown: an unavailable read, a non-repository or an
+ * attached non-empty repository whose branch could not be named stay silent
+ * rather than claiming `unknown branch`. The wording itself is the shared
+ * `gitHeadLabel`, the same one Source Control renders.
+ */
+function statusBranchLabel(repo: GitRepoInfo | undefined): string | null {
+  if (!repo) return null;
+  if (!repo.detached && !repo.empty && repo.branch === null) return null;
+  return gitHeadLabel(repo);
+}
+
 export function StatusBar() {
   const info = useAppStore((state) => state.info);
   const project = useAppStore((state) => state.project);
+  // The same folder key the rail watches: the selected project's exact path.
+  // No tab, repo-root or case-insensitive fallback, and only the label is
+  // selected so unrelated snapshot fields do not re-render the bar.
+  const branch = useAppStore((state) => {
+    const path = state.project?.path.trim();
+    return path ? statusBranchLabel(state.git[path]?.repo) : null;
+  });
   const hint = useAppStore((state) => state.hint);
   const setHint = useAppStore((state) => state.setHint);
   const zoomFactor = useAppStore((state) => state.prefs.zoomFactor);
@@ -60,13 +82,31 @@ export function StatusBar() {
     .join(" · ");
 
   return (
-    <footer className="flex h-7 shrink-0 items-center gap-3 border-t border-line bg-surface px-3 text-[11px] text-ink-muted">
-      <span
-        data-testid="status-project"
-        className="min-w-0 truncate"
-        title={project ? project.path : "No project open"}
-      >
-        {project ? compactPath(tildePath(project.path, info?.homeDir)) : "No project open"}
+    <footer
+      data-testid="status-bar"
+      className="flex h-7 shrink-0 items-center gap-3 border-t border-line bg-surface px-3 text-[11px] text-ink-muted"
+    >
+      <span className="flex min-w-0 flex-1 items-center gap-2">
+        <span
+          data-testid="status-project"
+          className="min-w-0 truncate"
+          title={project ? project.path : "No project open"}
+        >
+          {project ? compactPath(tildePath(project.path, info?.homeDir)) : "No project open"}
+        </span>
+        {branch ? (
+          <span
+            data-testid="status-branch"
+            className="flex min-w-0 max-w-[min(40%,24ch)] items-center gap-1"
+            title={branch}
+          >
+            <GitBranch className="size-3 shrink-0" aria-hidden />
+            <span className="sr-only">Git branch: </span>
+            <span className="min-w-0 truncate" data-testid="status-branch-text">
+              {branch}
+            </span>
+          </span>
+        ) : null}
       </span>
       <div className="ml-auto flex items-center gap-3">
         <div className="flex items-center gap-0.5" data-testid="status-zoom">

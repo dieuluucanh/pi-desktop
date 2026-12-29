@@ -15,7 +15,7 @@ sidebar          pinned Projects header (+ menu: default · new · clone ·
                  open folder · hide) above a scrolling project list and Views
 main area        the active view (welcome | session | settings | extensions |
                  connections | skills | diagnostics | updates)
-status bar       active project path · build version · Pi profile · bundled
+status bar       active project path · its Git branch · build version · Pi profile · bundled
                  runtime · display zoom · transient hints · notifications
 panel rail       docked at the right edge of a session: an always-visible 44 px
                  menu strip (Source Control · Checkpoints · Documents) beside one
@@ -145,9 +145,14 @@ tab can also be dragged from either strip or the sidebar onto a pane
 
 **Two surfaces, one job each (2026-10-31 minimal-session-ui).** The status bar is
 app-level and mounted on every view; it never carries session facts. It shows the
-active project path on the left and the app facts on the right. Everything
-session-scoped lives in `SessionFooter`, under the composer, the way terminal Pi
-binds its footer to the editor: `pwd (branch)`, the token/cost/context facts,
+active project path on the left, followed by the selected project's Git branch
+when the live snapshot names one, and the app facts on the right. The branch is
+read from the same folder-keyed snapshot Source Control watches (no second
+poller), and it is omitted for a non-repository, a failed read or an attached
+repository whose branch cannot be named. It is a project fact, not the
+session-scoped branch in `SessionFooter`. Everything session-scoped lives in
+`SessionFooter`, under the composer, the way terminal Pi binds its footer to the
+editor: `pwd (branch)`, the token/cost/context facts,
 `model • thinking`, the extension statuses (`ctx.ui.setStatus`) — for example the
 Office bridge's `office: Excel attached (bridge :38617)` or pi-lens'
 `pi-lens-lsp` line — and single-line component widgets. They share one
@@ -1317,10 +1322,9 @@ todos` header; the app adds no progress row and no `Todos n/m` chip above the
 Nothing here knows an extension name: the guard
 `tests/architecture/no-workflow-adapters.test.ts` still passes, the contract
 stays additive v1, and the publisher that supplies groups/choices is
-`@dieulc/workflow` 0.15.0 — the staged/pinned bundle in
-`resources/workflow.lock.json` is also 0.15.0, so grouped actions and the mode
-chevron are active in the pinned desktop. The live `/profile use` model switch
-is in unreleased W 0.17.2 work and is not in the pinned 0.15.0 bundle. Tests: `tests/renderer/working-bar.test.tsx`,
+`@dieulc/workflow` 0.21.0 — the staged/pinned bundle in
+`resources/workflow.lock.json` is also 0.21.0, so grouped actions, the mode
+chevron and the live `/profile use` model switch are supplied by the current bundle. Tests: `tests/renderer/working-bar.test.tsx`,
 `tests/renderer/session-footer.test.tsx`, `tests/renderer/composer.test.tsx`,
 `tests/renderer/session-view.test.tsx`,
 `tests/shared/extension-contributions-view.test.ts` and

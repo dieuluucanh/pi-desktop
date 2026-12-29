@@ -133,7 +133,7 @@ export const SETTINGS_GROUPS = [
   {
     id: "markdown",
     label: "Markdown",
-    description: "Code-block indentation and Mermaid rendering.",
+    description: "Code-block indentation, Mermaid rendering and link-URL display.",
   },
   {
     id: "resources",
@@ -810,6 +810,15 @@ export const SETTINGS_FIELDS: readonly SettingsField[] = [
     type: "enum",
     options: ["off", "final", "streaming"],
     default: "streaming",
+    scope: "both",
+  },
+  {
+    key: "markdown.showLinkUrls",
+    group: "markdown",
+    label: "Show link URLs",
+    description: "Print link targets after link text, including when links are clickable.",
+    type: "boolean",
+    default: false,
     scope: "both",
   },
 

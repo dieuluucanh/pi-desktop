@@ -21,7 +21,9 @@ import {
   commitChipTone,
   commitRefs,
   fullCommitMessage,
+  isUpstreamTip,
   relativeTime,
+  upstreamLabel,
 } from "./history-view";
 
 export interface CommitHoverCardProps {
@@ -78,6 +80,9 @@ function CopyAction({ text, label, testId }: { text: string; label: string; test
 export function CommitHoverCard({ entry, tracking, now, graph }: CommitHoverCardProps) {
   const refs = commitRefs(entry);
   const message = fullCommitMessage(entry);
+  // The row can only ellipsise; the card is where the whole upstream name stays
+  // readable, even when the decoration cap left the ref out of `entry.refs`.
+  const upstream = isUpstreamTip(tracking, entry.sha) ? upstreamLabel(tracking) : null;
 
   return (
     <div className="flex flex-col gap-2">
@@ -121,15 +126,26 @@ export function CommitHoverCard({ entry, tracking, now, graph }: CommitHoverCard
         </p>
       ) : null}
 
+      {upstream ? (
+        <p
+          className="break-words text-[10px] leading-4 text-ink-muted"
+          data-testid={`commit-hover-upstream-${entry.shortSha}`}
+        >
+          <span className="text-ink-faint">Upstream: </span>
+          <span className="select-all">{upstream}</span>
+        </p>
+      ) : null}
+
       {refs.length > 0 ? (
         <div className="flex flex-wrap gap-1">
           {refs.map((ref) => (
             <Badge
               key={ref.refname}
               tone={commitChipTone(ref, tracking ?? undefined)}
+              className="max-w-full overflow-hidden"
               data-testid={`commit-hover-ref-${ref.label}`}
             >
-              {ref.label}
+              <span className="min-w-0 break-all">{ref.label}</span>
               <span className="sr-only">{` ${KIND_LABEL[ref.kind]}`}</span>
             </Badge>
           ))}

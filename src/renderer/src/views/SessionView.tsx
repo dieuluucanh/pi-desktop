@@ -113,6 +113,7 @@ export function SessionView({ tabId }: { tabId: string }) {
   const focusedTabId = useAppStore((state) => state.activeTabId);
   const sessionStates = useAppStore((state) => state.sessionStates);
   const transcripts = useAppStore((state) => state.transcripts);
+  const transcriptResetVersion = useAppStore((state) => state.transcriptResetVersions[tabId] ?? 0);
   const ensureSession = useAppStore((state) => state.ensureSession);
   const restartTab = useAppStore((state) => state.restartTab);
   const cancelSession = useAppStore((state) => state.cancelSession);
@@ -729,8 +730,11 @@ export function SessionView({ tabId }: { tabId: string }) {
             }}
           >
             <Transcript
+              key={`${active.id}:${transcriptResetVersion}`}
               items={transcript?.items ?? []}
               tabId={active.id}
+              active={paneFocused}
+              hydrated={transcript?.hydrated ?? false}
               running={active.status === "running"}
               onAbort={() => void stopRun(active.id)}
               empty={{ cwd: active.cwd, project: project?.path ?? null, model: modelLabel }}

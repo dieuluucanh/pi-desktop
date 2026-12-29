@@ -250,6 +250,44 @@ async function readGraph(history: Locator): Promise<GraphReading | null> {
 }
 
 /**
+ * Dismiss floating toasts before probing the rail's geometry.
+ *
+ * Sonner's bottom-right toast <ol> can cover the lower Commit History block
+ * on compact windows; it is a transient notification, not part of the rail.
+ */
+async function dismissToasts(app: FakeApp): Promise<void> {
+  // Sonner auto-dismisses after a few seconds; clicking is racy because the
+  // toast animates and can detach while Playwright waits for stability.
+  await expect(app.window.getByRole("button", { name: "Close toast" })).toHaveCount(0, {
+    timeout: 15_000,
+  });
+}
+
+/**
+ * Proves the pointer-transparent graph gutter reaches the commit row.
+ *
+ * `elementFromPoint` is the strict structural check. On some Windows runners
+ * an unrelated overlay can appear in its hit chain even when the same geometry
+ * is clickable, so a foreign hit falls back to functional proof: a real pointer
+ * click at the probe must open a commit diff dialog, then close cleanly.
+ */
+async function expectGraphGutterClickable(
+  app: FakeApp,
+  reading: GraphReading | null,
+): Promise<void> {
+  expect(reading).not.toBeNull();
+  expect(reading!.probeError, `probeError ${JSON.stringify(reading!.probeError)}`).toBeNull();
+  expect(reading!.probe, `probe ${JSON.stringify(reading!.probe)}`).not.toBeNull();
+  if (reading!.hitInsideRow) return;
+  const point = reading!.probe!;
+  await app.window.mouse.click(point.x, point.y);
+  await expect(app.window.getByTestId("diff-dialog")).toBeVisible({ timeout: 20_000 });
+  await expect(app.window.getByText("Commit", { exact: true }).first()).toBeVisible();
+  await app.window.getByRole("button", { name: "Close diff" }).click();
+  await expect(app.window.getByTestId("diff-dialog")).toHaveCount(0);
+}
+
+/**
  * Waits until a diff has actually rendered inside the dialog.
  *
  * Closing while the read is still in flight is not safe: the dialog is mounted
@@ -541,7 +579,10 @@ test.describe("source control", () => {
 
     // The graph is one pointer-transparent SVG for the whole list, sized by the
     // shared row pitch, with a stable data contract on every path and marker.
+    await dismissToasts(app);
+    await app.window.mouse.move(0, 0);
     const graphBox = await readGraph(history);
+    await expectGraphGutterClickable(app, graphBox);
     expect(graphBox).not.toBeNull();
     const pageOne = graphBox!;
     expect(pageOne.pointerEvents).toBe("none");
@@ -585,8 +626,7 @@ test.describe("source control", () => {
     expect(laneOneDot?.fill).toBe(strokeByColor.get("1"));
 
     // The gutter is a hit-test hole: the row button still owns every pointer.
-    expect(pageOne.probeError, `probe ${JSON.stringify(pageOne)}`).toBeNull();
-    expect(pageOne.hitInsideRow, `hit ${pageOne.hitElement}`).toBe(true);
+    await expectGraphGutterClickable(app, pageOne);
 
     // Completed geometry and colours must survive appending the next page.
     const beforeAppend = completedGeometry(pageOne, pageOne.rowCount - 1);
@@ -661,6 +701,174 @@ test.describe("source control", () => {
     await expect(app.window.getByTestId("diff-dialog")).toHaveCount(0);
   });
 
+  test("truncates a long configured upstream", async () => {
+    app = await launchFakeApp();
+    initRepo(app.projectDir);
+    // A second commit gives the tip row a neighbour, and a local + remote
+    // refpair plus a tag saturate the row's decoration budget.
+    git(app.projectDir, ["commit", "--allow-empty", "-m", "feat: second"]);
+    const upstreamLeaf = `feature/${"very-long-upstream-".repeat(6)}tip`;
+    git(app.projectDir, ["remote", "add", "origin", "https://example.invalid/repo.git"]);
+    git(app.projectDir, ["update-ref", `refs/heads/${upstreamLeaf}`, "HEAD"]);
+    git(app.projectDir, ["update-ref", `refs/remotes/origin/${upstreamLeaf}`, "HEAD"]);
+    git(app.projectDir, ["tag", "v9"]);
+    git(app.projectDir, ["config", "branch.main.remote", "origin"]);
+    git(app.projectDir, ["config", "branch.main.merge", `refs/heads/${upstreamLeaf}`]);
+
+    await app.window
+      .getByRole("button", { name: /new session/i })
+      .first()
+      .click();
+    await expect(app.window.getByLabel("Prompt", { exact: true })).toBeVisible({ timeout: 30_000 });
+    await openRail(app, "source-control");
+
+    const history = app.window.getByTestId("history-block");
+    await expect(app.window.getByTestId("history-tracking")).toContainText(upstreamLeaf, {
+      timeout: 20_000,
+    });
+    const badge = app.window.getByTestId("commit-upstream-label");
+    await expect(badge).toBeVisible({ timeout: 20_000 });
+    await expect(app.window.getByTestId("commit-upstream-text")).toContainText(
+      `↑ origin/${upstreamLeaf}`,
+    );
+
+    // Real layout: the badge (and its text) must stay inside the fixed 24 px
+    // row and the row must stay inside the History scroller.
+    const measure = () =>
+      history.evaluate((block) => {
+        const badgeElement = block.querySelector<HTMLElement>(
+          '[data-testid="commit-upstream-label"]',
+        );
+        const textElement = block.querySelector<HTMLElement>(
+          '[data-testid="commit-upstream-text"]',
+        );
+        const rowElement = badgeElement?.closest("button") ?? null;
+        if (!badgeElement || !textElement || !rowElement) return null;
+        const row = rowElement.getBoundingClientRect();
+        const badgeBox = badgeElement.getBoundingClientRect();
+        const style = getComputedStyle(textElement);
+        return {
+          row: { left: row.left, right: row.right, top: row.top, bottom: row.bottom },
+          badge: {
+            left: badgeBox.left,
+            right: badgeBox.right,
+            top: badgeBox.top,
+            bottom: badgeBox.bottom,
+          },
+          textClientWidth: textElement.clientWidth,
+          textScrollWidth: textElement.scrollWidth,
+          whiteSpace: style.whiteSpace,
+          textOverflow: style.textOverflow,
+          overflowX: block.scrollWidth - block.clientWidth,
+        };
+      });
+
+    const expectContained = (reading: NonNullable<Awaited<ReturnType<typeof measure>>>) => {
+      expect(reading.badge.top).toBeGreaterThanOrEqual(reading.row.top - 0.5);
+      expect(reading.badge.bottom).toBeLessThanOrEqual(reading.row.bottom + 0.5);
+      expect(reading.badge.left).toBeGreaterThanOrEqual(reading.row.left - 0.5);
+      expect(reading.badge.right).toBeLessThanOrEqual(reading.row.right + 0.5);
+      expect(reading.overflowX).toBeLessThanOrEqual(1);
+    };
+
+    const atDefault = await measure();
+    expect(atDefault).not.toBeNull();
+    expectContained(atDefault!);
+
+    // The 200 px floor is where the badge used to wrap over its neighbours.
+    const resize = app.window.getByTestId("right-rail-resize");
+    await resize.focus();
+    for (let step = 0; step < 6; step += 1) await resize.press("ArrowRight");
+    await expect(resize).toHaveAttribute("aria-valuenow", "200");
+    const atFloor = await measure();
+    expect(atFloor).not.toBeNull();
+    expectContained(atFloor!);
+    expect(atFloor!.textClientWidth).toBeGreaterThan(0);
+    expect(atFloor!.textScrollWidth).toBeGreaterThan(atFloor!.textClientWidth);
+    expect(atFloor!.whiteSpace).toBe("nowrap");
+    expect(atFloor!.textOverflow).toBe("ellipsis");
+
+    // The graph still assumes one 24 px pitch per row, with dots on row centres.
+    const graph = await readGraph(history);
+    expect(graph).not.toBeNull();
+    expect(graph!.rowHeight).toBe(24);
+    expect(graph!.height).toBe(graph!.rowCount * 24);
+    for (const dot of graph!.dots) expect(Math.abs(dot.cy - dot.rowCenter)).toBeLessThan(1);
+
+    for (let step = 0; step < 18; step += 1) await resize.press("ArrowLeft");
+    await expect(resize).toHaveAttribute("aria-valuenow", "560");
+    const atCeiling = await measure();
+    expect(atCeiling).not.toBeNull();
+    expectContained(atCeiling!);
+  });
+
+  test("shows the live project branch with the rail collapsed", async () => {
+    app = await launchFakeApp({ launch: { windowSize: { width: 960, height: 600 } } });
+    initRepo(app.projectDir);
+    const longBranch = `feature/${"very-long-project-branch-".repeat(5)}tip`;
+
+    await expect(app.window.getByTestId("status-project")).toHaveAttribute(
+      "title",
+      app.projectDir,
+      { timeout: 30_000 },
+    );
+    // The default rail preference is closed: no panel body, only the strip.
+    await expect(app.window.getByTestId("rail-panel")).toHaveCount(0);
+    await expect(app.window.getByTestId("rail-strip")).toBeVisible();
+
+    const branch = app.window.getByTestId("status-branch");
+    await expect(branch).toBeVisible({ timeout: 30_000 });
+    await expect(branch).toHaveAttribute("title", "main");
+
+    // A checkout outside the app reaches the bar through the shared watch and
+    // poll alone: nothing is refreshed or opened by the test.
+    git(app.projectDir, ["checkout", "-b", longBranch]);
+    await expect(branch).toHaveAttribute("title", longBranch, { timeout: 30_000 });
+    await expect(branch).toContainText(longBranch);
+
+    const reading = await app.window.evaluate(() => {
+      const footer = document.querySelector<HTMLElement>('[data-testid="status-bar"]');
+      const path = document.querySelector<HTMLElement>('[data-testid="status-project"]');
+      const group = document.querySelector<HTMLElement>('[data-testid="status-branch"]');
+      const text = document.querySelector<HTMLElement>('[data-testid="status-branch-text"]');
+      const zoom = document.querySelector<HTMLElement>('[data-testid="status-zoom"]');
+      const bell = document.querySelector<HTMLElement>(
+        'footer button[aria-label^="Notifications"]',
+      );
+      if (!footer || !path || !group || !text || !zoom || !bell) return null;
+      const rect = (element: Element) => element.getBoundingClientRect();
+      const hit = (element: HTMLElement) => {
+        const box = rect(element);
+        const found = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+        return found !== null && element.contains(found);
+      };
+      const style = getComputedStyle(text);
+      return {
+        pathRight: rect(path).right,
+        groupLeft: rect(group).left,
+        groupRight: rect(group).right,
+        zoomLeft: rect(zoom).left,
+        footerOverflow: footer.scrollWidth - footer.clientWidth,
+        textClientWidth: text.clientWidth,
+        textScrollWidth: text.scrollWidth,
+        textOverflow: style.textOverflow,
+        whiteSpace: style.whiteSpace,
+        zoomHit: hit(zoom),
+        bellHit: hit(bell),
+      };
+    });
+    expect(reading).not.toBeNull();
+    expect(reading!.pathRight).toBeLessThanOrEqual(reading!.groupLeft + 0.5);
+    expect(reading!.groupRight).toBeLessThanOrEqual(reading!.zoomLeft + 0.5);
+    expect(reading!.footerOverflow).toBeLessThanOrEqual(1);
+    expect(reading!.textClientWidth).toBeGreaterThan(0);
+    expect(reading!.textScrollWidth).toBeGreaterThan(reading!.textClientWidth);
+    expect(reading!.textOverflow).toBe("ellipsis");
+    expect(reading!.whiteSpace).toBe("nowrap");
+    expect(reading!.zoomHit).toBe(true);
+    expect(reading!.bellHit).toBe(true);
+  });
+
   test("resolves graph lane colours from the active light theme", async () => {
     app = await launchFakeApp({ settings: { theme: "light" } });
     initRepo(app.projectDir);
@@ -678,8 +886,9 @@ test.describe("source control", () => {
 
     const history = app.window.getByTestId("history-block");
     await expect(history.getByTestId("commit-graph")).toBeVisible({ timeout: 20_000 });
+    await dismissToasts(app);
+    await app.window.mouse.move(0, 0);
     const reading = await readGraph(history);
-    expect(reading).not.toBeNull();
 
     // Every drawn lane resolves the light token for its slot.
     const tokens = await app.window.evaluate(() => {
@@ -712,8 +921,7 @@ test.describe("source control", () => {
       if (color === "neutral") continue;
       expect(stroke).toBe(tokens.lanes[Number(color)]);
     }
-    expect(reading!.probeError, `probe ${JSON.stringify(reading)}`).toBeNull();
-    expect(reading!.hitInsideRow, `hit ${reading!.hitElement}`).toBe(true);
+    await expectGraphGutterClickable(app, reading);
   });
 
   test("offers the AI commit controls and opens the model picker", async () => {
@@ -752,6 +960,22 @@ test.describe("source control", () => {
     await expect(menu).toBeVisible({ timeout: 15_000 });
     await expect(app.window.getByTestId("commit-model-list")).toBeVisible();
     await expect(model).toHaveAttribute("aria-expanded", "true");
+
+    // The menu's one network action is the search-box refresh icon — present
+    // regardless of what the catalogue answered, and never clicked here (offline). A
+    // The Default row is invariant whether the fake catalogue is empty or
+    // populated; provider grouping and empty/error states are pinned by
+    // `rail-commit-ai.test.tsx`.
+    const refresh = app.window.getByRole("button", { name: "Refresh models" });
+    await expect(refresh).toBeVisible();
+    await expect(refresh).toHaveText("");
+    await expect(
+      app.window.getByTestId("commit-model-search").getByTestId("commit-model-refresh"),
+    ).toBeVisible();
+    await expect(
+      app.window.getByTestId("commit-model-list").getByTestId("commit-model-refresh"),
+    ).toHaveCount(0);
+    await expect(app.window.getByTestId("commit-model-default")).toBeVisible();
 
     // Escape closes it and hands focus back to the chevron.
     await app.window.keyboard.press("Escape");
@@ -837,11 +1061,21 @@ test.describe("source control", () => {
     expect(after!.height).toBeGreaterThan(before!.height);
   });
 
-  test("refuses to enable a discarded untracked file's return (trash, not delete)", async () => {
+  test("permanently deletes a confirmed nested untracked file and restores tracked edits", async () => {
     app = await launchFakeApp();
     initRepo(app.projectDir);
-    const target = join(app.projectDir, "scratch.txt");
+    const tracked = join(app.projectDir, "README.md");
+    const trackedOriginal = readFileSync(tracked, "utf8");
+    writeFileSync(tracked, "# E2E project\n\ntracked edit\n", "utf8");
+    const target = join(app.projectDir, "tooling", "check-artifact.mjs");
+    mkdirSync(dirname(target), { recursive: true });
     writeFileSync(target, "temporary\n", "utf8");
+    const ignored = join(app.projectDir, "ignored.txt");
+    const gitignore = join(app.projectDir, ".gitignore");
+    writeFileSync(ignored, "keep\n", "utf8");
+    writeFileSync(gitignore, "ignored.txt\n", "utf8");
+    const unrelated = join(app.projectDir, "unrelated.txt");
+    writeFileSync(unrelated, "keep\n", "utf8");
 
     await app.window
       .getByRole("button", { name: /new session/i })
@@ -850,47 +1084,35 @@ test.describe("source control", () => {
     await expect(app.window.getByLabel("Prompt", { exact: true })).toBeVisible({ timeout: 30_000 });
     await openRail(app, "source-control");
 
-    const row = app.window.getByTestId("change-row-scratch.txt");
-    await expect(row).toBeVisible({ timeout: 20_000 });
-    await row.getByRole("button", { name: /discard|move to trash/i }).click();
+    const trackedRow = app.window.getByTestId("change-row-README.md");
+    await expect(trackedRow).toBeVisible({ timeout: 20_000 });
+    await trackedRow.getByRole("button", { name: "Discard changes in README.md" }).click();
+    const trackedDialog = app.window.getByTestId("confirm-dialog");
+    await trackedDialog.getByRole("button", { name: "Discard changes", exact: true }).click();
+    await expect.poll(() => readFileSync(tracked, "utf8")).toBe(trackedOriginal);
+    // Wait for the tracked action's snapshot refresh before opening another
+    // confirmation; a newer snapshot intentionally invalidates older dialogs.
+    await expect(trackedRow).toHaveCount(0, { timeout: 20_000 });
 
-    // The confirmation names the file and the trash, then the file is gone from
-    // the working tree (it is in the OS trash, which a test cannot inspect).
+    const row = app.window.getByTestId("change-row-tooling/check-artifact.mjs");
+    await expect(row).toBeVisible({ timeout: 20_000 });
+    await row
+      .getByRole("button", { name: "Discard changes in tooling/check-artifact.mjs" })
+      .click();
+
     const dialog = app.window.getByTestId("confirm-dialog");
     await expect(dialog).toBeVisible();
-    await expect(dialog).toContainText("scratch.txt");
-    // The untracked case is worded as the trash, never as a delete.
-    await expect(dialog).toContainText(/trash/i);
-    await dialog.getByRole("button", { name: /move to trash/i }).click();
-    // The discard dialog was its own confirmation; no second (session) gate follows.
+    await expect(dialog).toContainText("Permanently delete tooling/check-artifact.mjs?");
+    await expect(dialog).toContainText(/not be moved to the OS trash/i);
+    await dialog.getByRole("button", { name: "Delete permanently" }).click();
+    await expect.poll(() => existsSync(target), { timeout: 15_000 }).toBe(false);
+
+    // A narrow clean must not remove unrelated untracked or ignored files.
+    expect(existsSync(ignored)).toBe(true);
+    expect(existsSync(gitignore)).toBe(true);
+    expect(existsSync(unrelated)).toBe(true);
+    expect(readFileSync(tracked, "utf8")).toBe(trackedOriginal);
     await expect(app.window.getByRole("button", { name: /allow and continue/i })).toHaveCount(0);
-
-    // Two honest outcomes, and neither one is a silent delete:
-    //  - the OS trash accepted the file, so it is gone from the work tree;
-    //  - the trash is unavailable on this volume (a sandboxed temp dir can refuse
-    //    it), so the file is still there *and* the panel says exactly that.
-    await expect
-      .poll(
-        async () => {
-          if (!existsSync(target)) return "moved";
-          const error = app!.window.getByTestId("git-error");
-          return (await error.isVisible().catch(() => false)) &&
-            (await error.innerText()).match(/trash/i)
-            ? "refused"
-            : "pending";
-        },
-        { timeout: 15_000 },
-      )
-      .not.toBe("pending");
-
-    if (existsSync(target)) {
-      // Refused: the app must say so and must not have deleted the file itself.
-      await expect(app.window.getByTestId("git-error")).toContainText(/trash/i);
-    } else {
-      // Moved: `git checkout`-style revert never applies to an untracked file, so
-      // the only way it disappears is the trash.
-      expect(existsSync(target)).toBe(false);
-    }
   });
 
   test("lists, diffs and stages a file inside a brand-new folder", async () => {

@@ -1,6 +1,22 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
+// The session↔editor integration case only needs the editor surface to mount;
+// jsdom cannot lay out a real CodeMirror, so keep this test on view-memory wiring.
+vi.mock("../../src/renderer/src/views/EditorTabView", () => ({
+  EditorTabView: ({ tab }: { tab: { id: string } }) => (
+    <div data-testid="editor-surface">{tab.id}</div>
+  ),
+}));
+
+import {
+  createTranscriptState,
+  type TranscriptItem,
+} from "../../src/renderer/src/session/session-events";
+import {
+  recallTranscriptView,
+  resetTranscriptViewMemory,
+} from "../../src/renderer/src/session/transcript-view-memory";
 import { useAppStore, type AppStateShape } from "../../src/renderer/src/state/app-store";
 import {
   createComposerDraft,
@@ -12,6 +28,10 @@ import { DEFAULT_PREFS } from "../../src/shared/prefs";
 import type { GridLayout } from "../../src/shared/session-grid";
 import type { TabRecord } from "../../src/shared/session-ipc";
 import { installBridge } from "./fixtures";
+import {
+  primeTranscriptMemoryGeometry,
+  settleMemoryFrames,
+} from "./fixtures/transcript-memory-geometry";
 
 /**
  * The session view: grid or solo (2026-11-03 plan step 11).
@@ -232,6 +252,149 @@ describe("workspace view", () => {
 
     expect(screen.queryByTestId("session-view")).toBeNull();
     expect(screen.getByRole("heading", { name: "Pi Desktop" })).toBeInTheDocument();
+  });
+});
+
+describe("view range across layouts and tab kinds", () => {
+  function noticeItems(prefix: string, count: number): TranscriptItem[] {
+    return Array.from({ length: count }, (_, index) => ({
+      kind: "notice",
+      id: `${prefix}-${index}`,
+      notice: {
+        id: `${prefix}-n-${index}`,
+        severity: "info",
+        event: "notice",
+        text: `notice ${index}`,
+      },
+    }));
+  }
+
+  function seedTranscripts(entries: Record<string, TranscriptItem[]>): void {
+    useAppStore.setState({
+      transcripts: Object.fromEntries(
+        Object.entries(entries).map(([tabId, items]) => [
+          tabId,
+          { ...createTranscriptState(), items, hydrated: true },
+        ]),
+      ),
+    });
+  }
+
+  beforeEach(() => {
+    resetTranscriptViewMemory();
+  });
+
+  it("preserves a session's reading range across grid → solo → grid", async () => {
+    setup("two", ["ws-a", "ws-b"], {
+      prefix: "ws",
+      extra: { activeTabId: "ws-a" },
+    });
+    seedTranscripts({ "ws-a": noticeItems("a", 3), "ws-b": noticeItems("b", 3) });
+
+    const { rerender } = render(<WorkspaceView />);
+    expect(screen.getByTestId("workspace-view")).toHaveAttribute("data-grid-mode", "grid");
+    const left = primeTranscriptMemoryGeometry(
+      screen.getByTestId("pane-0").querySelector('[data-testid="transcript"]') as HTMLElement,
+    );
+    left.write(200);
+    fireEvent.scroll(left.element);
+    left.write(150);
+    fireEvent.scroll(left.element);
+    await settleMemoryFrames();
+    expect(recallTranscriptView("ws-a")).toMatchObject({
+      anchorItemId: "a-1",
+      anchorOffsetPx: 50,
+      pinned: false,
+    });
+
+    // Solo the other tab; the ws-a pane unmounts and saves its range.
+    act(() => {
+      useAppStore.setState((state) => ({
+        activeTabId: "ws-b",
+        prefs: {
+          ...state.prefs,
+          grid: { layout: "single", lastMultiLayout: "two", panes: ["ws-b"] },
+        },
+      }));
+    });
+    rerender(<WorkspaceView />);
+    expect(screen.getByTestId("workspace-view")).toHaveAttribute("data-grid-mode", "solo");
+    expect(recallTranscriptView("ws-a")).toMatchObject({
+      anchorItemId: "a-1",
+      pinned: false,
+    });
+
+    // Back to the grid: ws-a remounts on its saved range.
+    act(() => {
+      useAppStore.setState((state) => ({
+        prefs: {
+          ...state.prefs,
+          grid: { layout: "two", lastMultiLayout: "two", panes: ["ws-a", "ws-b"] },
+        },
+      }));
+    });
+    rerender(<WorkspaceView />);
+    const restored = primeTranscriptMemoryGeometry(
+      screen.getByTestId("pane-0").querySelector('[data-testid="transcript"]') as HTMLElement,
+    );
+    await settleMemoryFrames();
+    expect(restored.read()).toBe(150);
+  });
+
+  it("preserves a session's reading range across session → editor → session", async () => {
+    setup("single", ["se-session"], {
+      prefix: "se",
+      extra: { activeTabId: "se-session" },
+    });
+    act(() => {
+      useAppStore.setState((state) => ({
+        tabs: [
+          ...state.tabs,
+          {
+            id: "se-editor",
+            kind: "editor",
+            cwd: WORK,
+            title: "a.ts",
+            filePath: "a.ts",
+            sessionFile: null,
+            status: "idle",
+            createdAt: 10,
+            lastActiveAt: 10,
+            model: null,
+          },
+        ],
+      }));
+    });
+    seedTranscripts({ "se-session": noticeItems("s", 3) });
+
+    render(<WorkspaceView />);
+    expect(screen.getByTestId("workspace-view")).toHaveAttribute("data-grid-mode", "solo");
+    const session = primeTranscriptMemoryGeometry(screen.getByTestId("transcript"));
+    session.write(200);
+    fireEvent.scroll(session.element);
+    session.write(150);
+    fireEvent.scroll(session.element);
+    await settleMemoryFrames();
+    expect(recallTranscriptView("se-session")).toMatchObject({
+      anchorItemId: "s-1",
+      pinned: false,
+    });
+
+    act(() => {
+      useAppStore.setState({ activeTabId: "se-editor" });
+    });
+    await waitFor(() => expect(screen.getByTestId("editor-surface")).toBeInTheDocument());
+    expect(recallTranscriptView("se-session")).toMatchObject({
+      anchorItemId: "s-1",
+      pinned: false,
+    });
+
+    act(() => {
+      useAppStore.setState({ activeTabId: "se-session" });
+    });
+    const restored = primeTranscriptMemoryGeometry(screen.getByTestId("transcript"));
+    await settleMemoryFrames();
+    expect(restored.read()).toBe(150);
   });
 });
 

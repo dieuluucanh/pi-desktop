@@ -1933,8 +1933,8 @@ const checkpointService = createCheckpointService({
  * `gitEngine` answers git's questions; `gitPush` decides when to ask and pushes
  * a changed snapshot to the rail. The two ports that need the OS live here, in
  * main, because the engine itself must stay Electron- and fs-free:
- * `shell.trashItem` makes an untracked discard recoverable, and a plain `stat`
- * is the folder probe the availability reasons need.
+ * Platform-specific trash ports for checkpoint/workspace restores and a plain
+ * `stat` for folder probing are wired here.
  */
 /**
  * One Node filesystem adapter shared by the editor and the untracked-file diff.
@@ -1978,17 +1978,6 @@ const gitEngine = createGitService({
       if (code === "ENOTDIR") return "other";
       throw error;
     }
-  },
-  trash: {
-    trash: async (target) => {
-      try {
-        // The OS trash, never a bare delete: a discard must stay recoverable.
-        await shell.trashItem(target);
-        return true;
-      } catch {
-        return false;
-      }
-    },
   },
   // D11: a destructive action snapshots first. A throw aborts the action — a
   // safety snapshot that cannot be taken must not be silently skipped.

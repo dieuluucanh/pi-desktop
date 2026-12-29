@@ -1,5 +1,5 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   useStickToBottom,
   type StickToBottom,
@@ -22,23 +22,42 @@ function Harness({
   contentSignature = 1,
   contentSize = 0,
   paused = false,
+  active = true,
+  initialPinned = true,
+  restorePending = false,
+  showScroller = true,
 }: {
   itemCount?: number;
   contentSignature?: number;
   contentSize?: number;
   paused?: boolean;
+  active?: boolean;
+  initialPinned?: boolean;
+  restorePending?: boolean;
+  showScroller?: boolean;
 }) {
-  const follow = useStickToBottom({ itemCount, contentSignature, contentSize, paused });
+  const follow = useStickToBottom({
+    itemCount,
+    contentSignature,
+    contentSize,
+    paused,
+    active,
+    initialPinned,
+    restorePending,
+  });
   api = follow;
   return (
     <div>
-      <div ref={follow.scrollRef} data-testid="scroller">
-        <div ref={follow.contentRef} data-testid="content">
-          streamed text
+      {showScroller ? (
+        <div ref={follow.scrollRef} data-testid="scroller">
+          <div ref={follow.contentRef} data-testid="content">
+            streamed text
+          </div>
         </div>
-      </div>
+      ) : null}
       <span data-testid="at-bottom">{String(follow.atBottom)}</span>
       <span data-testid="has-news">{String(follow.hasNews)}</span>
+      <textarea data-testid="editable" />
     </div>
   );
 }
@@ -91,6 +110,7 @@ function gestureUp(scroll: ScrollGeometry, value: number): void {
 
 afterEach(() => {
   window.getSelection()?.removeAllRanges();
+  vi.unstubAllGlobals();
 });
 
 describe("useStickToBottom", () => {
@@ -144,6 +164,18 @@ describe("useStickToBottom", () => {
     rerender(<Harness contentSignature={2} />);
     expect(scroll.read()).toBe(0);
     expect(screen.getByTestId("has-news")).toHaveTextContent("true");
+  });
+
+  it("detaches on the first upward scroll even before a baseline exists", () => {
+    render(<Harness contentSignature={1} />);
+    const scroll = primeScrollGeometry();
+    // The mount happened before geometry existed, so no pin baseline was
+    // recorded. The first scroll already sits above the tail.
+    scroll.write(1_600);
+    dragTo(scroll, 900);
+
+    expect(api?.isPinned()).toBe(false);
+    expect(screen.getByTestId("at-bottom")).toHaveTextContent("false");
   });
 
   it("detaches on a scrollbar drag that lands above the baseline", () => {
@@ -284,6 +316,116 @@ describe("useStickToBottom", () => {
 
     expect(scroll.read()).toBe(2_400);
     expect(screen.getByTestId("has-news")).toHaveTextContent("false");
+  });
+
+  it.each(["PageUp", "Home", "ArrowUp"])(
+    "detaches on window %s even when the scroller is not focused",
+    (key) => {
+      render(<Harness />);
+      fireEvent.keyDown(document.body, { key });
+      expect(api?.isPinned()).toBe(false);
+    },
+  );
+
+  it("ignores window scroll-up keys in editable surfaces and inactive panes", () => {
+    const { rerender } = render(<Harness />);
+    fireEvent.keyDown(screen.getByTestId("editable"), { key: "ArrowUp" });
+    expect(api?.isPinned()).toBe(true);
+
+    rerender(<Harness active={false} />);
+    fireEvent.keyDown(document.body, { key: "PageUp" });
+    expect(api?.isPinned()).toBe(true);
+  });
+
+  it("does not pin over an active pointer drag before its scroll event arrives", () => {
+    const { rerender } = render(<Harness contentSignature={1} />);
+    const scroll = primeScrollGeometry();
+    dragTo(scroll, 1_600);
+
+    fireEvent.pointerDown(screen.getByTestId("scroller"), {
+      pointerId: 7,
+      pointerType: "mouse",
+      button: 0,
+    });
+    // The DOM moves first; the browser's scroll event is still pending.
+    scroll.write(900);
+    rerender(<Harness contentSignature={2} />);
+    expect(scroll.read()).toBe(900);
+
+    fireEvent.scroll(screen.getByTestId("scroller"));
+    expect(api?.isPinned()).toBe(false);
+    fireEvent.pointerUp(window, { pointerId: 7 });
+    rerender(<Harness contentSignature={3} />);
+    expect(scroll.read()).toBe(900);
+  });
+
+  it("does not detach for a plain pointer click", () => {
+    render(<Harness />);
+    primeScrollGeometry();
+    fireEvent.pointerDown(screen.getByTestId("scroller"), {
+      pointerId: 8,
+      pointerType: "mouse",
+      button: 0,
+    });
+    fireEvent.pointerUp(window, { pointerId: 8 });
+    expect(api?.isPinned()).toBe(true);
+  });
+
+  it("reconciles a scroll that cancels a pending restore", () => {
+    render(<Harness initialPinned={false} restorePending />);
+    const scroll = primeScrollGeometry();
+    // The reader scrolled to the tail while a detached restore was pending.
+    scroll.write(1_600);
+    act(() => api?.cancelRestore("position"));
+
+    expect(api?.isPinned()).toBe(true);
+    expect(screen.getByTestId("at-bottom")).toHaveTextContent("true");
+  });
+
+  it("keeps a gesture-cancelled restore detached at the reader's position", () => {
+    render(<Harness initialPinned={false} restorePending />);
+    const scroll = primeScrollGeometry();
+    scroll.write(900);
+    act(() => api?.cancelRestore("gesture"));
+
+    expect(api?.isPinned()).toBe(false);
+    expect(screen.getByTestId("at-bottom")).toHaveTextContent("false");
+  });
+
+  it("keeps a forced Ctrl+End pin when the empty transcript has no scroller yet", () => {
+    const { rerender } = render(
+      <Harness itemCount={0} showScroller={false} initialPinned={false} />,
+    );
+    expect(api?.isPinned()).toBe(false);
+
+    act(() => api?.scrollToBottom("smooth", { force: true }));
+    expect(api?.isPinned()).toBe(true);
+
+    rerender(<Harness itemCount={1} initialPinned={false} />);
+    const scroll = primeScrollGeometry();
+    rerender(<Harness itemCount={2} contentSignature={2} initialPinned={false} />);
+
+    expect(scroll.read()).toBe(2_000);
+    expect(screen.getByTestId("at-bottom")).toHaveTextContent("true");
+  });
+
+  it("attaches the layout observer when an empty transcript becomes ready", () => {
+    const observe = vi.fn();
+    const disconnect = vi.fn();
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(_callback: ResizeObserverCallback) {}
+        observe = observe;
+        unobserve = vi.fn();
+        disconnect = disconnect;
+      },
+    );
+    const { rerender } = render(<Harness itemCount={0} />);
+    expect(observe).not.toHaveBeenCalled();
+
+    rerender(<Harness itemCount={1} />);
+    expect(observe).toHaveBeenCalledWith(screen.getByTestId("content"));
   });
 
   it("detachForJump unpins so a search jump does not fight the next pin", () => {

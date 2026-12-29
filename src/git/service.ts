@@ -14,8 +14,8 @@
  *     action resolves to `{ ok: false, error }` with a classified code and a
  *     fix sentence, which is what the rail renders.
  *
- * Electron-free and filesystem-free (AGENTS rules 1-2): the last point needs an
- * OS trash for an untracked discard, so that arrives as an injected port.
+ * Electron-free and filesystem-free (AGENTS rules 1-2): Git commands and
+ * metadata/checkpoint hooks arrive through injected ports.
  */
 
 import {
@@ -83,12 +83,6 @@ export {
   type UnmergedTargetProbeResult,
 } from "./unmerged";
 
-/** Moves a file to the OS trash (never a bare delete). */
-export interface TrashPort {
-  /** Resolves true when the file was moved somewhere recoverable. */
-  trash(absolutePath: string): Promise<boolean>;
-}
-
 export interface GitServiceDeps {
   runner: GitRunner;
   /** Injected folder probe for the availability reasons. */
@@ -98,8 +92,6 @@ export interface GitServiceDeps {
    * a missing port must not silently opt writes out of the guard.
    */
   metadataProbe: GitMetadataProbe;
-  /** Moves a discarded untracked file somewhere recoverable. */
-  trash?: TrashPort;
   /**
    * Reads one untracked work-tree file for the full-file diff. Injected so the
    * engine never touches the filesystem; main passes the workspace reader.
@@ -699,14 +691,14 @@ export function createGitService(deps: GitServiceDeps): GitService {
 
       case "discard": {
         // Check the path target before the safety snapshot and before anything
-        // touches the index, the work tree or the OS trash.
+        // touches the index or the work tree.
         const conflict = await requireNoConflictTargets(root, action.paths);
         if (conflict) return { ok: false, error: conflict };
         if (deps.preOpSnapshot) {
           await deps.preOpSnapshot(root, `discard ${action.paths.length} file(s)`);
         }
         // A safety snapshot can take a while. Recheck the unmerged targets, then
-        // the operation, immediately before the destructive checkout/trash: a
+        // the operation, immediately before the destructive checkout/clean: a
         // stash conflict can appear without any operation marker.
         const afterSnapshot = await requireNoConflictTargets(root, action.paths);
         if (afterSnapshot) return { ok: false, error: afterSnapshot };
@@ -725,43 +717,38 @@ export function createGitService(deps: GitServiceDeps): GitService {
           }
         }
         if (untracked.length > 0) {
-          if (!deps.trash) {
-            return {
-              ok: false,
-              error: {
-                code: "unknown",
-                message:
-                  "Discarding an untracked file needs the OS trash, which is unavailable here.",
-                recoverable: false,
-              },
-            };
-          }
-          const refused: string[] = [];
+          let completed = 0;
           for (const path of untracked) {
-            // Each earlier trash move was awaited; revalidate the target, then
-            // check the operation immediately before the next destructive write.
+            // Each earlier clean was awaited; revalidate the target, then check
+            // the operation immediately before the next destructive write.
             const conflictNow = await requireNoConflictTargets(root, [path]);
             if (conflictNow) return { ok: false, error: conflictNow };
             const blocked = await guardOperation(gitDir);
             if (blocked) return { ok: false, error: blocked };
-            const moved = await deps.trash.trash(joinPath(root, path));
-            if (!moved) refused.push(path);
-          }
-          if (refused.length > 0) {
-            return {
-              ok: false,
-              error: {
-                code: "permission",
-                message: `Could not move ${refused[0]} to the trash.`,
-                fix: "Delete it yourself, or check the folder's permissions.",
-                recoverable: false,
-              },
-            };
+            const result = await deps.runner.run(
+              root,
+              ["clean", "-f", "--", literalPathspec(path)],
+              { timeoutMs: GIT_WRITE_TIMEOUT_MS },
+            );
+            if (result.code !== 0 || result.missing) {
+              const failure = failed(result);
+              if (completed > 0 && failure.error) {
+                return {
+                  ...failure,
+                  error: {
+                    ...failure.error,
+                    message: `${failure.error.message} ${path} could not be discarded; ${completed} earlier file(s) were already permanently removed.`,
+                  },
+                };
+              }
+              return failure;
+            }
+            completed += 1;
           }
         }
         return ok(
           action.untracked
-            ? `Moved ${action.paths.length} untracked file(s) to the trash.`
+            ? `Permanently deleted ${action.paths.length} untracked file(s).`
             : `Discarded changes in ${action.paths.length} file(s).`,
         );
       }
@@ -1072,7 +1059,7 @@ export function createGitService(deps: GitServiceDeps): GitService {
         // never be used as a metadata directory.
         const gitDir = await resolveGitDir(deps.runner, root);
         // The guard lives inside the canonical-root queue and runs before
-        // dispatch or any checkpoint/trash hook.
+        // dispatch or any checkpoint hook.
         const blocked = await guardOperation(gitDir);
         if (blocked) return { ok: false, error: blocked };
         return dispatch(root, gitDir, action);
@@ -1122,13 +1109,6 @@ export function createGitService(deps: GitServiceDeps): GitService {
       inFlight.clear();
     },
   };
-}
-
-/** Joins a repo-relative path onto the work-tree root, POSIX-style. */
-function joinPath(root: string, relative: string): string {
-  const separator = root.includes("\\") && !root.includes("/") ? "\\" : "/";
-  const base = root.replace(/[\\/]+$/, "");
-  return `${base}${separator}${relative.split("/").join(separator)}`;
 }
 
 /**

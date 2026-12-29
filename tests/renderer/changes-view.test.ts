@@ -5,6 +5,7 @@ import {
   confirmationStillValid,
   conflictPrompt,
   diffRequestFor,
+  discardPrompt,
   emptyStateFor,
   gitWriteBlockReason,
   gitWritesBlocked,
@@ -111,6 +112,17 @@ describe("groupsOf", () => {
     expect(groupsOf(snapshot).conflictCount).toBe(7);
     expect(hasUnmergedConflicts(snapshot)).toBe(true);
     expect(hasUnmergedConflicts(baseSnapshot(null))).toBe(false);
+  });
+});
+
+describe("discardPrompt", () => {
+  it("asks for permanent deletion of an untracked file", () => {
+    expect(discardPrompt(file("scratch.ts", { status: "untracked" }))).toEqual({
+      title: "Permanently delete scratch.ts?",
+      description:
+        "This file is not tracked by git. It will be permanently deleted from the folder and will not be moved to the OS trash. A pre-op checkpoint is taken before deletion.",
+      confirmLabel: "Delete permanently",
+    });
   });
 });
 

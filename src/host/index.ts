@@ -532,7 +532,32 @@ export function runService(
 
     // The control host owns the app-wide credential surface, so its provider port
     // is shared by the `providers.*` handlers and the login bridge below.
-    const providerPort = role === "control" ? createSdkProviderPort({ agentDir }) : null;
+    //
+    // The extension-sources input is a THUNK evaluated at the port's first
+    // `ensure()` (first `providers.*`/`text.*` request), never at construction:
+    // `workflowBuiltin` is resolved further down, and snapshotting it here
+    // would hand the port an unfinished value. Trust uses the same store and
+    // predicate `createControlHostCore` uses, so an untrusted control-host
+    // project keeps its resources hidden exactly as Pi does. (2026-12-25 plan,
+    // step 3.)
+    const providerPort =
+      role === "control"
+        ? createSdkProviderPort({
+            agentDir,
+            resolveExtensionSources: () => {
+              const extensionTrust = createProjectTrust({
+                store: new ProjectTrustStore(agentDir),
+                requiresTrust: (target) => hasTrustRequiringProjectResources(target),
+              });
+              return {
+                cwd,
+                isProjectTrusted: (target: string) => extensionTrust.status(target).trusted,
+                safeMode,
+                workflowBuiltin,
+              };
+            },
+          })
+        : null;
     const customProviderStore = providerPort
       ? createSdkCustomProviderStore({
           modelsPath: join(agentDir, "models.json"),

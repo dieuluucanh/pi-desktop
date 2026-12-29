@@ -531,3 +531,62 @@ test("closes a starting session once without startup errors or resurrection", as
     }
   }
 });
+
+/**
+ * View-range memory (plan 2026-12-24 step 6). Real Electron streaming, native
+ * scrollbars and the tab unmount/remount lifecycle exercise what jsdom cannot:
+ * the reader detaches mid-stream, keeps the range while more deltas arrive,
+ * and gets that range back after switching tabs — without ever being yanked
+ * to the tail.
+ */
+test("holds a reading range during streaming and restores it across a tab switch", async () => {
+  const current = (app = await launchFakeApp());
+  const composer = await startSession(current);
+  const transcript = current.window.getByTestId("transcript");
+
+  // One long, slowly streamed reply makes the transcript scroll as it grows.
+  const words = Array.from({ length: 1200 }, (_, index) => `token${index}`).join(" ");
+  current.provider.enqueue({ kind: "slowText", text: words, delayMs: 8 });
+  await composer.fill("Tell me a long story");
+  await composer.press("Enter");
+  await expect
+    .poll(() => transcript.evaluate((el) => el.scrollHeight - el.clientHeight), { timeout: 30_000 })
+    .toBeGreaterThan(300);
+
+  // Scroll up mid-stream: the pill appears and automatic follow detaches.
+  await transcript.evaluate((el) => {
+    el.scrollTop = Math.max(0, Math.round((el.scrollHeight - el.clientHeight) / 2));
+  });
+  await expect(current.window.getByTestId("jump-to-latest")).toBeVisible();
+  const readingTop = await transcript.evaluate((el) => el.scrollTop);
+
+  // More deltas arrive while we read history; the viewport must stay put.
+  await current.window.waitForTimeout(900);
+  const afterStream = await transcript.evaluate((el) => el.scrollTop);
+  expect(Math.abs(afterStream - readingTop)).toBeLessThan(120);
+
+  // Switch to a second tab and back. The detached range survives the remount.
+  await current.window
+    .getByRole("button", { name: /new session/i })
+    .first()
+    .click();
+  await expect(current.window.getByRole("tab")).toHaveCount(2, { timeout: 30_000 });
+  // Wait for the active surface to switch away before returning to the first
+  // tab, so the original transcript really unmounts and remounts.
+  await expect(current.window.getByText("Tell me a long story")).toHaveCount(0, {
+    timeout: 30_000,
+  });
+  await current.window.getByRole("tab").first().click();
+  await expect(current.window.getByText("Tell me a long story")).toBeVisible();
+  await expect(transcript).toBeVisible();
+  await expect.poll(() => transcript.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
+  const restored = await transcript.evaluate((el) => el.scrollTop);
+  expect(Math.abs(restored - readingTop)).toBeLessThan(160);
+  await expect(current.window.getByTestId("jump-to-latest")).toBeVisible();
+
+  // Returning to the tail resumes follow and clears the pill.
+  await transcript.evaluate((el) => {
+    el.scrollTop = el.scrollHeight;
+  });
+  await expect(current.window.getByTestId("jump-to-latest")).toHaveCount(0);
+});

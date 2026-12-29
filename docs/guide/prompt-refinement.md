@@ -144,7 +144,7 @@ fallback.
 | Old extension / other command | Additive fallback: text/status only, `attachmentAware: false`                                           |
 | Apply                         | CAS on the exact draft revision + idempotent receipt                                                    |
 
-**Pinned:** `@dieulc/workflow` 0.17.5 with Pi SDK 1.7.0. **Not proven here:**
+**Current pin:** `@dieulc/workflow` 0.21.0 with Pi SDK 1.12.0. The earlier 0.17.5/1.7.0 acceptance record is historical. **Not proven here:**
 semantic _quality_ is a human-reviewed property, not a guarantee; a live-model
 quality sample, Playwright composer E2E and real Terminal keyboard acceptance are
 recorded as NOT RUN rather than inferred from unit tests. See

@@ -44,6 +44,27 @@ describe("providerGroupOf", () => {
     expect(providerGroupOf(provider({ id: "ollama", label: "Ollama" }))).toBe("local");
   });
 
+  it("sanely groups an extension-registered gateway (2026-12-25 plan)", () => {
+    // `ai-z8` is a private OpenAI-compatible gateway registered by a user
+    // extension. Unknown ids must land in the API-key group with their id
+    // visible, and remain key-writable — never silently in the local group.
+    const gateway = provider({
+      id: "ai-z8",
+      label: "ai-z8",
+      authTypes: ["api_key"],
+      configured: true,
+      source: "stored",
+    });
+    expect(isLocalProvider(gateway)).toBe(false);
+    expect(providerGroupOf(gateway)).toBe("apiKey");
+    expect(canAddKey(gateway)).toBe(true);
+    expect(canSignIn(gateway)).toBe(false);
+    expect(statusLabel(gateway)).toBe("signed in");
+    const unconfigured = provider({ id: "ai-z8", label: "ai-z8", authTypes: ["api_key"] });
+    expect(statusLabel(unconfigured)).toBe("not set up");
+    expect(groupProviders([gateway]).map((group) => group.id)).toEqual(["apiKey"]);
+  });
+
   it("defaults to the API-key group", () => {
     expect(providerGroupOf(provider())).toBe("apiKey");
   });

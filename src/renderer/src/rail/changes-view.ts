@@ -121,18 +121,18 @@ export interface DiscardPrompt {
 }
 
 /**
- * The confirmation copy for a discard. An untracked file is **moved to the OS
- * trash** rather than deleted (the plan's D11), and the copy says so, because
- * "discard" on an untracked file is otherwise a euphemism for "delete".
+ * The confirmation copy for a discard. An untracked file is **permanently
+ * deleted** after explicit confirmation (the plan's D11), and the copy says so;
+ * a pre-op checkpoint is still taken before the deletion.
  */
 export function discardPrompt(file: GitFileEntry): DiscardPrompt {
   const untracked = isUntracked(file);
   return {
-    title: untracked ? `Move ${file.path} to the trash?` : `Discard changes in ${file.path}?`,
+    title: untracked ? `Permanently delete ${file.path}?` : `Discard changes in ${file.path}?`,
     description: untracked
-      ? "This file is not tracked by git, so discarding it means removing it from the folder. It goes to the system trash and can be restored from there."
+      ? "This file is not tracked by git. It will be permanently deleted from the folder and will not be moved to the OS trash. A pre-op checkpoint is taken before deletion."
       : "The changes since the last commit will be lost. The file returns to the version in the last commit.",
-    confirmLabel: untracked ? "Move to trash" : "Discard changes",
+    confirmLabel: untracked ? "Delete permanently" : "Discard changes",
   };
 }
 

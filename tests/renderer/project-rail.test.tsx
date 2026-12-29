@@ -1,5 +1,5 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ProjectRail } from "../../src/renderer/src/layout/ProjectRail";
 import { useAppStore } from "../../src/renderer/src/state/app-store";
@@ -119,6 +119,25 @@ describe("where the rail appears", () => {
     render(<ProjectRail />);
     expect(screen.queryByTestId("rail-panel")).not.toBeInTheDocument();
     expect(screen.getByTestId("rail-strip")).toBeInTheDocument();
+  });
+
+  it("seeds the selected folder's Git on a product view even with no rail body", async () => {
+    const handles = installBridge();
+    act(() => {
+      useAppStore.setState({ view: "settings" });
+    });
+    const { container } = render(<ProjectRail />);
+    expect(container).toBeEmptyDOMElement();
+
+    // The seeding effects run before the visibility return: the status bar's
+    // branch and the strip's changed-file badge stay live on product views.
+    await vi.waitFor(() => {
+      expect(handles.gitCalls.some((call) => call.kind === "watch" && call.payload === true)).toBe(
+        true,
+      );
+      expect(handles.gitCalls.some((call) => call.kind === "snapshot")).toBe(true);
+    });
+    expect(handles.gitCalls.every((call) => call.projectPath === APP)).toBe(true);
   });
 
   it("keeps the unsent commit message across a collapse and a menu switch", () => {

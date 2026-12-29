@@ -68,6 +68,20 @@ export function isAtBottom(metrics: ScrollMetrics, epsilon = PIN_EPSILON_PX): bo
 }
 
 /**
+ * A downward change in scrollTop is not automatically user intent: a content
+ * shrink can clamp the browser to a new tail. When content did not shrink, an
+ * upward move is strong evidence that the reader took over the viewport.
+ */
+export function isUpwardScrollIntent(
+  current: ScrollMetrics,
+  previous: Pick<ScrollMetrics, "scrollTop" | "scrollHeight"> | null,
+): boolean {
+  if (!previous) return false;
+  if (current.scrollHeight < previous.scrollHeight) return false;
+  return current.scrollTop < previous.scrollTop - PIN_EPSILON_PX;
+}
+
+/**
  * What a `scroll` event means for the follow state.
  *
  * - `pin` re-records the baseline: the reader reached the tail (unpinned), is

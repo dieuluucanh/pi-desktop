@@ -6,10 +6,10 @@ both. The user-facing guide is [`../guide/git-and-checkpoints.md`](../guide/git-
 
 ## The two engines
 
-| Module               | Job                                                                                                       | Depends on                                                                                          |
-| -------------------- | --------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
-| `src/git/**`         | Read a repository (`repo`, `status`, `diff`) and run one validated action from a closed union (`service`) | an injected `GitRunner`, a per-work-tree `GitMetadataProbe`, a trash port, an untracked-file reader |
-| `src/checkpoints/**` | Snapshot an arbitrary folder into a **shadow** repository, list/restore/prune it                          | an injected `GitRunner`, a `CheckpointFs`, a `CheckpointTrash`                                      |
+| Module               | Job                                                                                                       | Depends on                                                                                |
+| -------------------- | --------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| `src/git/**`         | Read a repository (`repo`, `status`, `diff`) and run one validated action from a closed union (`service`) | an injected `GitRunner`, a per-work-tree `GitMetadataProbe`, and an untracked-file reader |
+| `src/checkpoints/**` | Snapshot an arbitrary folder into a **shadow** repository, list/restore/prune it                          | an injected `GitRunner`, a `CheckpointFs`, a `CheckpointTrash`                            |
 
 Neither imports `electron` (`tests/architecture/no-electron-in-core.test.ts` adds
 both to `CORE_DIRS`), neither reads `node:fs` directly (the Node adapters live in
@@ -110,12 +110,12 @@ is discoverable but whose `git status` fails for another reason gets
 
 **Writes are refused by one engine guard.** `service.action()` probes operation
 state freshly _inside_ the canonical repo-root write queue, before dispatch and
-before any checkpoint/trash hook, and refuses the whole action union with
+before any checkpoint hook, and refuses the whole action union with
 `operation_in_progress` (a confirmed marker) or `operation_check_failed`
 (`unknown`). Both are recoverable: finish or abort in a terminal, or check
 repository access and refresh. Destructive actions that separate the guard from
-the write (safety snapshot, membership preflight, the push retry, each trash
-move) recheck before proceeding. The renderer disables the same entry points,
+the write (safety snapshot, membership preflight, the push retry, each
+checkout/clean) recheck before proceeding. The renderer disables the same entry points,
 but the engine guard is authoritative for a stale view or a direct IPC request.
 This orders Pi Desktop's own writes only: Git's required locks still apply, and
 the app does not claim to eliminate a race with a terminal process.
@@ -379,9 +379,13 @@ _Changes_, and the synthesised full-file addition for an untracked file. The
 hover actions are _Open file_, _Stage_/_Unstage_, and _Discard_. _Open file_ is
 hidden for a `deleted` path, because there is no work-tree file to open;
 _Discard_ is hidden on a staged-only row, because the service's revert has no
-work-tree edit to undo. The rows are
-rendered in path order (`orderFiles`), not git's order, so a newly created file
-cannot sink below a long list of modifications.
+work-tree edit to undo. Tracked discard uses `git checkout --`. Untracked discard
+requires an explicit permanent-deletion confirmation and uses one narrowly
+scoped `git clean -f -- :(literal)<path>` per file, never a broad clean. A pre-op
+checkpoint is taken first, and the existing conflict/operation guards are
+rechecked before each write. The rows are rendered in path order (`orderFiles`),
+not git's order, so a newly created file cannot sink below a long list of
+modifications.
 
 ## Network actions: one status, one toast
 
@@ -413,7 +417,8 @@ and session-only anyway — the IPC handler never checked it — so it added a
 prompt without adding a boundary.
 
 Destructive actions own their confirmation instead. `Discard` uses the shared
-`ConfirmDialog` and names the file; `Drop` in the stash list asks before
+`ConfirmDialog` and names the file; an untracked discard explicitly asks for
+permanent deletion, while `Drop` in the stash list asks before
 deleting the entry; a branch switch with a dirty tree asks first; and the
 identity form keeps its explicit `.git/config` checkbox. Network verbs were
 already outside the old gate and remain explicit, target-named buttons.
@@ -511,6 +516,13 @@ remote-only ref reads as a cloud plus the leaf (`☁ main`). Every raw ref name
 (minus symbolic remote aliases) is listed in the hover card. `origin/main`
 appears on a commit only when the typed remote ref is decorated there, which is
 what stops an unpushed tip from being labelled as pushed.
+
+Every name in the row stays on one line. The `HEAD` badge and the upstream tip
+badge never wrap, and their text ellipsises inside a bounded badge exactly like
+a ref chip, so a row can never paint over its neighbours in the fixed 24 px
+pitch. The hover card carries the complete upstream name even when the
+decoration cap left the ref out of the row, and the tracking summary truncates
+to one line with the full pair in its `title`.
 
 ## Scope: folder, session, app
 
@@ -716,6 +728,39 @@ one definition. `text.models` answers the catalogue, that default and
 `defaultAvailable`, so a saved model the catalogue no longer offers is _named_ in
 the picker instead of silently replaced. `text.generate` echoes the model that
 actually answered and the success toast names it.
+
+**Discovery parity with the terminal (2026-12-25 plan).** A gateway whose models
+exist only through a user extension's `registerProvider`/`refreshModels` (a
+private OpenAI-compatible server with a discovered catalog) used to be invisible
+to the rail: terminal and session hosts replay the loader's
+`pendingProviderRegistrations` into their runtime
+(`createAgentSessionServices`), while the control host built its `ModelRuntime`
+bare. The completion port now performs the same replay in its own single-flight
+`ensure()` — a port-owned `DefaultResourceLoader` bound to the control host's cwd
+(the Extensions hub's per-project cache is deliberately not shared: consuming
+its pending lists would race that hub's reload), then one awaited
+`refresh({ allowNetwork: false })` so **cached** extension catalogs
+(`models-store.json`, through the extension's own `refreshModels`) land offline —
+exactly what an offline terminal shows. Safe mode yields no extension providers,
+keeping the "zero third-party code" promise. Freshness: opening the menu never
+reaches the network; the menu's **search-box refresh icon** performs one bounded
+(10 s) `force` refresh **scoped to the extension-registered providers** (built-in
+catalogs stay Pi's own concern), fail-soft — a failed refresh keeps serving the
+cached catalog. `PI_OFFLINE` is honored by the app's own `isOfflineEnv` check,
+because an explicit `allowNetwork: true` would otherwise bypass Pi's gate.
+When the catalogue is empty and the host is online, one automatic attempt runs,
+once per process. The reply also carries the `enabledModels` scope (patterns
+from `effectiveScopePatterns`, project over global) with scoped models **first**
+in server order, and credential-free per-provider annotations
+(`label`/`configured`/`source`/`subscription` — rebuilt field by field at the
+host boundary and walked for key-shaped values in `tests/host/text-generation.test.ts`).
+The picker renders a provider header only for providers that **have rows** — an
+unconfigured provider is filtered by the availability pass and contributes
+nothing, like the terminal — while rows of a `configured: false` provider (only
+possible via the offline fallback catalog) render muted with a sign-in hint, and
+a fully empty catalogue points at Connections. **Limitation:** the replay covers
+user/global extensions; a project-scoped provider extension stays visible only
+to sessions in that project.
 
 **One bounded request, never replayed.** The host aborts a generation after
 `GENERATION_TIMEOUT_MS` (90 s) and answers `timeout`; main's transport waits

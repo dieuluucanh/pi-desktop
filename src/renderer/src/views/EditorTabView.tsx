@@ -158,6 +158,7 @@ export function EditorTabView({ tab }: { tab: TabRecord }): React.JSX.Element {
       ) : buffer ? (
         <div className="min-h-0 flex-1 bg-canvas">
           <CodeMirrorEditor
+            key={`${tab.id}:${buffer.path}`}
             tabId={tab.id}
             doc={buffer.text}
             languageId={languageId}

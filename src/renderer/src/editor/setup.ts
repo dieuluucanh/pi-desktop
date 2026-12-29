@@ -7,7 +7,7 @@
  * recreating the state — which would lose undo history and the cursor.
  */
 
-import { EditorState, Compartment, type Extension } from "@codemirror/state";
+import { EditorState, Compartment, type EditorSelection, type Extension } from "@codemirror/state";
 import {
   EditorView,
   drawSelection,
@@ -44,6 +44,8 @@ export interface EditorStateInput {
   fontSize: number;
   wordWrap: boolean;
   tabSize: number;
+  /** Restored selection; defaults to CodeMirror's start-of-document caret. */
+  selection?: EditorSelection;
   onUpdate?: (update: ViewUpdate) => void;
   /** `Mod-s` inside the editor surface (the editor view owns this chord). */
   onSave?: () => void;
@@ -118,7 +120,7 @@ export function createEditorState(input: EditorStateInput): {
   ];
 
   return {
-    state: EditorState.create({ doc: input.doc, extensions }),
+    state: EditorState.create({ doc: input.doc, selection: input.selection, extensions }),
     compartments,
   };
 }

@@ -99,7 +99,8 @@ main area ─ the active view (session, settings, extensions, …)
 footer    ─ session footer: pwd (branch) · tokens/cost/context · model •
             thinking · extension statuses · compact widgets, in one wrapping
             row (an extension setFooter replaces it)
-status bar─ active project path · display zoom · version · profile · runtime · hints
+status bar─ active project path · project Git branch · display zoom · version ·
+            profile · runtime · hints
 ```
 
 Keyboard: `Ctrl/Cmd+K` command palette, `Ctrl/Cmd+N` new session, `Ctrl/Cmd+W`

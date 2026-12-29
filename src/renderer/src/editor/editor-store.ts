@@ -33,6 +33,7 @@ import {
   updateBufferPath,
 } from "./buffer-registry";
 import { editorView } from "./editor-registry";
+import { forgetEditorView, pruneEditorViewMemory } from "./view-memory";
 
 export interface EditorMeta {
   tabId: string;
@@ -566,6 +567,7 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
   },
 
   async discard(tabId) {
+    forgetEditorView(tabId);
     removeBuffer(tabId);
     if (window.pi?.workspace) await window.pi.workspace.deleteBackup(tabId).catch(() => undefined);
     set((state) => {
@@ -590,6 +592,7 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
         languageId: languageIdForPath(path),
       };
       updateBufferPath(tabId, input.toProjectPath, path);
+      forgetEditorView(tabId);
       changed.push(tabId);
     }
     if (changed.length > 0) set({ meta: next });
@@ -597,6 +600,7 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
   },
 
   async prune(openTabIds) {
+    pruneEditorViewMemory(openTabIds);
     // The wrap override is cleaned through `discard`, so an override on a tab
     // that never loaded (no metadata yet) must still be collected here.
     const stale = new Set<string>();
@@ -721,6 +725,7 @@ export const useEditorStore = create<EditorStore>((set, get) => ({
   },
 
   clearExcept(tabIds) {
+    pruneEditorViewMemory(tabIds);
     set((state) => {
       const next: Record<string, EditorMeta> = {};
       for (const [tabId, meta] of Object.entries(state.meta)) {

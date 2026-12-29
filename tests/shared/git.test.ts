@@ -3,6 +3,7 @@ import {
   buildGitFailure,
   classifyGitFailure,
   describeGitHead,
+  gitHeadLabel,
   emptyGitSnapshot,
   firstGitLine,
   gitStatusLetter,
@@ -350,6 +351,30 @@ describe("status presentation", () => {
     expect(describeGitHead({ ...base, upstream: "origin/main", ahead: 0, behind: 3 })).toBe(
       "main ↓3",
     );
+  });
+
+  it("shares one label-only derivation with the status bar", () => {
+    const base = {
+      root: "/repo",
+      gitDir: "/repo/.git",
+      branch: "main" as string | null,
+      head: "abcdef1234" as string | null,
+      detached: false,
+      empty: false,
+      upstream: null,
+      ahead: 0,
+      behind: 0,
+      remotes: [],
+      identity: null,
+      operation: null,
+    };
+    expect(gitHeadLabel(base)).toBe("main");
+    // Source Control keeps its explicit fallback for an unnamed attached HEAD.
+    expect(gitHeadLabel({ ...base, branch: null })).toBe("unknown branch");
+    expect(gitHeadLabel({ ...base, empty: true, branch: null })).toBe("no commits yet");
+    expect(gitHeadLabel({ ...base, detached: true, branch: null })).toBe("detached at abcdef1");
+    // The label never carries divergence; only describeGitHead adds it.
+    expect(gitHeadLabel({ ...base, upstream: "origin/main", ahead: 2, behind: 1 })).toBe("main");
   });
 });
 
