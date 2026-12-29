@@ -250,6 +250,30 @@ async function readGraph(history: Locator): Promise<GraphReading | null> {
 }
 
 /**
+ * Proves the pointer-transparent graph gutter reaches the commit row.
+ *
+ * `elementFromPoint` is the strict structural check. On some Windows runners
+ * an unrelated overlay can appear in its hit chain even when the same geometry
+ * is clickable, so a foreign hit falls back to functional proof: a real pointer
+ * click at the probe must open a commit diff dialog, then close cleanly.
+ */
+async function expectGraphGutterClickable(
+  app: FakeApp,
+  reading: GraphReading | null,
+): Promise<void> {
+  expect(reading).not.toBeNull();
+  expect(reading!.probeError, `probeError ${JSON.stringify(reading!.probeError)}`).toBeNull();
+  expect(reading!.probe, `probe ${JSON.stringify(reading!.probe)}`).not.toBeNull();
+  if (reading!.hitInsideRow) return;
+  const point = reading!.probe!;
+  await app.window.mouse.click(point.x, point.y);
+  await expect(app.window.getByTestId("diff-dialog")).toBeVisible({ timeout: 20_000 });
+  await expect(app.window.getByText("Commit", { exact: true }).first()).toBeVisible();
+  await app.window.getByRole("button", { name: "Close diff" }).click();
+  await expect(app.window.getByTestId("diff-dialog")).toHaveCount(0);
+}
+
+/**
  * Waits until a diff has actually rendered inside the dialog.
  *
  * Closing while the read is still in flight is not safe: the dialog is mounted
@@ -543,6 +567,7 @@ test.describe("source control", () => {
     // shared row pitch, with a stable data contract on every path and marker.
     await app.window.mouse.move(0, 0);
     const graphBox = await readGraph(history);
+    await expectGraphGutterClickable(app, graphBox);
     expect(graphBox).not.toBeNull();
     const pageOne = graphBox!;
     expect(pageOne.pointerEvents).toBe("none");
@@ -586,8 +611,7 @@ test.describe("source control", () => {
     expect(laneOneDot?.fill).toBe(strokeByColor.get("1"));
 
     // The gutter is a hit-test hole: the row button still owns every pointer.
-    expect(pageOne.probeError, `probe ${JSON.stringify(pageOne)}`).toBeNull();
-    expect(pageOne.hitInsideRow, `hit ${pageOne.hitElement}`).toBe(true);
+    await expectGraphGutterClickable(app, pageOne);
 
     // Completed geometry and colours must survive appending the next page.
     const beforeAppend = completedGeometry(pageOne, pageOne.rowCount - 1);
@@ -849,7 +873,6 @@ test.describe("source control", () => {
     await expect(history.getByTestId("commit-graph")).toBeVisible({ timeout: 20_000 });
     await app.window.mouse.move(0, 0);
     const reading = await readGraph(history);
-    expect(reading).not.toBeNull();
 
     // Every drawn lane resolves the light token for its slot.
     const tokens = await app.window.evaluate(() => {
@@ -882,8 +905,7 @@ test.describe("source control", () => {
       if (color === "neutral") continue;
       expect(stroke).toBe(tokens.lanes[Number(color)]);
     }
-    expect(reading!.probeError, `probe ${JSON.stringify(reading)}`).toBeNull();
-    expect(reading!.hitInsideRow, `hit ${reading!.hitElement}`).toBe(true);
+    await expectGraphGutterClickable(app, reading);
   });
 
   test("offers the AI commit controls and opens the model picker", async () => {
