@@ -250,6 +250,20 @@ async function readGraph(history: Locator): Promise<GraphReading | null> {
 }
 
 /**
+ * Dismiss floating toasts before probing the rail's geometry.
+ *
+ * Sonner's bottom-right toast <ol> can cover the lower Commit History block
+ * on compact windows; it is a transient notification, not part of the rail.
+ */
+async function dismissToasts(app: FakeApp): Promise<void> {
+  // Sonner auto-dismisses after a few seconds; clicking is racy because the
+  // toast animates and can detach while Playwright waits for stability.
+  await expect(app.window.getByRole("button", { name: "Close toast" })).toHaveCount(0, {
+    timeout: 15_000,
+  });
+}
+
+/**
  * Proves the pointer-transparent graph gutter reaches the commit row.
  *
  * `elementFromPoint` is the strict structural check. On some Windows runners
@@ -565,6 +579,7 @@ test.describe("source control", () => {
 
     // The graph is one pointer-transparent SVG for the whole list, sized by the
     // shared row pitch, with a stable data contract on every path and marker.
+    await dismissToasts(app);
     await app.window.mouse.move(0, 0);
     const graphBox = await readGraph(history);
     await expectGraphGutterClickable(app, graphBox);
@@ -871,6 +886,7 @@ test.describe("source control", () => {
 
     const history = app.window.getByTestId("history-block");
     await expect(history.getByTestId("commit-graph")).toBeVisible({ timeout: 20_000 });
+    await dismissToasts(app);
     await app.window.mouse.move(0, 0);
     const reading = await readGraph(history);
 
